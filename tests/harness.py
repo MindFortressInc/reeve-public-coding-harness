@@ -59,6 +59,14 @@ _LINEAR_ENV = {
     "LINEAR_BRANCH_PREFIX": "eng",
 }
 
+# An exported GIT_DIR (a git hook's, say) beats `git -C <tmp>`, so a fixture's
+# setup would run on the repo it names. Fixtures copy os.environ, so drop these
+# here; run-tests.sh drops the same list for suites that never import this file.
+GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+for _var in GIT_LOCATION:
+    os.environ.pop(_var, None)
+
 # Keep git invocations (by the hooks and by test setup) isolated from the
 # developer's global/system gitconfig and identity.
 _GIT_ENV = {

@@ -15,6 +15,12 @@ cd "$(dirname "$0")"
 # broken/unrelated plugin in the ambient environment from crashing collection.
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 
+# An exported GIT_DIR (a git hook's, say) beats `git -C <tmp>`, so a fixture's
+# setup would run on the repo it names. tests/harness.py holds the list.
+_git_location=$(python3 -c 'import sys; sys.path.insert(0, "tests"); import harness; print(*harness.GIT_LOCATION)') || exit 1
+# shellcheck disable=SC2086  # one word per variable name
+unset $_git_location
+
 echo "==================================================================="
 echo " .claude safety-hook test suite"
 echo "==================================================================="
