@@ -54,6 +54,14 @@ TWO INDEPENDENT LAYERS, because either alone has a known hole:
   parents and flag only what is new in the merge, so a pattern already present
   in either parent is never blamed on the strip.
 
+OPEN CALLS are judged on the ON-DISK file, because that is what
+`union_strip` rewrites and its hunks are not the re-derivation's: under the
+default `merge` style git factors lines both sides share out of a hunk, so two
+multi-line `app.include_router(` calls leave a hunk holding only `billing,` vs
+`reports,` -- arguments, inside a call opened by the shared prefix. Stripping
+that emits ONE call with both routers positional. `check_open_calls` refuses
+any hunk whose preceding code leaves a call or subscript open.
+
 GENERATED FILES bypass both layers: a path in GENERATED_FILES is
 resolved by rerunning its generator over the merged tree, after every other
 conflict has been stripped, and is never union-stripped. The registry ships
@@ -65,6 +73,7 @@ and flag NEEDS_HUMAN. 1 = usage/internal error.
 import argparse
 import ast
 import io
+import keyword
 import os
 import subprocess
 import sys
@@ -545,6 +554,85 @@ def check_preconditions(wt, path):
     return []
 
 
+def _open_call(prefix):
+    """The line that opened the call or subscript the end of `prefix` sits
+    inside, or None when it sits inside a container of independent entries.
+
+    A `(`/`[` right after an operand (a non-keyword name, a string, or a
+    closing bracket) is a trailer: the lines inside it are arguments of ONE
+    expression. A list/set/dict display or `import (` holds independent
+    entries, which is the ADD/ADD case union-strip exists for. Any other `(`
+    may only GROUP one expression, so it decides nothing: the walk goes on
+    outward, and `values[(` is still inside the subscript. Raises
+    TokenError/SyntaxError/ValueError when `prefix` will not tokenize.
+    """
+    stack, prev = [], None   # (kind, opener line), kind: call|entries|group
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(prefix).readline):
+            if tok.type == tokenize.OP and tok.string in ("(", "[", "{"):
+                if tok.string != "{" and prev is not None and (
+                        (prev.type == tokenize.NAME
+                         and not keyword.iskeyword(prev.string))
+                        or prev.type == tokenize.STRING
+                        or prev.type in _OPAQUE_END
+                        or prev.string in (")", "]", "}")):
+                    kind = "call"
+                elif tok.string == "(" and (prev is None
+                                            or prev.string != "import"):
+                    kind = "group"
+                else:
+                    kind = "entries"
+                stack.append((kind, tok.line.strip()))
+            elif tok.type == tokenize.OP and tok.string in (")", "]", "}") and stack:
+                stack.pop()
+            if tok.type == tokenize.NEWLINE:
+                prev = None  # a new statement: nothing precedes its first bracket
+            elif tok.type not in _SKIP:
+                prev = tok
+    except tokenize.TokenError as e:
+        # A prefix ending mid-statement or mid-string is the expected case;
+        # the stack built so far is the answer. Anything else is not. 3.12+
+        # words an open triple-quoted f-string differently from a plain one.
+        msg = str(e.args[0])
+        if "multi-line" not in msg and "triple-quoted" not in msg:
+            raise
+    for kind, line in reversed(stack):
+        if kind != "group":
+            return line if kind == "call" else None
+    return None
+
+
+def check_open_calls(path, text):
+    """Reasons the on-disk conflict `text` must not be union-stripped because
+    a hunk sits inside a call left open by the code before it.
+
+    The prefix of each hunk is what union-strip emits before it: the clean
+    text plus both sides of every earlier hunk.
+    """
+    if not path.endswith(".py"):
+        return []
+    prefix = []
+    for seg in _iter_conflict_regions(text):
+        if seg[0] == "text":
+            prefix.extend(seg[1])
+            continue
+        _, _base, ours, theirs, start, end = seg
+        try:
+            opener = _open_call("".join(prefix))
+        except (tokenize.TokenError, SyntaxError, ValueError) as e:
+            return ["%s: conflict @ lines %d-%d -- the code before it does not "
+                    "tokenize (%s), so whether it sits inside an open call is "
+                    "unknown" % (path, start, end, e)]
+        if opener:
+            return ["%s: conflict @ lines %d-%d sits inside the open call `%s` "
+                    "-- union-strip would make both sides' lines ARGUMENTS of "
+                    "that one call, not separate statements"
+                    % (path, start, end, opener[:120])]
+        prefix.extend(ours)
+        prefix.extend(theirs)
+    return []
+
+
 # ---------------------------------------------------------------------------
 # post-conditions -- semantic damage `ast.parse` accepts
 # ---------------------------------------------------------------------------
@@ -876,6 +964,10 @@ def main(argv=None):
             # on-disk file is malformed anyway, refuse rather than let an
             # uncaught exception take down the whole batch mid-loop.
             refusals.append("%s: %s" % (path, e))
+            continue
+        why = check_open_calls(path, text)
+        if why:
+            refusals.extend(why)
             continue
         why = check_postconditions(path, merged, stage(wt, 2, path) or "",
                                    stage(wt, 3, path) or "")

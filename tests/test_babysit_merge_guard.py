@@ -30,6 +30,7 @@ import babysit_merge_guard as g  # noqa: E402
 from babysit_merge_guard import (  # noqa: E402
     _is_marker,
     _offending_call,
+    check_open_calls,
     check_postconditions,
     check_preconditions,
     conflicted_paths,
@@ -1009,6 +1010,41 @@ class OffendingCallPositionTests(unittest.TestCase):
         before = r.read()
         self.assertEqual(guard_main(["--worktree", r.repo]), 2)
         self.assertEqual(r.read(), before, "a refused run must write nothing")
+
+
+class OpenCallTests(unittest.TestCase):
+    """Under the default `merge` style git factors the shared
+    `app.include_router(` and `)` lines out of the on-disk hunk, leaving only
+    argument lines. Union-strip then emitted ONE call with both routers as
+    positional arguments, and it parses."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mergeguard-open-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_a_hunk_inside_an_open_call_is_refused(self):
+        r = ConflictRepo(
+            self.tmp, "main.py",
+            "app = FastAPI()\n",
+            "app = FastAPI()\napp.include_router(\n    billing,\n)\n",
+            "app = FastAPI()\napp.include_router(\n    reports,\n)\n")
+        before = r.read()
+        self.assertIn("app.include_router(\n<<<<<<<", before,
+                      "fixture premise: git factored the shared opener out")
+        self.assertEqual(guard_main(["--worktree", r.repo]), 2)
+        self.assertEqual(r.read(), before, "a refusal must not touch the file")
+
+    def test_open_call_shapes(self):
+        hunk = "<<<<<<< a\n    b,\n=======\n    c,\n>>>>>>> b\n"
+        for prefix in ("f(\n", "a.b.c(\n", "d[\n", "def f(\n",
+                       "g(\n    h(1),\n", "v = values[\n    (\n"):
+            self.assertEqual(len(check_open_calls("m.py", prefix + hunk)), 1, prefix)
+        for prefix in ("from x import (\n", "x = (\n", "f(a)\n", "d = {\n",
+                       "y = [g(1),\n", 's = """f(\n'):
+            self.assertEqual(check_open_calls("m.py", prefix + hunk), [], prefix)
+        self.assertEqual(check_open_calls("notes.txt", "f(\n" + hunk), [])
+        why = check_open_calls("m.py", "if x:\n        a\n    b\n" + hunk)
+        self.assertIn("does not tokenize", why[0])
 
 
 if __name__ == "__main__":
