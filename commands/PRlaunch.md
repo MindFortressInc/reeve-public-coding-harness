@@ -59,6 +59,18 @@ If there's no shippable work, stop and say so.
 
 ---
 
+## 0.5 Mechanical pass — LOCAL, before deep-review
+
+Lint, typecheck and ratchets run first, so neither deep-review nor CR is the first to see a ruff, mypy, tsc or ratchet failure. Per unit, from inside the repo:
+
+```bash
+python3 ~/.claude/hooks/mechanical-pass.py --base origin/develop   # the branch this PR targets (see the Deep review core)
+```
+
+For lint and type diagnostics (ruff, mypy, tsc, eslint) it blocks only on what is new against the merge-base; the ratchets and vitest guards are tests and must pass on the current tree. Any `FAIL`: fix it, commit, and re-run before Phase 1. `WARN` (a tool not installed, ratchets not runnable) never blocks, but say it in the PR body's Testing section. Details: `~/.claude/playbooks/prlaunch/pre-review-gates.md`.
+
+---
+
 ## 1. Deep review loop — LOCAL
 
 For each unit, run the deep-review *process* (the core below; `~/.claude/commands/deep-review.md` maps every step to its file) against the **local diff**:
@@ -515,7 +527,7 @@ For each unit:
    All gates run locally on the final tree (HEAD <short-sha>) before this PR was opened:
 
    - **Tests:** <suite> — N passed, 0 failed (`<command used>`)
-   - **Lint/types:** clean (`<command used>`)
+   - **Lint/types:** clean (`<command used>`); mechanical pass OK (WARNs: <list or none>)
    - **Review invariants:** N answered; ratchets <PASS | NONE | NOT RUNNABLE: reason | TIMED OUT>
    - **Deep review (diff):** N findings → all fixed/ticketed/waived; M iterations to clean
    - **CR CLI (repo):** clean after N findings dispositioned — or: skipped, rate-limit/credits (cloud CR on this PR is the backstop)

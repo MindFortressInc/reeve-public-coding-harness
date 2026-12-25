@@ -56,8 +56,9 @@ skills/assign/                   # 7. STAFF — roster-driven ticket discovery +
 skills/linear-gardener/          # standing board-hygiene pass — inventory/promote/re-chunk/sweep/apply, config-driven
 hooks/pr-gate.sh                 # enforcement: blocks `gh pr create` unless every gate is recorded at the current HEAD
 hooks/prlaunch-gate.sh           # the per-gate evidence ledger CLI the phases stamp and pr-gate verifies
+hooks/mechanical-pass.py         #    phase 0.5: new-only ruff/mypy/tsc/eslint, vitest guards and ratchets before deep-review (each tool optional)
 hooks/invariants_gate.py         #    phase 1.5: answer the repo's Review Invariants with path:line evidence, re-run its ratchets
-playbooks/prlaunch/pre-review-gates.md  # the pre-review gates' procedure: what each runs, its statuses, how to answer the checklist
+playbooks/prlaunch/pre-review-gates.md  # what phases 0.5 and 1.5 run, their statuses and how to answer the checklist
 hooks/cr-review.sh               # gate 2's CodeRabbit CLI wrapper: one exit-code contract (0/70/71/75), optional seat pool
 hooks/cr-seats.sh                #    manage the OPTIONAL CodeRabbit seat pool (off until you register seats)
 hooks/review-gate-status.sh      #    OPTIONAL `review-gate/cr-cli` commit-status publisher (PRLAUNCH_PUBLISH_CR_STATUS=1)
