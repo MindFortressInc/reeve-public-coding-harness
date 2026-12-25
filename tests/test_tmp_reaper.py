@@ -102,7 +102,7 @@ class GuardTests(Base):
                 "mergeguard-zz-abcd1234",   # unlisted sub-prefix
                 "xhooktest-abcd1234",       # prefix not anchored
                 NAME + "\n"]                # fullmatch, not `$`
-        gone = [NAME, "mergeguard-mp-a_c9e1z0"]
+        gone = [NAME, "mergeguard-mp-a_c9e1z0", "babysit-progress-test-ya1o8fig.json"]
         for n in keep[:-1] + gone:
             self.make(n)
         c = R.reap(self.root, apply=True, busy=set())
@@ -213,7 +213,10 @@ class CodeSignCloneTests(Base):
         self.clone("code_sign_clone.abcdefg")  # not mktemp's 6 chars
         os.utime(os.path.join(self.croot, "code_sign_clone.orphan"), (OLD - 3600,) * 2)
         born = os.stat(os.path.join(self.croot, "code_sign_clone.owned1")).st_birthtime
-        r = run("--apply", env={"TMPDIR": self.t + "/", "TMP_REAPER_PS": self.fake_ps([born - 4])})
+        env = {"TMPDIR": self.t + "/", "TMP_REAPER_PS": self.fake_ps([born - 4])}
+        self.assertEqual(len(run("--apply", env=env).stdout.strip().splitlines()), 1)  # opt-in
+        self.assertTrue(self.there("code_sign_clone.orphan"))
+        r = run("--apply", "--chrome-clones", env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         for kept in ("young1", "owned1", "abcdefg"):
             self.assertTrue(self.there("code_sign_clone." + kept), kept)

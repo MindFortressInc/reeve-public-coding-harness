@@ -6,14 +6,14 @@
     <string>com.you.claude-tmp-reaper</string>
     <!-- Hourly: remove temp dirs this repo's tests leaked into $TMPDIR (allowlisted
          prefixes only, >= 6h old, never one a live process holds; see the guards
-         at the top of hooks/tmp-reaper.py), plus stale Chrome code_sign_clone
-         copies beside it. As shipped this is a DRY RUN: read the summary lines in
+         at the top of hooks/tmp-reaper.py); add the chrome-clones flag for stale
+         Chrome code_sign_clone copies too. As shipped this is a DRY RUN: read the summary lines in
          the log, then add the apply flag after the script path to let it delete. -->
     <key>ProgramArguments</key>
     <array>
         <string>/bin/zsh</string>
         <string>-c</string>
-        <string>exec /usr/bin/python3 "$HOME/.claude/hooks/tmp-reaper.py" &gt;&gt; "$HOME/.claude/logs/claude-tmp-reaper.log" 2&gt;&amp;1</string>
+        <string>mkdir -p "$HOME/.claude/logs" &amp;&amp; exec /usr/bin/python3 "$HOME/.claude/hooks/tmp-reaper.py" &gt;&gt; "$HOME/.claude/logs/claude-tmp-reaper.log" 2&gt;&amp;1</string>
     </array>
     <key>StartInterval</key>
     <integer>3600</integer>

@@ -16,8 +16,9 @@ It handles only the zero-judgment case, so it can run every few hours:
               not the remote branch still exists); a commit beyond it is unpushed work
          and  the merge and the last index write are both >= MIN_IDLE_H old, and no merge,
               rebase or the like is paused in it (those hide autostashed edits)
-         and  git status is empty (no uncommitted or untracked work), and every ignored
-              file is DISPOSABLE (a note in a repo that ignores * is not)
+         and  git status is empty (no uncommitted or untracked work), no file is marked
+              skip-worktree or assume-unchanged (git status hides edits to those), and every
+              ignored file is DISPOSABLE (a note in a repo that ignores *, or a .env, is not)
          and  nothing depends on it: no other worktree or clone inside it, no process
               with a file open in it (cwd included), and no worktree of a repo under the
               roots with a node_modules/.venv, up to 3 folders deep, linked into it
@@ -42,14 +43,15 @@ MIN_IDLE_H = 6
 PROTECTED = {"main", "master", "develop"}
 DEPS = {"node_modules", ".venv"}
 GIT_LOCATION = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_CONFIG"]
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_COUNT"]
 PAUSED = ["rebase-merge", "rebase-apply", "sequencer", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
           "MERGE_AUTOSTASH"]
 # Ignored files that are rebuilt or copied in: scratch. Tools own everything
 # inside TOOL_FOLDERS and .husky/_. The rest must match by its own name: some repos track a dist/.
 TOOL_FOLDERS = [*DEPS, "__pycache__", ".*_cache", ".next"]
 DISPOSABLE = [*TOOL_FOLDERS, "dist", "*.egg-info", "*.tsbuildinfo", "next-env.d.ts", "*.generated.*",
-              "test.db", "test.gw*.db", ".env", ".env.*"]
+              "test.db", "test.gw*.db"]
 
 
 def run(*args, cwd=None, t=300):
@@ -57,8 +59,9 @@ def run(*args, cwd=None, t=300):
     return sp.run(args, cwd=cwd, capture_output=True, text=True, timeout=t, check=True).stdout.strip()
 
 
-def inside(path, parent):
-    path, parent = path.casefold(), parent.casefold()  # APFS ignores case; git and lsof may differ
+def inside(path, parent, fold=True):
+    if fold:  # APFS ignores case; git and lsof may differ. Folding only ever keeps more.
+        path, parent = path.casefold(), parent.casefold()
     return path == parent or path.startswith(parent + "/")
 
 
@@ -136,6 +139,8 @@ def not_finished(w):
 
 def unsaved(path):
     """What git status says removal would lose, or None."""
+    if any(t == "S" or t.islower() for t, *_ in run("git", "ls-files", "-v", cwd=path).splitlines()):
+        return "files marked skip-worktree or assume-unchanged"
     for line in run("git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal",
                     "--ignored=matching", cwd=path).splitlines():
         if line.startswith("?? "):
@@ -238,7 +243,7 @@ def main(dry, roots):
             run("git", "branch", "-D", w["branch"], cwd=w["repo"])
             stats["branches"] += 1
 
-    linked = [w for w in known if any(inside(w["path"], r) for r in roots)
+    linked = [w for w in known if any(inside(w["path"], r, fold=False) for r in roots)
               and os.path.isfile(w["path"] + "/.git")]
     finished = each(linked, not_finished)
     borrowed = borrowed_paths([w["path"] for w in known]) if finished else []

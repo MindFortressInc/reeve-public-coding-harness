@@ -35,7 +35,8 @@ print(json.dumps([{k: r[k] for k in opt("--json").split(",")} for r in rows]))
 
 # A git hook exports these; they override cwd, so the fixtures would write to the real repo.
 GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_CONFIG")
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_COUNT")
 
 
 class WorktreeReapMerged(unittest.TestCase):
@@ -202,6 +203,19 @@ class WorktreeReapMerged(unittest.TestCase):
         out = self.reap("--apply")
         self.assertKept(path, out)
         self.assertIn(f"KEEP {path}: untracked files\n", out)
+
+    def test_hidden_or_secret_local_files_are_kept(self):
+        for name, setup in (("skip", lambda p: (self.write(p, "skip-0.txt", "local"),
+                                                 self.git(p, "update-index", "--skip-worktree", "skip-0.txt"))),
+                            ("env", lambda p: (self.write(p, ".git-exclude-env", ""),
+                                               self.write(p, ".env", "KEY=only-copy"),
+                                               self.git(p, "config", "core.excludesFile", ".git-exclude-env"),
+                                               self.write(p, ".git-exclude-env", ".env\n.git-exclude-env\n")))):
+            with self.subTest(name):
+                path = self.merged(branch=name, number=len(self.prs) + 1)
+                setup(path)
+                self.age(path)
+                self.assertKept(path, self.reap("--apply"))
 
     def test_unpushed_commit_after_the_merge_is_kept(self):
         path = self.merged()
