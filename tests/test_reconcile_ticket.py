@@ -167,5 +167,113 @@ class ReconcileTicketTest(unittest.TestCase):
         self.assertIn(DEPLOYED, captured, "mutation targets LINEAR_DEPLOYED_STATE_ID")
 
 
+# -- optional deploy proof (RECONCILE_DEPLOY_HEALTH) --------------------------
+# For a repo whose merge is not its deploy, merged must also be SERVED: the
+# merge commit an ancestor of the git_sha its /health reports. A failed deploy
+# leaves the old sha there, and the ticket must stay put.
+MERGE_SHA = "b791c1cc4040910eab6842ceb13c9a02c0522262"
+OLD_SHA = "dbbd95dd5c0000000000000000000000000000aa"
+NEW_SHA = "03c6cdd497fb7d3b03ee05a79f29827695978602"
+HEALTH_URL = "https://health.example.test/health"
+
+# gh: `pulls/<n>` applies the hook's real --jq to $FAKE_PR_JSON; `compare/A...B`
+# answers from $FAKE_COMPARE ("<head>=<status> ..."), else "behind". Every call
+# is logged to $GH_LOG so a test can prove the proof path ran (or did not).
+DEPLOY_GH_SHIM = r"""#!/bin/bash
+[ "$1" = "api" ] || exit 1
+echo "$2" >> "$GH_LOG"
+expr=""; prev=""
+for a in "$@"; do [ "$prev" = "--jq" ] && expr="$a"; prev="$a"; done
+case "$2" in
+  */compare/*)
+    head="${2##*...}"; st="behind"
+    for kv in ${FAKE_COMPARE:-}; do [ "${kv%%=*}" = "$head" ] && st="${kv#*=}"; done
+    json="{\"status\":\"$st\"}" ;;
+  *) json="$FAKE_PR_JSON" ;;
+esac
+jq -r "$expr" <<<"$json"
+"""
+
+# curl: the health URL returns $FAKE_HEALTH_JSON; everything else is CURL_SHIM.
+DEPLOY_CURL_SHIM = (
+    "#!/bin/bash\n"
+    'case "$*" in *health.example.test*) printf \'%s\' "${FAKE_HEALTH_JSON:-}"; exit 0 ;; esac\n'
+    + CURL_SHIM.split("\n", 1)[1]
+)
+
+
+def api_node(repo="acme/api"):
+    return ('{"id":"iid1","identifier":"ENG-123",'
+            f'"state":{{"id":"{IN_REVIEW}","type":"started"}},'
+            f'"attachments":{{"nodes":[{{"url":"https://github.com/{repo}/pull/68"}}]}}}}')
+
+
+class DeployProofTest(unittest.TestCase):
+    def setUp(self):
+        self.sbx = HookSandbox(linear_key="lin_fake")
+        self.sbx.add_shim("curl", DEPLOY_CURL_SHIM)
+        self.sbx.add_shim("gh", DEPLOY_GH_SHIM)
+        self.gh_log = os.path.join(self.sbx.dir, "gh.log")
+        open(self.gh_log, "w").close()
+
+    def tearDown(self):
+        self.sbx.close()
+
+    def _run(self, extra_env, node=None, merge_sha=MERGE_SHA, merged=True):
+        pr = {"merged": merged, "merge_commit_sha": merge_sha,
+              "base": {"ref": "main", "repo": {"default_branch": "main"}}}
+        env = {"FAKE_ISSUE_NODE": node or api_node(), "FAKE_PR_JSON": json.dumps(pr),
+               "GH_LOG": self.gh_log, "RECONCILE_DEPLOY_HEALTH": f"Acme/API={HEALTH_URL}"}
+        env.update(extra_env)
+        e = self.sbx.env(env, shim_path=True)
+        if env["RECONCILE_DEPLOY_HEALTH"] is None:
+            e.pop("RECONCILE_DEPLOY_HEALTH")
+        proc = subprocess.run(["bash", self.sbx.hook_path("reconcile-ticket.sh"), "ENG-123"],
+                              capture_output=True, text=True, env=e)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(self.gh_log) as fh:
+            return proc.stdout, fh.read()
+
+    def test_failed_deploy_holds_the_ticket_and_says_why(self):
+        out, _ = self._run({"FAKE_HEALTH_JSON": json.dumps({"git_sha": OLD_SHA})})
+        self.assertNotIn("✅", out)
+        self.assertIn("⏸ ENG-123: held", out)
+        self.assertIn("api#68", out)
+        self.assertIn(OLD_SHA, out)
+
+    def test_served_sha_descending_from_the_merge_advances(self):
+        out, gh = self._run({"FAKE_HEALTH_JSON": json.dumps({"git_sha": NEW_SHA}),
+                             "FAKE_COMPARE": f"{NEW_SHA}=ahead"})
+        self.assertIn("✅ ENG-123", out)
+        self.assertIn(f"compare/{MERGE_SHA}...{NEW_SHA}", gh)
+
+    def test_what_is_not_proof_holds(self):
+        cases = (
+            ({"FAKE_HEALTH_JSON": json.dumps({"git_sha": NEW_SHA}), "FAKE_COMPARE": f"{NEW_SHA}=diverged"}, MERGE_SHA),
+            # GitHub compares `<merge>...main` as `ahead`; only a hex sha counts.
+            ({"FAKE_HEALTH_JSON": json.dumps({"git_sha": "main"}), "FAKE_COMPARE": "main=ahead"}, MERGE_SHA),
+            ({"FAKE_HEALTH_JSON": "", "FAKE_COMPARE": f"{NEW_SHA}=ahead"}, MERGE_SHA),
+            ({"FAKE_HEALTH_JSON": json.dumps({"git_sha": NEW_SHA}), "FAKE_COMPARE": f"{NEW_SHA}=ahead"}, None),
+        )
+        for env, merge in cases:
+            with self.subTest(env=env, merge=merge):
+                out, _ = self._run(env, merge_sha=merge)
+                self.assertNotIn("✅", out)
+                self.assertIn("held", out)
+
+    def test_without_an_entry_merge_alone_advances(self):
+        # Another repo, or the option unset (the default): no proof is asked for.
+        for env, node in (({}, api_node("acme/web")), ({"RECONCILE_DEPLOY_HEALTH": None}, None)):
+            with self.subTest(env=env):
+                open(self.gh_log, "w").close()
+                out, gh = self._run(dict(env, FAKE_HEALTH_JSON=json.dumps({"git_sha": OLD_SHA})), node=node)
+                self.assertIn("✅ ENG-123", out)
+                self.assertNotIn("compare/", gh)
+
+    def test_unmerged_pr_still_bails_silently_before_the_proof(self):
+        out, gh = self._run({}, merged=False)
+        self.assertEqual(out.strip(), "")
+        self.assertNotIn("compare/", gh)
+
 if __name__ == "__main__":
     unittest.main()

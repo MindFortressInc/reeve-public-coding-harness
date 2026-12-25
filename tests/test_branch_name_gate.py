@@ -12,6 +12,7 @@ The sandbox pins LINEAR_BRANCH_PREFIX=eng (see harness._LINEAR_ENV), so the
 token under test is `eng-NNN`.
 """
 import os
+import subprocess
 import sys
 import unittest
 
@@ -237,6 +238,100 @@ class BranchNameGateTest(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertIsNone(decision(out))
 
+    # -- refuse to cut from a local default branch that diverged from its remote --
+
+    def _repo(self, diverge):
+        """origin (bare) + clone on main; optionally add a local-only commit."""
+        env = self.sbx.env()
+        origin = os.path.join(self.sbx.dir, "origin.git")
+        clone = os.path.join(self.sbx.dir, "clone")
+
+        def sh(*a):
+            return subprocess.run(a, env=env, check=True, capture_output=True, text=True)
+        sh("git", "init", "-q", "--bare", "-b", "main", origin)
+        sh("git", "clone", "-q", origin, clone)
+        sh("git", "-C", clone, "commit", "-q", "--allow-empty", "-m", "base")
+        sh("git", "-C", clone, "push", "-q", "-u", "origin", "main")
+        sh("git", "-C", clone, "checkout", "-q", "-b", "feature")
+        sh("git", "-C", clone, "commit", "-q", "--allow-empty", "-m", "feature work")
+        sh("git", "-C", clone, "checkout", "-q", "main")
+        if diverge:
+            sh("git", "-C", clone, "merge", "-q", "--ff-only", "feature")
+        return clone
+
+    def _run_in(self, cmd, cwd):
+        return run_hook(self.sbx, "branch-name-gate.sh", {"tool_input": {"command": cmd}, "cwd": cwd})
+
+    def test_cut_from_diverged_local_main_denies(self):
+        self.sbx = HookSandbox()
+        clone = self._repo(diverge=True)
+        for cmd in (
+            "git checkout -b me/eng-2242-x",            # implicit HEAD == main
+            "git switch -c me/eng-2242-x main",
+            "git branch me/eng-2242-x main",
+            "git worktree add ../wt -b me/eng-2242-x main",
+            "git checkout -b me/eng-2242-x >/dev/null 2>&1",
+            "LINEAR_SKIP=1 git checkout -b anything",     # the name hatch is not a base hatch
+        ):
+            with self.subTest(cmd=cmd):
+                rc, out, _ = self._run_in(cmd, clone)
+                self.assertEqual(decision(out), "deny")
+                reason = load_json(out)["hookSpecificOutput"]["permissionDecisionReason"]
+                self.assertIn("NOT an ancestor of 'origin/main'", reason)
+                self.assertIn("1 commit(s)", reason)
+
+    def test_the_creates_own_repo_is_checked(self):
+        # `git -C` / `cd` before the create decide the repo, not the session cwd,
+        # the first -C on the line, or a cd that comes after the create.
+        self.sbx = HookSandbox()
+        dirty = self._repo(diverge=True)
+        clean = os.path.join(self.sbx.dir, "clean")
+        subprocess.run(["git", "clone", "-q", os.path.join(self.sbx.dir, "origin.git"), clean],
+                       env=self.sbx.env(), check=True, capture_output=True)
+        cases = (
+            ("git -C %s worktree add ../wt -b me/eng-2242-x main" % dirty, "deny"),
+            ("cd %s && git checkout -b me/eng-2242-x" % dirty, "deny"),
+            ("git -C %s fetch && git -C %s checkout -b me/eng-2242-x" % (dirty, clean), None),
+            ("git checkout -b me/eng-2242-x && cd %s" % dirty, None),
+        )
+        for cmd, want in cases:
+            with self.subTest(cmd=cmd):
+                rc, out, _ = self._run_in(cmd, clean)
+                self.assertEqual(decision(out), want)
+
+    def test_clean_or_safe_start_points_allow(self):
+        # In-sync or merely-behind main, a remote start point (quoted too), and
+        # stacking on a local FEATURE branch are allowed (no key -> fail-open).
+        self.sbx = HookSandbox()
+        dirty = self._repo(diverge=True)
+        for cmd in (
+            "git checkout -b me/eng-2242-x origin/main",
+            'git checkout -b me/eng-2242-x "origin/main"',
+            "git checkout -b me/eng-2242-x feature",
+        ):
+            with self.subTest(cmd=cmd):
+                rc, out, _ = self._run_in(cmd, dirty)
+                self.assertEqual(rc, 0)
+                self.assertIsNone(decision(out))
+        self.sbx.close()
+        self.sbx = HookSandbox()
+        clone = self._repo(diverge=False)
+        subprocess.run(["git", "-C", clone, "push", "-q", "origin", "feature:main"],
+                       env=self.sbx.env(), check=True, capture_output=True)
+        subprocess.run(["git", "-C", clone, "fetch", "-q"], env=self.sbx.env(), check=True)
+        rc, out, _ = self._run_in("git checkout -b me/eng-2242-x", clone)
+        self.assertIsNone(decision(out))
+
+    def test_gone_upstream_fails_open(self):
+        # Upstream configured but its tracking ref pruned: git errors (rc 128),
+        # which must not be read as "not an ancestor".
+        self.sbx = HookSandbox()
+        clone = self._repo(diverge=True)
+        subprocess.run(["git", "-C", clone, "update-ref", "-d", "refs/remotes/origin/main"],
+                       env=self.sbx.env(), check=True)
+        rc, out, _ = self._run_in("git checkout -b me/eng-2242-x", clone)
+        self.assertEqual(rc, 0)
+        self.assertIsNone(decision(out))
 
 if __name__ == "__main__":
     unittest.main()

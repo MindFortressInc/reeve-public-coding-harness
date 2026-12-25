@@ -85,10 +85,15 @@
 #   LINEAR_DEV_TEAM_ID           UUID of the team whose issues probe A queries
 #                                (key + team unset DEGRADES probe A)
 #   LINEAR_API_URL               tracker GraphQL endpoint (default: Linear's)
+#                                (these four are read by hooks/lib/linear-query.sh,
+#                                the shared transport)
 #   COLLISION_CHECK_OWN_ORGS     colon-separated GitHub owners (orgs or users)
-#                                whose repos your branches can land in. Probe E
-#                                skips other owners with an info line.
-#                                (no default -- unset DEGRADES probe E)
+#                                whose repos your branches can land in. Probes D
+#                                and E skip GitHub remotes of other owners with
+#                                an info line: no branch of yours lands in a
+#                                third-party repo, so a slow one must not degrade
+#                                the run. (no default -- unset DEGRADES probe E,
+#                                and probe D then probes every remote)
 #   COLLISION_CHECK_SELF_DIR     the caller's own workspace (default: $PWD). It
 #                                counts as `self` only if that worktree's path or
 #                                branch carries the ticket token, so running the
@@ -97,8 +102,10 @@
 #   COLLISION_CHECK_SKIP_LINEAR  non-empty: explicitly skip probe A
 #   COLLISION_CHECK_SKIP_REMOTE  non-empty: explicitly skip probe D (offline)
 #   COLLISION_CHECK_SKIP_PRS     non-empty: explicitly skip probe E
-#   COLLISION_CHECK_RETIRED_REMOTES  colon-separated owner/name list whose 404
-#                                is expected (deleted repo, dead clone). A 404
+#   COLLISION_CHECK_RETIRED_REMOTES  colon-separated owner/name list of deleted
+#                                repos (dead clones). Probe E skips a listed repo
+#                                that 404s; probe D skips a listed clone whose
+#                                ls-remote says "Repository not found". A 404
 #                                from anything NOT listed here DEGRADES, because
 #                                GitHub also 404s a private repo you cannot see.
 #   COLLISION_CHECK_PR_CACHE_DIR private shared cache directory (default: OS
@@ -109,9 +116,18 @@
 #                                capped lists are never cached as complete.
 set -uo pipefail
 
-TEAM="${LINEAR_DEV_TEAM_ID:-}"
-API="${LINEAR_API_URL:-https://api.linear.app/graphql}"
 PREFIX="${LINEAR_BRANCH_PREFIX:-dev}"
+# Shared Linear transport, sourced from this script's REAL location: the test
+# harness symlinks single hooks into a throwaway HOME, so a path built from $0
+# would miss hooks/lib.
+_lq_self="${BASH_SOURCE[0]}"
+while [ -L "$_lq_self" ]; do
+  _lq_link=$(readlink "$_lq_self")
+  case "$_lq_link" in /*) _lq_self=$_lq_link ;; *) _lq_self="$(dirname "$_lq_self")/$_lq_link" ;; esac
+done
+_lq_lib="$(CDPATH='' cd -- "$(dirname "$_lq_self")" && pwd)/lib/linear-query.sh"
+# shellcheck source=hooks/lib/linear-query.sh
+[ -r "$_lq_lib" ] && . "$_lq_lib"
 
 usage() {
   cat >&2 <<'USAGE'
@@ -144,6 +160,20 @@ own_org() {
   case ":$owners:" in *":$owner:"*) return 0 ;; *) return 1 ;; esac
 }
 
+# gh_slug <origin-url> -> owner/name, or non-zero if it is not a GitHub remote
+# this tool can query. Shared by probes D and E and the caller-identity
+# resolution so they can never disagree about which repo a clone belongs to.
+gh_slug() {
+  case "$1" in
+    git@github\.com:*|https://github.com/*|ssh://git@github\.com/*) ;;
+    *) return 1 ;;
+  esac
+  local _s
+  _s=$(printf '%s' "$1" | sed -E 's|^ssh://||; s|^git@github\.com[:/]||; s|^https://github\.com/||; s|/$||; s|\.git$||')
+  case "$_s" in ''|*' '*|/*|*/*/*) return 1 ;; */*) ;; *) return 1 ;; esac
+  printf '%s' "$_s"
+}
+
 # A worker that cannot reach its repo is a separate process behind xargs, so it
 # cannot call degrade() itself. It prints this tag plus the clone path / repo slug
 # it failed on, and the parent folds those lines into the degrade message -- an
@@ -164,17 +194,28 @@ case "${1:-}" in
     #
     # Fail-closed is preserved and MUST stay that way: a remote that fails all
     # three attempts still exits 1 and still degrades the run. This buys back
-    # the flakes, never the genuinely unreachable. There is deliberately no
-    # allowlist here -- an operator-declared "retired" remote would ALSO
-    # silence a repo that is merely down.
+    # the flakes, never the genuinely unreachable.
+    #
+    # The one exception is a DELETED repo, which otherwise pins every ticket on
+    # the machine to DEGRADED. It needs BOTH proofs: the operator declared its
+    # owner/name in COLLISION_CHECK_RETIRED_REMOTES (probe E's list), AND GitHub
+    # answered "Repository not found" -- so a declared repo that is merely down
+    # (timeout, reset, auth) still degrades, and a declared repo that answers is
+    # still probed for branches.
+    # stderr is folded into stdout so the last failure can be read; on success a
+    # stderr line has no <tab>refs/heads/ column, so the parser below skips it.
     _refs=""; _ok=0
     for _try in 1 2 3; do
-      if _refs=$(GIT_TERMINAL_PROMPT=0 bounded 15 git -C "$2" ls-remote --heads origin 2>/dev/null); then
+      if _refs=$(GIT_TERMINAL_PROMPT=0 bounded 15 git -C "$2" ls-remote --heads origin 2>&1); then
         _ok=1; break
       fi
       [ "$_try" -lt 3 ] && sleep "$_try"   # 1s, then 2s
     done
     if [ "$_ok" -ne 1 ]; then
+      if grep -q 'Repository not found' <<<"$_refs" \
+         && _slug=$(gh_slug "$(git -C "$2" remote get-url origin 2>/dev/null)"); then
+        case ":${COLLISION_CHECK_RETIRED_REMOTES:-}:" in *":$_slug:"*) exit 0 ;; esac
+      fi
       printf '%s\t%s\n' "$CC_FAIL_TAG" "$2"   # name the clone
       exit 1   # timeout / auth failure / dead remote -- NOT "no match"
     fi
@@ -386,20 +427,6 @@ fail_names() { # fail_names <base|slug> <worker-stdout> -> "name, name, +N more"
 # and stops reading the probe lines at all.
 info()    { INFO=1; printf '  ℹ %s — sibling-repo hit; expected for a paired-PR ticket, but VERIFY it is your own worker\n' "$1"; }
 
-# gh_slug <origin-url> -> owner/name, or non-zero if it is not a GitHub remote
-# this tool can query. Shared by probe E and the caller-identity resolution so
-# the two can never disagree about which repo a clone belongs to.
-gh_slug() {
-  case "$1" in
-    git@github.com:*|https://github.com/*|ssh://git@github.com/*) ;;
-    *) return 1 ;;
-  esac
-  local _s
-  _s=$(printf '%s' "$1" | sed -E 's|^ssh://||; s|^git@github\.com:||; s|^https://github\.com/||; s|/$||; s|\.git$||')
-  case "$_s" in ''|*' '*|/*|*/*/*) return 1 ;; */*) ;; *) return 1 ;; esac
-  printf '%s' "$_s"
-}
-
 # --- who is asking? ----------------------------------------------------------
 # Resolved BEFORE any probe runs, from the caller's own worktree. The token
 # guard is the whole safety story: a caller whose workspace has nothing to do
@@ -486,24 +513,16 @@ if [ -n "${COLLISION_CHECK_SKIP_LINEAR:-}" ]; then
   skipped "Linear state probe" COLLISION_CHECK_SKIP_LINEAR
 elif ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
   degrade "Linear state (curl and jq are required)"
+elif ! declare -F linear_issue_query >/dev/null 2>&1; then
+  # A partial vendor without hooks/lib: the probe cannot run, so it is not clear.
+  degrade "Linear state (hooks/lib/linear-query.sh not found)"
 else
-  # Same key resolution as linear-startwork.sh: env var first, else a JSON file.
-  key="${LINEAR_API_KEY:-}"
-  if [ -z "$key" ] && [ -n "${LINEAR_KEY_FILE:-}" ]; then
-    key=$(jq -r '.env.LINEAR_API_KEY // ""' "$LINEAR_KEY_FILE" 2>/dev/null)
-  fi
-  if [ -z "$key" ] || [ -z "$TEAM" ]; then
+  key=$(linear_key)
+  if [ -z "$key" ] || [ -z "${LINEAR_DEV_TEAM_ID:-}" ]; then
     degrade "Linear state (unconfigured: set LINEAR_API_KEY or LINEAR_KEY_FILE, and LINEAR_DEV_TEAM_ID — or COLLISION_CHECK_SKIP_LINEAR=1)"
   else
-    q="query { issues(filter: { number: { eq: ${NUM} }, team: { id: { eq: \"${TEAM}\" } } }) { nodes { identifier state { name type } assignee { displayName } attachments { nodes { url } } } } }"
-    # The key goes in via --config, NOT -H: argv is world-readable, so
-    # `-H "Authorization: $key"` publishes the token to any local user running
-    # `ps`. printf is a bash builtin and the process substitution is a fork, so
-    # the key never reaches another process's argv either.
-    resp=$(curl -s --max-time 8 -X POST "$API" \
-      --config <(printf 'header = "Authorization: %s"\n' "$key") \
-      -H "Content-Type: application/json" \
-      -d "$(jq -n --arg q "$q" '{query:$q}')" 2>/dev/null)
+    resp=$(linear_issue_query "$key" "$NUM" \
+      "identifier state { name type } assignee { displayName } attachments { nodes { url } }" 2>/dev/null)
     node=$(jq -c '.data.issues.nodes[0] // empty' <<<"$resp" 2>/dev/null)
     if [ -z "$node" ]; then
       # This probe was ATTEMPTED. Empty means the API errored, timed out, or
@@ -690,6 +709,13 @@ else
     [ -n "$url" ] || continue
     grep -qxF "$url" <<<"$seen_remotes" && continue
     seen_remotes="${seen_remotes}${url}"$'\n'
+    # Same own-org test as probe E, only once it is configured: unset, probe E
+    # already degrades, and every remote is still probed here. An origin
+    # gh_slug cannot read has no known owner: still probed.
+    if [ -n "${COLLISION_CHECK_OWN_ORGS:-}" ] && slug=$(gh_slug "$url") && ! own_org "$slug"; then
+      printf '  ℹ remote branches in %s: skipped (not an own-org remote)\n' "$slug"
+      continue
+    fi
     targets="${targets}${c}"$'\n'
   done
   _out=""
@@ -697,7 +723,7 @@ else
     # xargs exits 123 when any worker exits non-zero -- that is a repo we failed
     # to reach, not a repo with no matching branch.
     if ! _out=$(printf '%s' "$targets" | tr '\n' '\0' | xargs -0 -P 8 -n 1 "$SELF" --_remote 2>/dev/null); then
-      degrade "remote-branch probe (could not reach: $(fail_names base "$_out"))"
+      degrade "remote-branch probe (could not reach: $(fail_names base "$_out"); if a remote is retired, add its owner/name to COLLISION_CHECK_RETIRED_REMOTES)"
     fi
     # The tag lines are diagnostics, not findings -- strip them before parsing.
     _out=$(grep -v "^${CC_FAIL_TAG}"$'\t' <<<"$_out")
