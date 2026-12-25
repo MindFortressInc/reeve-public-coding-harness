@@ -78,8 +78,8 @@ deploy_proven() {
   local served st=
   served=$(curl -s --max-time 8 "$3" </dev/null 2>/dev/null | jq -r '.git_sha // empty' 2>/dev/null)
   # Only a hex sha is ever echoed: the body is remote text an agent reads.
-  grep -qE '^[0-9a-f]{7,40}$' <<<"$served" || { echo "/health git_sha unreadable"; return 1; }
-  if grep -qE '^[0-9a-f]{7,40}$' <<<"$2"; then
+  [[ $served =~ ^[0-9a-f]{7,40}$ ]] || { echo "/health git_sha unreadable"; return 1; }  # whole value, not a line
+  if [[ $2 =~ ^[0-9a-f]{7,40}$ ]]; then
     st=$(gh api "repos/$1/compare/$2...$served" --jq '.status' </dev/null 2>/dev/null)
     [ "$st" = "identical" ] || [ "$st" = "ahead" ] && return 0
   fi

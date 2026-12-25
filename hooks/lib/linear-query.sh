@@ -25,8 +25,9 @@ linear_key() {
 }
 
 # linear_query <key> <graphql> [variables-json] -- POST one request and print the
-# RAW response; parsing stays with the caller. Returns non-zero when the body
-# cannot be built or curl fails.
+# RAW response; parsing stays with the caller. Returns non-zero without a request
+# for a key holding a quote, backslash or newline, or when the body cannot be
+# built or curl fails.
 #
 # The key goes in via --config, NOT -H: argv is world-readable, so
 # `-H "Authorization: $key"` publishes the token to any local user running
@@ -46,7 +47,8 @@ linear_query() {
 
 # linear_issue_query <key> <number> <node-selection> -- look up issue <number>
 # in $LINEAR_DEV_TEAM_ID; prints the raw `{"data":{"issues":{"nodes":[...]}}}`
-# response. Returns 1 without a request when the team is unset.
+# response. Returns 1 without a request when the team is unset, the number is not
+# digits, or the team id holds anything but letters, digits and dashes.
 linear_issue_query() {
   [ -n "${LINEAR_DEV_TEAM_ID:-}" ] || return 1
   case $2 in ''|*[!0-9]*) return 1 ;; esac                        # both go into the query text

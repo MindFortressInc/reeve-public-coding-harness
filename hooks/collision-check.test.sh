@@ -762,6 +762,29 @@ o=$(GIT_ALLOW_PROTOCOL=file COLLISION_CHECK_ROOTS="$SCRATCH/tp-clones" COLLISION
 check "the third-party clone was probed" "remote-branch probe (could not reach: repo-x" "$o"
 
 echo
+echo "T28d: an ssh://git@github.com/ origin resolves to its owner in probes D and E"
+mkdir -p "$SCRATCH/ssh-clones/repo-ssh"
+git init -q -b main "$SCRATCH/ssh-clones/repo-ssh"
+git -C "$SCRATCH/ssh-clones/repo-ssh" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git -C "$SCRATCH/ssh-clones/repo-ssh" remote add origin ssh://git@github.com/acme/repo-ssh.git
+run_ssh() { # run_ssh <own-orgs>
+  GIT_ALLOW_PROTOCOL=file COLLISION_CHECK_OWN_ORGS="$1" COLLISION_CHECK_SKIP_REMOTE='' \
+    COLLISION_CHECK_ROOTS="$SCRATCH/ssh-clones" "$SCRIPT" ENG-9999 2>&1; }
+cat > "$SCRATCH/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$GH_CALL_LOG"
+STUB
+export GH_CALL_LOG="$SCRATCH/gh-calls-28d.log"; : > "$GH_CALL_LOG"
+o=$(run_ssh other-org); rc=$?
+[[ $rc -eq 0 ]] && ok "third-party ssh:// remote -> exit 0" || bad "expected exit 0, got $rc" "$o"
+check "probe D names it" "remote branches in acme/repo-ssh: skipped" "$o"
+check "probe E names it" "open PRs in acme/repo-ssh: skipped" "$o"
+o=$(run_ssh acme); rc=$?
+[[ $rc -eq 3 ]] && ok "own-org ssh:// remote is still probed by D -> exit 3" || bad "expected exit 3, got $rc" "$o"
+grep -Fq -- '--repo acme/repo-ssh' "$GH_CALL_LOG" && ok "own-org ssh:// remote is queried by E" \
+  || bad "no gh call for acme/repo-ssh: $(cat "$GH_CALL_LOG")"
+
+echo
 echo "T28e: probe D skips a DECLARED-retired clone only when GitHub says it is gone"
 # git runs the https helper from GIT_EXEC_PATH, so a stub there stands in for
 # GitHub without touching the network, while the origin stays a real GitHub URL.
