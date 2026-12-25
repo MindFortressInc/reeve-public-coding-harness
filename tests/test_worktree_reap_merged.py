@@ -207,10 +207,10 @@ class WorktreeReapMerged(unittest.TestCase):
     def test_hidden_or_secret_local_files_are_kept(self):
         for name, setup in (("skip", lambda p: (self.write(p, "skip-0.txt", "local"),
                                                  self.git(p, "update-index", "--skip-worktree", "skip-0.txt"))),
-                            ("env", lambda p: (self.write(p, ".git-exclude-env", ""),
+                            ("env", lambda p: (self.write(self.tmp, "ignore-env", ".env\n"),
                                                self.write(p, ".env", "KEY=only-copy"),
-                                               self.git(p, "config", "core.excludesFile", ".git-exclude-env"),
-                                               self.write(p, ".git-exclude-env", ".env\n.git-exclude-env\n")))):
+                                               self.git(p, "config", "core.excludesFile",
+                                                        os.path.join(self.tmp, "ignore-env"))))):
             with self.subTest(name):
                 path = self.merged(branch=name, number=len(self.prs) + 1)
                 setup(path)
