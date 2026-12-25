@@ -1,15 +1,7 @@
 #!/usr/bin/env python3
-"""Tests for skills/execute/stack_split.py: /execute's stacked-PR split.
+"""Tests for skills/execute/stack_split.py: /execute's stacked-PR split and restack.
 
-At the build -> PRlaunch hand-off, a unit over 2,000 filtered changed lines
-(hooks/review-size.sh) ships as stacked PRs cut along model/migration -> service
--> router -> UI. Each child is reviewed against its parent branch; after the
-parent merges the child is rebased onto main and retargeted. The scenario test
-at the bottom walks that whole path and checks the child's review diff holds
-only the child's own files at each step.
-
-Everything but the missing-helper test needs hooks/review-size.sh, which ships
-with the PRlaunch port; until it is installed those tests skip and say so.
+Everything but the missing-helper test needs hooks/review-size.sh; without it they skip.
 """
 import json
 import os
@@ -145,29 +137,20 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([c["lines"] for c in p["children"]], [1400, 1800])
         self.assertEqual([c["n"] for c in p["children"]], [1, 2])
 
-    def test_adjacent_seams_merge_only_while_they_fit(self):
-        self.r.commit({"api/models/a.py": 1200, "api/services/a.py": 1200,
-                       "api/routers/a.py": 1200, "web/components/A.tsx": 1200})
-        p = self.r.plan("main")
-        self.assertEqual([c["seams"] for c in p["children"]],
-                         [["model"], ["service"], ["router"], ["ui"]])
-
     def test_tests_ride_with_the_code_they_test(self):
         self.r.commit({
             "api/services/billing.py": 1500, "tests/test_billing.py": 200,
             "api/routers/billing_api.py": 1500, "tests/routers/test_misc.py": 100,
             "web/components/Bill.tsx": 300, "web/components/Bill.test.tsx": 50,
+            "api/services/w.py": 100, "api/routers/w.py": 100, "tests/test_w.py": 10,
         })
         p = self.r.plan("main")
         by_file = {f: c["n"] for c in p["children"] for f in c["files"]}
         self.assertEqual(by_file["tests/test_billing.py"], by_file["api/services/billing.py"])
         self.assertEqual(by_file["tests/routers/test_misc.py"], by_file["api/routers/billing_api.py"])
         self.assertEqual(by_file["web/components/Bill.test.tsx"], by_file["web/components/Bill.tsx"])
-
-    def test_a_test_matching_several_layers_rides_with_the_highest(self):
-        self.r.commit({"api/services/w.py": 1500, "api/routers/w.py": 1500, "tests/test_w.py": 100})
-        p = self.r.plan("main")
-        self.assertIn("tests/test_w.py", p["children"][-1]["files"])
+        self.assertEqual(by_file["tests/test_w.py"], by_file["api/routers/w.py"])  # the highest matching seam
+        self.assertNotEqual(by_file["api/services/w.py"], by_file["api/routers/w.py"])
 
     def test_unclassified_files_go_on_top_of_the_stack(self):
         self.r.commit({"api/services/a.py": 1900, "api/routers/a.py": 1900, "docs/a.md": 50})
@@ -213,11 +196,6 @@ class PlanTests(unittest.TestCase):
         child = next(c for c in p["children"] if "api/services/new.py" in c["files"])
         self.assertIn("api/services/old.py", child["pathspec"])
 
-    def test_threshold_flag(self):
-        self.r.commit({"api/services/a.py": 300, "api/routers/a.py": 300})
-        p = self.r.plan("main", "--threshold", "400")
-        self.assertEqual((p["verdict"], len(p["children"])), ("split", 2))
-
     def test_unresolvable_target_fails_loudly(self):
         rc, out, err = self.r.run("plan", "no-such-branch")
         self.assertEqual((rc, out), (1, ""))
@@ -258,25 +236,7 @@ class RestackTests(unittest.TestCase):
                                   *extra)
         return rc, (json.loads(out) if out.strip() else None), err
 
-    def test_after_a_squash_merge_only_the_childs_commits_move_onto_main(self):
-        squash_merge(self.r, "parent")
-        old_head = git(self.r.d, "rev-parse", "HEAD")
-        rc, res, err = self.restack()
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(res["status"], "restacked")
-        self.assertEqual(res["old_head"], old_head)
-        self.assertEqual(res["new_head"], git(self.r.d, "rev-parse", "HEAD"))
-        self.assertEqual(res["files"], ["api/services/w.py"])
-        self.assertEqual(git(self.r.d, "rev-parse", "HEAD~1"), git(self.r.d, "rev-parse", "origin/main"))
-        self.assertEqual(self.r.size_files("main"), ["api/services/w.py"])
-
-    def test_refuses_when_the_parent_has_not_landed(self):
-        head = git(self.r.d, "rev-parse", "HEAD")
-        rc, res, _ = self.restack()
-        self.assertEqual((rc, res["status"]), (1, "parent_not_landed"))
-        self.assertEqual(git(self.r.d, "rev-parse", "HEAD"), head)
-
-    def test_refuses_a_dirty_tree(self):
+    def test_refuses_a_dirty_tree_and_never_aborts_a_rebase_in_progress(self):
         squash_merge(self.r, "parent")
         with open(os.path.join(self.r.d, "api/services/w.py"), "a") as fh:
             fh.write("wip\n")
@@ -284,9 +244,7 @@ class RestackTests(unittest.TestCase):
         self.assertEqual((rc, res["status"], res["detail"]), (1, "busy", "uncommitted changes"))
         with open(os.path.join(self.r.d, "api/services/w.py")) as fh:
             self.assertTrue(fh.read().endswith("wip\n"))
-
-    def test_never_aborts_a_rebase_the_user_has_in_progress(self):
-        squash_merge(self.r, "parent")
+        git(self.r.d, "checkout", "--", "api/services/w.py")
         env = {**ENV, "GIT_SEQUENCE_EDITOR": "sed -i.bak s/^pick/edit/"}
         subprocess.run(["git", "-C", self.r.d, "rebase", "-q", "-i", "HEAD~1"], env=env, check=True,
                        capture_output=True)

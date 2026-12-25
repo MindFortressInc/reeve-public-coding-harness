@@ -1,8 +1,6 @@
 # Stacked split: one XL unit becomes stacked PRs
 
-`/execute` and `/orchestrate` read this at the build → `/PRlaunch` hand-off. Why: reviewer recall falls as a diff grows, and sharding one big review barely helps. A smaller PR helps CodeRabbit, deep-review and the human reviewer. The size is `hooks/review-size.sh`'s FILTERED count: lockfiles, generated code, build output, vendored trees and snapshots don't count, and Alembic migrations always do.
-
-`stack_split.py plan` needs `hooks/review-size.sh` (installed with the PRlaunch port). Without it, `plan` exits 1 and names the missing file; install it rather than guessing the size.
+`/execute` and `/orchestrate` read this at the build → `/PRlaunch` hand-off: reviewer recall falls as a diff grows, and sharding one big review barely helps. The size is `hooks/review-size.sh`'s FILTERED count (lockfiles, generated code, build output, vendored trees and snapshots don't count). Without that helper, `plan` exits 1 and names it; install it rather than guessing the size.
 
 ## 1. Before building: the plan already crosses 2,000
 
@@ -24,7 +22,7 @@ python3 -I ~/.claude/skills/execute/stack_split.py plan <target> > <scratchpad>/
 | `split` | the procedure below |
 | `unsplittable` | one file or one directory run carries the excess. Split it by hand along a seam you can name, or waive it |
 
-A child with `"over": true` is still over the threshold. Split that child by hand, or waive it on its own unit row.
+A child with `"over": true` is still over the threshold: split it by hand, or waive it on its own unit row.
 
 **Waiver (the escape hatch).** A mechanical diff ships whole: a rename, codegen the filter misses, or a vendored tree. Write the one-line reason (at most 200 characters) with the Write tool to `split_waived.txt` in the PRlaunch unit dir of the branch that ships whole, so no shell quoting touches it. PRlaunch's Phase 6 unit row reads it into `split_waived`. `ledger-append.sh` warns `dropping split_waived` on a blank, multi-line or longer reason and keeps the row without it. "It's all one feature" is not a waiver.
 
@@ -54,7 +52,7 @@ git switch --no-overwrite-ignore <child branch> &&
 python3 -I ~/.claude/skills/execute/stack_split.py restack --old-parent "$OLD" --onto origin/<default>
 ```
 
-This runs `git rebase --onto origin/<default> <old base>`, where the old base is merge-base(child, `$OLD`), plus what the child merged from `<default>`, so only the child's own commits move. A plain linear rebase silently drops what the child's merge commits added. The script catches that and restores the missing content in one commit, listed in `restored`. A rerun prints `already_restacked`.
+Only the child's own commits move onto `<default>`. What a linear rebase would drop from the child's merge commits comes back in one commit, listed in `restored`. A rerun prints `already_restacked`.
 
 It refuses with exit 1 and leaves HEAD alone in these cases; `status` says which:
 - `busy`: uncommitted changes, a detached HEAD, a rebase, merge or cherry-pick in progress, or an untracked or ignored file (a local `.env`) where the rebase would write. Move that file aside.

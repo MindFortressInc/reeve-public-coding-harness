@@ -1,46 +1,32 @@
 #!/usr/bin/env python3
 """Split an XL unit into stacked PRs, and restack a child after its parent merges.
+The procedure around both is skills/execute/stacked-split.md.
 
   stack_split.py plan [-C <dir>] [<target>] [--threshold N]
-      Reads hooks/review-size.sh --json for <target>...HEAD (same target rules)
-      and prints one JSON object:
+      Measures <target>...HEAD with hooks/review-size.sh --json and prints
         {"range", "base", "head", "raw", "filtered", "threshold", "verdict",
          "children": [{"n", "seams", "lines", "over", "files", "pathspec", "diff_cmd"}]}
-      verdict: "ship" (filtered <= threshold, children []), "split" (2+
-      children, bottom first) or "unsplittable" (one child: a single file or
-      directory run holds the excess; split by hand or waive). A child with
-      "over": true is still over the threshold. Files are cut
-      along model/migration -> service -> router -> ui, then "other" on top.
-      A test rides with the highest seam whose source shares its stem, else
-      with its own directory's seam, else "other". Adjacent groups merge while
-      they fit; a group over the threshold is packed by path, whole files
-      only. Excluded files (lockfiles, generated) count 0 but still ship.
-      Build child k with `<diff_cmd> | git apply --index` (literal paths) on
-      top of child k-1, or on <base> for k=1.
+      verdict: "ship" (filtered <= threshold, no children), "split" (2+
+      children, bottom first) or "unsplittable" (one child). "over": true
+      marks a child still over the threshold. Files are cut along
+      model/migration -> service -> router -> ui, then "other" on top. A test
+      rides with the highest seam whose source shares its stem, else with its
+      own directory's seam. Adjacent groups merge while they fit; a group over
+      the threshold is packed by path, whole files only. Excluded files
+      (lockfiles, generated) count 0 but still ship.
 
   stack_split.py restack [-C <dir>] --old-parent <sha> [--onto <ref>] [--cascade]
-      After the parent PR merged: moves HEAD's own commits (those not
-      reachable from <old-parent>, the parent's last head, nor from the
-      <onto> commits the child merged) onto <onto> (default origin/HEAD,
-      else origin/main) with `git rebase --onto`. Refuses, HEAD unchanged:
-      busy (uncommitted changes, detached HEAD, a rebase/merge/cherry-pick
-      in progress, or an untracked or ignored file where the rebase would
-      write); remote_ahead (origin/<branch> has commits HEAD has no copy
-      of: pull them first); parent_not_landed (merging <old-parent> into
-      <onto> would change it; true for merge, rebase and squash landings;
-      --cascade skips this when <onto> is the child below, just restacked);
-      conflict. HEAD already on <onto> is "already_restacked". A linear
-      rebase drops what the child's merge commits added, so the result is
-      checked against `git merge-tree` of the same three points and any
-      missing content is restored in one commit ("restack: keep the merge
-      resolutions"). Pushes nothing: push with
-      --force-with-lease=refs/heads/<branch>:<remote_head>.
+      Rebases HEAD's own commits (not reachable from <old-parent>, nor from the
+      <onto> commits the child merged) onto <onto> (default origin/HEAD, else
+      origin/main), and restores in one commit what the linear rebase dropped
+      from the child's merge commits. Pushes nothing. Refuses, HEAD unchanged:
+      busy, remote_ahead, parent_not_landed (--cascade skips it), conflict.
       Prints {"status", "old_head", "new_head", "old_base", "onto",
       "remote_head", "restored", "files", "detail"}.
 
-Exit: 0 ok; 1 plan: review-size failed or hooks/review-size.sh is missing; restack: refused (status and detail
-say why), HEAD unchanged; 2 usage or git error.
+Exit: 0 ok; 1 plan: review-size.sh missing or failed; restack: refused; 2 usage or git error.
 """
+import argparse
 import json
 import os
 import re
@@ -66,7 +52,6 @@ NAME = {
 }
 TEST_DIR = re.compile(r"(^|/)(tests?|__tests__|specs?)/")
 TEST_NAME = re.compile(r"(^test_.+|.+_test\.[^.]+|.+\.(test|spec)\.[^.]+)$")
-GIT_TIMEOUT = 120
 
 
 class Refused(Exception):
@@ -79,10 +64,7 @@ def die(msg, rc):
 
 
 def git(cwd, *args, check=True):
-    try:
-        p = subprocess.run(["git", "-C", cwd, *args], text=True, capture_output=True, timeout=GIT_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        die(f"git {args[0]} exceeded {GIT_TIMEOUT}s", 2)
+    p = subprocess.run(["git", "-C", cwd, *args], text=True, capture_output=True)
     if check and p.returncode:
         die(f"git {' '.join(args[:2])} failed: {p.stderr.strip()}", 2)
     return p
@@ -230,45 +212,32 @@ def restack(cwd, old_parent, onto, cascade=False):
 
     def has(a, b):
         return not git(cwd, "merge-base", "--is-ancestor", a, b, check=False).returncode
-    # Someone else's commits on origin/<branch> (a GitHub suggestion, a babysit fix) that the
-    # lease push would erase. A copy of each in HEAD (a rerun after the restack) is not foreign,
-    # and neither is a merge that adds nothing of its own (GitHub's Update branch).
-    foreign = []
+    # Commits on origin/<branch> the lease push would erase: not ones HEAD has a copy of (a rerun),
+    # nor a merge that adds nothing of its own (GitHub's Update branch).
     if remote:
         rng = (f"{head}...{remote}", f"^{parent}", f"^{onto_sha}")
         foreign = git(cwd, "rev-list", "--cherry-pick", "--right-only", "--no-merges", *rng).stdout.split()
-        for m in git(cwd, "rev-list", "--right-only", "--min-parents=2", *rng).stdout.split():
-            clean = merge_tree(cwd, *git(cwd, "rev-parse", f"{m}^1", f"{m}^2").stdout.split())
-            if clean.returncode or clean.stdout.split()[0] != git(cwd, "rev-parse", f"{m}^{{tree}}").stdout.strip():
-                foreign.append(m)
-    if foreign:
-        res["detail"] = f"origin/{branch} has {len(foreign)} commit(s) HEAD lacks, e.g. {foreign[0][:12]}"
-        raise Refused("remote_ahead", res)
-    if not cascade:
-        landed = merge_tree(cwd, onto_sha, parent)
-        if landed.returncode or landed.stdout.split()[0] != git(cwd, "rev-parse", f"{onto_sha}^{{tree}}").stdout.strip():
-            raise Refused("parent_not_landed", res)
+        foreign += [m for m in git(cwd, "rev-list", "--right-only", "--min-parents=2", *rng).stdout.split()
+                    if merge_tree(cwd, *git(cwd, "rev-parse", f"{m}^1", f"{m}^2").stdout.split()) != tree(cwd, m)]
+        if foreign:
+            res["detail"] = f"origin/{branch} has {len(foreign)} commit(s) HEAD lacks, e.g. {foreign[0][:12]}"
+            raise Refused("remote_ahead", res)
+    if not cascade and merge_tree(cwd, onto_sha, parent) != tree(cwd, onto_sha):
+        raise Refused("parent_not_landed", res)
     res["old_base"] = old_base = git(cwd, "merge-base", head, parent).stdout.strip()
     if has(onto_sha, head) and has(old_base, onto_sha):
         res["status"], res["files"] = "already_restacked", changed(cwd, onto_sha, head)
         return res
-    # The child's own work is HEAD against both sides it took in: the parent's and, when the
-    # child merged <onto> past that, <onto>'s. From old_base alone, a change the child merged
-    # and <onto> later reverted would be restored, and <onto> re-editing it would conflict.
+    # Base the replay on both sides the child took in (parent and <onto>), or a change the child
+    # merged from <onto> and <onto> later reverted comes back.
     base, fork = old_base, git(cwd, "merge-base", head, onto_sha).stdout.strip()
     if not has(fork, old_base):
-        syn = merge_tree(cwd, old_base, fork)
-        if syn.returncode:
-            res["detail"] = "the child merged <onto> past the parent's base, and the two sides conflict"
+        if not (syn := merge_tree(cwd, old_base, fork)):
             raise Refused("conflict", res)
-        base = git(cwd, "commit-tree", syn.stdout.split()[0], "-p", old_base, "-p", fork,
-                   "-m", "restack base").stdout.strip()
-    want = merge_tree(cwd, "--merge-base", base, onto_sha, head)
-    if want.returncode:
+        base = git(cwd, "commit-tree", syn, "-p", old_base, "-p", fork, "-m", "restack base").stdout.strip()
+    if not (want_tree := merge_tree(cwd, "--merge-base", base, onto_sha, head)):
         raise Refused("conflict", res)
-    want_tree = want.stdout.split()[0]
-    # Paths the replay writes that HEAD does not track: what <onto> adds, and what a replayed
-    # commit adds, even when a later one deletes it again.
+    # Paths the replay writes that HEAD does not track, including ones a later commit deletes again.
     names = ["-z", "--name-only", "--no-renames", "--diff-filter=A"]
     tracked = set(git(cwd, "ls-tree", "-r", "-z", "--full-tree", "--name-only", head).stdout.split("\0"))
     added = git(cwd, "diff", *names, head, onto_sha).stdout.split("\0")
@@ -282,7 +251,7 @@ def restack(cwd, old_parent, onto, cascade=False):
         git(cwd, "rebase", "--abort", check=False)
         raise Refused("conflict", res)
     new = rev(cwd, "HEAD")
-    if git(cwd, "rev-parse", f"{new}^{{tree}}").stdout.strip() != want_tree:
+    if tree(cwd, new) != want_tree:
         res["restored"] = changed(cwd, new, want_tree)
         fix = git(cwd, "commit-tree", want_tree, "-p", new, "-m",
                   "restack: keep the merge resolutions").stdout.strip()
@@ -294,11 +263,15 @@ def restack(cwd, old_parent, onto, cascade=False):
 
 
 def merge_tree(cwd, *args):
-    """git merge-tree --write-tree: exit 0 clean, 1 conflicts; anything else is a git error."""
+    """The tree of a clean `git merge-tree --write-tree`, or "" when it conflicts."""
     p = git(cwd, "merge-tree", "--write-tree", *args, check=False)
     if p.returncode not in (0, 1):
         die(f"git merge-tree failed (it needs git 2.40+): {(p.stderr or p.stdout).strip()}", 2)
-    return p
+    return "" if p.returncode else p.stdout.split()[0]
+
+
+def tree(cwd, ref):
+    return git(cwd, "rev-parse", f"{ref}^{{tree}}").stdout.strip()
 
 
 def changed(cwd, a, b):
@@ -306,33 +279,24 @@ def changed(cwd, a, b):
 
 
 def main(argv):
-    usage = __doc__.split("\n\n")[1]
-    if not argv or argv[0] not in ("plan", "restack"):
-        die(f"usage:\n{usage}", 2)
-    cmd, rest = argv[0], argv[1:]
-    opts, pos, cascade = {"-C": ".", "--threshold": str(THRESHOLD), "--old-parent": "", "--onto": ""}, [], False
-    while rest:
-        a = rest.pop(0)
-        if a == "--cascade" and cmd == "restack":
-            cascade = True
-        elif a in opts:
-            if not rest:
-                die(f"{a} needs a value", 2)
-            opts[a] = rest.pop(0)
-        elif a.startswith("-"):
-            die(f"unknown option {a}", 2)
-        else:
-            pos.append(a)
-    cwd = opts["-C"]
-    if cmd == "plan":
-        if len(pos) > 1 or not opts["--threshold"].isdigit() or opts["--old-parent"] or opts["--onto"]:
-            die(f"usage:\n{usage}", 2)
-        print(json.dumps(plan(cwd, pos[0] if pos else "", int(opts["--threshold"]))))
+    ap = argparse.ArgumentParser(prog="stack_split.py", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    pl = sub.add_parser("plan")
+    pl.add_argument("target", nargs="?", default="")
+    pl.add_argument("--threshold", type=int, default=THRESHOLD)
+    rs = sub.add_parser("restack")
+    rs.add_argument("--old-parent", required=True)
+    rs.add_argument("--onto", default="")
+    rs.add_argument("--cascade", action="store_true")
+    for sp in (pl, rs):
+        sp.add_argument("-C", dest="cwd", default=".")
+    a = ap.parse_args(argv)
+    if a.cmd == "plan":
+        print(json.dumps(plan(a.cwd, a.target, a.threshold)))
         return 0
-    if pos or not opts["--old-parent"]:
-        die(f"usage:\n{usage}", 2)
     try:
-        print(json.dumps(restack(cwd, opts["--old-parent"], opts["--onto"], cascade)))
+        print(json.dumps(restack(a.cwd, a.old_parent, a.onto, a.cascade)))
         return 0
     except Refused as e:
         status, res = e.args
