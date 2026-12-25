@@ -95,6 +95,8 @@ check "--timeout 00 denied"        "$(j Bash 'pytest tests/a --timeout 00 -n 2')
 check "--timeout=0.0 denied"       "$(j Bash 'pytest tests/a --timeout=0.0')"                          DENY "pytest-timeout"
 check "--timeout=-1 denied"        "$(j Bash 'pytest tests/a --timeout=-1')"                           DENY "pytest-timeout"
 check "-o timeout=0 denied"        "$(j Bash 'pytest tests/a -o timeout=0')"                           DENY "pytest-timeout"
+check "-o=timeout=nan denied"      "$(j Bash 'pytest tests/a -o=timeout=nan')"                         DENY "pytest-timeout"
+check "-p no:timeout denied"       "$(j Bash 'pytest tests/a -p no:timeout')"                          DENY "pytest-timeout"
 check "--timeout=900 allowed"      "$(j Bash 'pytest tests/a --timeout=900')"                          ALLOW
 
 # --- machine-wide worker total (TEST_MAX_TOTAL_WORKERS=6 here)

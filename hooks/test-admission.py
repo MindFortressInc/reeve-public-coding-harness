@@ -1354,21 +1354,24 @@ def over_cap(val):
 
 
 def timeout_disabled(args):
-    """pytest-timeout switches off for any value <= 0, from --timeout or `-o timeout=`."""
+    """pytest-timeout runs only for a value > 0 (from --timeout or `-o timeout=`),
+    and not at all under `-p no:timeout`."""
     vals = []
     for k, tok in enumerate(args):
         nxt = args[k + 1] if k + 1 < len(args) else ""
+        if tok in ("-p", "-pno:timeout") and (tok != "-p" or nxt == "no:timeout"):
+            return True
         if tok == "--timeout":
             vals.append(nxt)
         elif tok.startswith("--timeout="):
             vals.append(tok[10:])
         elif tok in ("-o", "--override-ini") and nxt.startswith("timeout="):
             vals.append(nxt[8:])
-        elif tok.startswith(("-otimeout=", "--override-ini=timeout=")):
-            vals.append(tok.split("=", 2)[-1])
+        elif tok.startswith(("-otimeout=", "-o=timeout=", "--override-ini=timeout=")):
+            vals.append(tok.split("timeout=", 1)[1])
     for v in vals:
         try:
-            if float(v) <= 0:
+            if not float(v) > 0:  # nan too
                 return True
         except ValueError:
             pass
