@@ -102,14 +102,10 @@ deny() {
   exit 0
 }
 
-# Refuse to cut a branch from a LOCAL default branch (main/develop/...) that is
-# not an ancestor of its remote. A local `main` once sat on an open PR's head,
-# 23 commits ahead of origin/main; every branch cut from it silently carried
-# three unmerged PRs (a one-line fix became a 17-file diff). Runs before the
-# LINEAR_SKIP hatch: contamination has nothing to do with the branch NAME. Only
-# the default branch is checked -- stacking on a local feature branch is
-# legitimate; an explicit remote start point (origin/main) never is local.
-# Fail-open on anything it cannot resolve. Same verb precedence as above.
+# Diverged-base check (see header). Runs before the LINEAR_SKIP hatch: the base
+# has nothing to do with the branch NAME. Only the default branch is checked --
+# stacking on a local feature branch is legitimate. Fail-open on anything it
+# cannot resolve. Same verb precedence as above.
 create_seg=$(grep -oiE '(checkout +-[bB]|switch +-[cC]) +[^;&|]*' <<<"$scan" | head -1)
 [ -z "$create_seg" ] && create_seg=$(grep -oiE 'worktree +add +[^;&|]*' <<<"$scan" | head -1)
 [ -z "$create_seg" ] && create_seg=$(grep -oiE 'git +branch +[^-][^;&|]*' <<<"$scan" | head -1)

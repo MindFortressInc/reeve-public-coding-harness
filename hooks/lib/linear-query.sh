@@ -5,11 +5,8 @@
 # `exit`, no `set` -- the caller's shell options and its failure policy are its
 # own. This shares the TRANSPORT only: each caller decides what an empty or
 # error response means (branch-name-gate fails open, collision-check reports
-# DEGRADED, the startwork/reconcile writers no-op).
-#
-# Callers source it relative to their RESOLVED script path (the test harness
-# symlinks individual hooks into a scratch HOME) and must cope with it being
-# absent.
+# DEGRADED, the startwork/reconcile writers no-op). Callers must cope with it
+# being absent.
 #
 # Config via environment, read at CALL time. Nothing has a default team or key:
 #   LINEAR_API_KEY      your Linear personal API key, OR

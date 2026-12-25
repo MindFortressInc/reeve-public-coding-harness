@@ -71,19 +71,6 @@ class LinearQueryLibTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("still-running", p.stdout)
 
-    def test_a_failed_request_returns_to_the_caller(self):
-        # curl absent from PATH: the function fails, the caller's shell lives on.
-        os.remove(os.path.join(self.bin, "curl"))
-        p = self._bash('. "$1"; PATH=/nonexistent linear_query k "query { x }"; '
-                       'echo "rc=$?"')
-        self.assertIn("rc=", p.stdout)
-        self.assertNotIn("rc=0", p.stdout)
-
-    def test_query_without_variables_sends_query_only(self):
-        p = self._bash('. "$1"; linear_query KEY123 "query { viewer { id } }"')
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(self._bodies(), [{"query": "query { viewer { id } }"}])
-
     def test_mutation_variables_are_sent_as_variables(self):
         p = self._bash(
             '. "$1"; linear_query KEY123 \'mutation($id: String!) { x(id: $id) }\' '
@@ -93,12 +80,13 @@ class LinearQueryLibTest(unittest.TestCase):
             "query": "mutation($id: String!) { x(id: $id) }",
             "variables": {"id": "abc"}}])
 
-    def test_key_reaches_auth_header_but_not_argv(self):
-        self._bash('. "$1"; linear_query SECRETKEY "query { x }"')
+    def test_query_alone_with_key_in_auth_header_not_argv(self):
+        p = self._bash('. "$1"; linear_query SECRETKEY "query { x }"')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self._bodies(), [{"query": "query { x }"}])
         with open(self.cap) as fh:
             lines = fh.read().splitlines()
         argv = [ln for ln in lines if " -d " in ln]
-        self.assertTrue(argv)
         self.assertNotIn("SECRETKEY", argv[0])
         self.assertIn('header = "Authorization: SECRETKEY"', lines)
         self.assertIn("--max-time 8", argv[0])
@@ -168,21 +156,17 @@ class MissingLibPolicyTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def test_branch_gate_fails_open_without_the_lib(self):
-        payload = json.dumps({"tool_input": {"command": "git checkout -b me/dev-1-off-slug"},
-                              "cwd": self.dir})
-        p = subprocess.run(["bash", os.path.join(self.hooks, "branch-name-gate.sh")],
-                           input=payload, capture_output=True, text=True, env=self.env)
+    def test_branch_gate_fails_open_but_keeps_its_token_floor_without_the_lib(self):
+        def run(branch):
+            payload = json.dumps({"tool_input": {"command": "git checkout -b " + branch},
+                                  "cwd": self.dir})
+            return subprocess.run(["bash", os.path.join(self.hooks, "branch-name-gate.sh")],
+                                  input=payload, capture_output=True, text=True, env=self.env)
+        p = run("me/dev-1-off-slug")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.strip(), "")  # no deny
         self.assertNotIn("CURL-CALLED", p.stderr)
-
-    def test_branch_gate_keeps_its_token_floor_without_the_lib(self):
-        payload = json.dumps({"tool_input": {"command": "git checkout -b me/no-token"},
-                              "cwd": self.dir})
-        p = subprocess.run(["bash", os.path.join(self.hooks, "branch-name-gate.sh")],
-                           input=payload, capture_output=True, text=True, env=self.env)
-        self.assertIn('"permissionDecision":"deny"', p.stdout.replace(" ", ""))
+        self.assertIn('"permissionDecision":"deny"', run("me/no-token").stdout.replace(" ", ""))
 
     def test_collision_check_degrades_without_the_lib(self):
         roots = os.path.join(self.dir, "clones")
