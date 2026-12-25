@@ -1,10 +1,6 @@
-"""launchd/headless-skill.sh exits with its child's real status.
-
-It used to end on a `{ ... }` group whose last command is the `exit=$rc` echo,
-so every fire -- a `timeout` kill (124), a crash, a non-zero from claude --
-reported 0 to launchd. Pinned: the child's status is the script's status, the
-EXIT trap still removes the lock, and a fire whose log cannot be opened is a
-failure even with rc=0 exported.
+"""launchd/headless-skill.sh exits with its child's real status, the EXIT
+trap still removes the lock, and a fire whose log cannot be opened is a failure
+even with rc=0 exported.
 
 Isolation: the REAL script runs under /bin/zsh with a sandbox HOME, and
 `$HOME/.local/bin/claude` is a stub, so the real claude binary is never

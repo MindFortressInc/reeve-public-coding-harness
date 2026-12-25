@@ -1,44 +1,26 @@
 #!/usr/bin/env python3
 """Reap temp dirs this repo's own tests leaked into $TMPDIR.
 
-A test that calls mkdtemp() and never removes the result leaves one dir per run;
-on a machine that runs the suite all day (a self-hosted CI runner, a fleet of
-agent workers) that is hundreds of thousands of entries and eventually a full
-disk. tests/test_tmp_leak_ratchet.py stops new leaks at the source; this script
-clears the backlog and anything a crashed or killed run leaves behind.
-
-OPT-IN. Nothing runs it unless you do, or you load the example launchd job in
-launchd/examples/. It is a DRY RUN unless you pass --apply.
-
-Safe by construction. An entry is removed only when ALL of these hold:
-  - it is a top-level entry of the temp dir whose name is an allowlisted prefix
-    (a literal from one of this repo's tests) followed by the random suffix
-    mkdtemp/mktemp appends, and nothing else
+OPT-IN, and a DRY RUN unless --apply. An entry is removed only when ALL hold:
+  - it is a top-level entry of the temp dir named an allowlisted test prefix
+    plus the exact random suffix mkdtemp/mktemp appends
   - it is not a symlink; nothing under it is followed either
   - it is owned by the user running this
-  - its own mtime is at least --min-age-hours old (default 6, and --apply
-    refuses less), checked again immediately before removal
-  - no live process has it, or anything under it, as cwd or as an open file.
-    One `lsof` snapshot, matched by path prefix; never `lsof +D`. If that
-    snapshot cannot be taken, or looks truncated (lsof killed, crashed, or
-    missing this very process), --apply refuses to delete anything.
+  - its mtime is at least --min-age-hours old (default 6; --apply refuses
+    less), checked again right before removal
+  - no live process holds it or anything under it (cwd or open file), per one
+    complete `lsof` snapshot; if that snapshot is missing or truncated,
+    --apply deletes nothing
 
-macOS only: Chrome's code-sign clones are reaped the same way. At launch,
-Chrome copies itself to <T>/../X/<bundle>.code_sign_clone/code_sign_clone.XXXXXX
-and removes the copy only on a clean exit, so every crashed or killed instance
-(Playwright, other automation) strands a multi-GB copy there. Each Chrome
-<bundle>.code_sign_clone dir (com.google.chrome*, any case) is a second root
-whose only allowlisted names are `code_sign_clone.` plus the 6-char mktemp
-suffix. A copy is live when lsof shows a process holding it, or when a running
-Chrome browser started at most OWNER_SLACK before the copy was born: a Chrome
-started by direct exec (Playwright, headless) runs from /Applications and holds
-nothing in its copy, but makes the copy seconds after it starts. One ps snapshot
-supplies those start times; if it cannot be read, --apply refuses, as it does
-for lsof. Clone roots are derived from the default temp dir only: with --dir,
-pass --clone-dir to add one.
+macOS: Chrome copies itself to <T>/../X/<bundle>.code_sign_clone/
+code_sign_clone.XXXXXX at launch and removes the copy only on a clean exit,
+so each crashed instance strands a multi-GB copy. Those copies are reaped the
+same way, and one is also live when a running Chrome browser started at most
+OWNER_SLACK before it was born (a directly exec'd Chrome holds nothing in its
+copy). One ps snapshot supplies the start times; without it --apply refuses.
+Clone roots come from the default temp dir only: with --dir, pass --clone-dir.
 
-The temp dir is streamed with os.scandir, never listed into memory. Output is
-one summary line per root: the temp dir, then each clone dir.
+Prints one summary line per root.
 
 usage: tmp-reaper.py [--apply] [--dir DIR] [--clone-dir DIR]... [--min-age-hours H]
 """
@@ -76,11 +58,6 @@ CLONE_RE = re.compile(r"code_sign_clone\.[A-Za-z0-9]{6}")  # mktemp's XXXXXX
 LSOF = os.environ.get("TMP_REAPER_LSOF", "/usr/sbin/lsof")
 PS = os.environ.get("TMP_REAPER_PS", "/bin/ps")
 OWNER_SLACK = 300  # s from a browser's start to its copy's birth; measured 4-6s
-
-
-def default_dir():
-    # launchd agents inherit TMPDIR; gettempdir() covers a bare environment.
-    return os.environ.get("TMPDIR") or tempfile.gettempdir()
 
 
 def clone_roots(tmp):
@@ -133,14 +110,11 @@ def lsof_paths():
 
 
 def chrome_starts():
-    """Start times (epoch s) of every running Chrome browser process (not its
-    helpers), or None when the ps snapshot cannot be taken or looks truncated.
-    ucomm is the kernel's name for the executed file (16 chars: helpers read
-    "Google Chrome He"), so a Chrome launched via a symlink or a different
-    argv[0] still counts. Chrome for Testing's browser and helpers both
-    truncate to "Google Chrome fo", so a Chrome-named process whose parent is
-    a Chrome-named browser is a helper too: the browser spawns every helper
-    (measured). UTC keeps lstart unambiguous across DST."""
+    """Start times (epoch s) of every running Chrome browser (not its helpers),
+    or None when the ps snapshot cannot be taken or looks truncated. ucomm is
+    the executed file's name cut to 16 chars ("Google Chrome He" for helpers);
+    Chrome for Testing's browser and helpers both read "Google Chrome fo", so
+    one whose parent is Chrome-named is a helper. UTC keeps lstart unambiguous."""
     try:
         proc = subprocess.run([PS, "-axo", "pid=,ppid=,lstart=,ucomm="], capture_output=True,
                               text=True, errors="replace", timeout=60,
@@ -180,14 +154,9 @@ def owned_clones(root, starts):
     return owned
 
 
-def busy_names(root, paths=None):
+def busy_names(root, paths):
     """Top-level names under `root` that a live process holds as cwd, an open
-    file or a mapped executable. `paths` is one lsof_paths() snapshot (taken
-    here when omitted); None when the snapshot could not be taken."""
-    if paths is None:
-        paths = lsof_paths()
-    if paths is None:
-        return None
+    file or a mapped executable, per one lsof_paths() snapshot."""
     roots = {p.rstrip("/") for p in (os.path.abspath(root), os.path.realpath(root),
                                      canonical(root))}
     for r in list(roots):
@@ -233,7 +202,7 @@ def remove(name, dir_fd):
     return freed + _blocks(st)
 
 
-def reap(root, apply=False, min_age_hours=6.0, now=None, busy=None, uid=None,
+def reap(root, apply=False, min_age_hours=6.0, busy=None, uid=None,
          name_re=NAME_RE, nofollow=True):
     """Stream `root` and remove what passes every guard. Returns the counters.
     `busy` is busy_names(root); without it nothing may be deleted. `name_re`
@@ -243,68 +212,63 @@ def reap(root, apply=False, min_age_hours=6.0, now=None, busy=None, uid=None,
     Only the temp dir passes False: it may legitimately be one (/tmp)."""
     if apply and busy is None:
         raise ValueError("apply needs a live-process snapshot")
-    now = time.time() if now is None else now
     uid = os.getuid() if uid is None else uid
-    cutoff = now - min_age_hours * 3600
+    cutoff = time.time() - min_age_hours * 3600
     c = {"scanned": 0, "candidates": 0, "removed": 0, "errors": 0, "freed": 0,
          "other": 0, "symlink": 0, "not-owned": 0, "young": 0,
          "live": 0, "vanished": 0}
     root_fd = os.open(root, _DIR_FLAGS if nofollow else os.O_RDONLY | os.O_DIRECTORY)
     try:
-        _scan(root_fd, apply, cutoff, busy, uid, c, name_re)
+        with os.scandir(root_fd) as it:  # the fd checked above, not the path again
+            for e in it:
+                c["scanned"] += 1
+                name = e.name
+                if not name_re.fullmatch(name):
+                    c["other"] += 1
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except FileNotFoundError:  # its own test cleaned it up mid-scan
+                    c["vanished"] += 1
+                    continue
+                except OSError:
+                    c["errors"] += 1
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    c["symlink"] += 1
+                    continue
+                if st.st_uid != uid:
+                    c["not-owned"] += 1
+                    continue
+                if st.st_mtime > cutoff:
+                    c["young"] += 1
+                    continue
+                if busy is not None and name in busy:
+                    c["live"] += 1
+                    continue
+                c["candidates"] += 1
+                if not apply:
+                    continue
+                try:
+                    again = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                    if stat.S_ISLNK(again.st_mode):
+                        c["symlink"] += 1
+                        continue
+                    if again.st_uid != uid:
+                        c["not-owned"] += 1
+                        continue
+                    if again.st_mtime > cutoff:  # touched since the scan
+                        c["young"] += 1
+                        continue
+                    c["freed"] += remove(name, root_fd)
+                    c["removed"] += 1
+                except FileNotFoundError:
+                    c["vanished"] += 1
+                except (OSError, RecursionError):  # RecursionError: absurdly deep tree
+                    c["errors"] += 1
     finally:
         os.close(root_fd)
     return c
-
-
-def _scan(root_fd, apply, cutoff, busy, uid, c, name_re):
-    with os.scandir(root_fd) as it:  # the fd checked above, not the path again
-        for e in it:
-            c["scanned"] += 1
-            name = e.name
-            if not name_re.fullmatch(name):
-                c["other"] += 1
-                continue
-            try:
-                st = e.stat(follow_symlinks=False)
-            except FileNotFoundError:  # its own test cleaned it up mid-scan
-                c["vanished"] += 1
-                continue
-            except OSError:
-                c["errors"] += 1
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                c["symlink"] += 1
-                continue
-            if st.st_uid != uid:
-                c["not-owned"] += 1
-                continue
-            if st.st_mtime > cutoff:
-                c["young"] += 1
-                continue
-            if busy is not None and name in busy:
-                c["live"] += 1
-                continue
-            c["candidates"] += 1
-            if not apply:
-                continue
-            try:
-                again = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
-                if stat.S_ISLNK(again.st_mode):
-                    c["symlink"] += 1
-                    continue
-                if again.st_uid != uid:
-                    c["not-owned"] += 1
-                    continue
-                if again.st_mtime > cutoff:  # touched since the scan
-                    c["young"] += 1
-                    continue
-                c["freed"] += remove(name, root_fd)
-                c["removed"] += 1
-            except FileNotFoundError:
-                c["vanished"] += 1
-            except (OSError, RecursionError):  # RecursionError: absurdly deep tree
-                c["errors"] += 1
 
 
 def human(n):
@@ -323,8 +287,8 @@ def main(argv=None):
                          "beside $TMPDIR, only when --dir is not given)")
     ap.add_argument("--min-age-hours", type=float, default=6.0)
     a = ap.parse_args(argv)
-    root = a.dir or default_dir()
-    if not root or not os.path.isdir(root):
+    root = a.dir or os.environ.get("TMPDIR") or tempfile.gettempdir()
+    if not os.path.isdir(root):
         print(f"tmp-reaper: no temp dir ({root!r})", file=sys.stderr)
         return 2
     if a.apply and not (math.isfinite(a.min_age_hours) and a.min_age_hours >= 6):
@@ -354,20 +318,10 @@ def main(argv=None):
         if not os.path.isdir(r):  # a derived clone dir removed since clone_roots()
             continue
         busy = None if paths is None or (clone and starts is None) else busy_names(r, paths)
-        try:
-            if clone and busy is not None:
-                busy |= owned_clones(r, starts)
-            c = reap(r, apply=a.apply, min_age_hours=a.min_age_hours, busy=busy,
-                     name_re=name_re, nofollow=clone)
-        except FileNotFoundError:
-            if not clone:
-                raise
-            # Removed since the isdir check above: nothing left to reap there,
-            # and one vanished root must not stop the roots after it.
-            print(f"tmp-reaper {time.strftime('%Y-%m-%dT%H:%M:%S')} dir={r} vanished "
-                  f"during inspection, skipped", flush=True)
-            t0 = time.time()
-            continue
+        if clone and busy is not None:
+            busy |= owned_clones(r, starts)
+        c = reap(r, apply=a.apply, min_age_hours=a.min_age_hours, busy=busy,
+                 name_re=name_re, nofollow=clone)
         errors += c["errors"]
         print(f"tmp-reaper {time.strftime('%Y-%m-%dT%H:%M:%S')} mode={'apply' if a.apply else 'dry-run'} "
               f"dir={r} scanned={c['scanned']} candidates={c['candidates']} "

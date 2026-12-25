@@ -1,10 +1,6 @@
-"""Ratchet: no test may create a temp dir it never removes.
-
-A test that makes a dir with a bare `tempfile.mkdtemp()` / `mktemp -d` and
-never deletes it adds one $TMPDIR entry per run. On a machine that runs the
-suite all day (a self-hosted CI runner, agent workers) that grows to hundreds
-of thousands of entries and a full disk. hooks/tmp-reaper.py clears a backlog;
-this test keeps new leaks out.
+"""Ratchet: no test may create a temp dir it never removes (each leak is one
+$TMPDIR entry per run; hooks/tmp-reaper.py clears a backlog, this keeps new
+leaks out).
 
 The check is static and per call site. A Python `tempfile.mkdtemp()`,
 `tempfile.mktemp()` or `tempfile.mkstemp()` (aliased imports included) whose
@@ -34,7 +30,6 @@ import ast
 import os
 import re
 import subprocess
-import sys
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,12 +47,6 @@ def is_test_path(path):
     if not (name.endswith(".py") or name.endswith(".sh")):
         return False
     return "tests" in parts[:-1] or name.startswith("test_")
-
-
-def _tracked_files():
-    out = subprocess.run(["git", "-C", REPO, "ls-files"], capture_output=True,
-                         text=True, check=True).stdout
-    return [p for p in out.splitlines() if is_test_path(p)]
 
 
 def _terminal_name(func):
@@ -247,9 +236,11 @@ def shell_leaks(src):
     return leaks
 
 
-def scan(paths=None):
+def scan():
     out = []
-    for rel in paths if paths is not None else _tracked_files():
+    tracked = subprocess.run(["git", "-C", REPO, "ls-files"], capture_output=True,
+                             text=True, check=True).stdout.splitlines()
+    for rel in filter(is_test_path, tracked):
         full = os.path.join(REPO, rel)
         try:
             with open(full, encoding="utf-8") as fh:
@@ -278,83 +269,80 @@ class TmpLeakRatchet(unittest.TestCase):
 class CheckerSelfTest(unittest.TestCase):
     """The checker must catch the leak shapes that filled the disk, and pass the fixes."""
 
-    def leaks(self, src):
-        return python_leaks(src)
-
     def test_setup_mkdtemp_without_cleanup_is_caught(self):
         src = ("import tempfile\nclass T:\n    def setUp(self):\n"
                "        self.tmp = tempfile.mkdtemp(prefix='babysit-test-')\n")
-        self.assertEqual(len(self.leaks(src)), 1)
+        self.assertEqual(len(python_leaks(src)), 1)
 
     def test_addcleanup_after_mkdtemp_passes(self):
         src = ("import tempfile, shutil\nclass T:\n    def setUp(self):\n"
                "        self.tmp = tempfile.mkdtemp()\n"
                "        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)\n")
-        self.assertEqual(self.leaks(src), [])
+        self.assertEqual(python_leaks(src), [])
 
     def test_teardown_cleaning_one_dir_does_not_cover_another(self):
         src = ("import tempfile, shutil\nclass T:\n    def setUp(self):\n"
                "        self.a = tempfile.mkdtemp()\n        self.b = tempfile.mkdtemp()\n"
                "    def tearDown(self):\n        shutil.rmtree(self.a)\n")
-        self.assertEqual([ln for ln, _ in self.leaks(src)], [5])
+        self.assertEqual([ln for ln, _ in python_leaks(src)], [5])
 
     def test_base_class_teardown_covers_subclass(self):
         src = ("import tempfile, shutil\nclass B:\n    def tearDown(self):\n"
                "        shutil.rmtree(self.tmp)\nclass T(B):\n    def setUp(self):\n"
                "        self.tmp = tempfile.mkdtemp()\n")
-        self.assertEqual(self.leaks(src), [])
+        self.assertEqual(python_leaks(src), [])
 
     def test_local_name_cleanup_in_another_method_does_not_count(self):
         src = ("import tempfile, shutil\nclass T:\n    def a(self):\n        d = tempfile.mkdtemp()\n"
                "    def b(self):\n        d = tempfile.mkdtemp()\n        shutil.rmtree(d)\n")
-        self.assertEqual([ln for ln, _ in self.leaks(src)], [4])
+        self.assertEqual([ln for ln, _ in python_leaks(src)], [4])
 
     def test_returned_or_wrapped_unbound_mkdtemp_is_caught(self):
         src = "import tempfile\ndef mk():\n    return tempfile.mkdtemp()\n"
-        self.assertEqual(len(self.leaks(src)), 1)
+        self.assertEqual(len(python_leaks(src)), 1)
 
     def test_wrapped_and_bound_is_judged_by_its_target(self):
         src = ("import tempfile, os, shutil\ndef t():\n    d = os.path.realpath(tempfile.mkdtemp())\n"
                "    try:\n        pass\n    finally:\n        shutil.rmtree(d)\n")
-        self.assertEqual(self.leaks(src), [])
+        self.assertEqual(python_leaks(src), [])
 
     def test_dir_under_an_owned_parent_is_not_a_tmpdir_entry(self):
-        self.assertEqual(self.leaks("import tempfile\ndef f(t):\n    r = tempfile.mkdtemp(dir=t)\n"), [])
-        self.assertEqual(len(self.leaks("import tempfile\ndef f():\n"
+        self.assertEqual(python_leaks("import tempfile\ndef f(t):\n    r = tempfile.mkdtemp(dir=t)\n"), [])
+        self.assertEqual(len(python_leaks("import tempfile\ndef f():\n"
                                         "    r = tempfile.mkdtemp(dir=tempfile.gettempdir())\n")), 1)
-        self.assertEqual(len(self.leaks("import tempfile\ndef f():\n    root = tempfile.gettempdir()\n"
+        self.assertEqual(len(python_leaks("import tempfile\ndef f():\n    root = tempfile.gettempdir()\n"
                                         "    r = tempfile.mkdtemp(dir=root)\n")), 1)
-        self.assertEqual(len(self.leaks("import tempfile, os\ndef f():\n"
+        self.assertEqual(len(python_leaks("import tempfile, os\ndef f():\n"
                                         "    root = os.getenv('TMPDIR') or tempfile.gettempdir()\n"
                                         "    r = tempfile.mkdtemp(dir=root)\n")), 1)
 
     def test_aliased_imports_are_still_tempfile(self):
-        self.assertEqual(len(self.leaks("from tempfile import mkdtemp as mk\ndef t():\n    d = mk()\n")), 1)
-        self.assertEqual(len(self.leaks("import tempfile as tf\ndef t():\n    d = tf.mkdtemp()\n")), 1)
+        self.assertEqual(len(python_leaks("from tempfile import mkdtemp as mk\ndef t():\n    d = mk()\n")), 1)
+        self.assertEqual(len(python_leaks("import tempfile as tf\ndef t():\n    d = tf.mkdtemp()\n")), 1)
 
     def test_pytest_tmp_path_factory_is_not_tempfile(self):
-        self.assertEqual(self.leaks("def t(tmp_path_factory):\n    d = tmp_path_factory.mktemp('x')\n"), [])
+        self.assertEqual(python_leaks("def t(tmp_path_factory):\n    d = tmp_path_factory.mktemp('x')\n"), [])
 
     def test_temp_files_need_removal_too(self):
         # a capture file made with mktemp() outlives the test just the same
-        self.assertEqual(len(self.leaks("import tempfile\ndef t():\n    p = tempfile.mktemp()\n")), 1)
-        self.assertEqual(len(self.leaks("import tempfile\ndef t():\n    fd, p = tempfile.mkstemp()\n")), 1)
-        self.assertEqual(self.leaks("import tempfile, os\nclass T:\n    def a(self):\n"
+        self.assertEqual(len(python_leaks("import tempfile\ndef t():\n    p = tempfile.mktemp()\n")), 1)
+        self.assertEqual(len(python_leaks("import tempfile\ndef t():\n    fd, p = tempfile.mkstemp()\n")), 1)
+        self.assertEqual(python_leaks("import tempfile, os\nclass T:\n    def a(self):\n"
                                     "        fd, p = tempfile.mkstemp()\n"
                                     "        self.addCleanup(os.unlink, p)\n"), [])
 
     def test_list_remove_is_not_a_filesystem_removal(self):
         src = "import tempfile\ndef t(items):\n    d = tempfile.mkdtemp()\n    items.remove(d)\n"
-        self.assertEqual(len(self.leaks(src)), 1)
+        self.assertEqual(len(python_leaks(src)), 1)
 
     def test_a_cleanup_must_actually_remove(self):
         src = ("import tempfile, os\nclass T:\n    def setUp(self):\n"
                "        self.tmp = tempfile.mkdtemp()\n        self.addCleanup(os.chdir, self.tmp)\n")
-        self.assertEqual(len(self.leaks(src)), 1)
+        self.assertEqual(len(python_leaks(src)), 1)
 
     def test_pragma_exempts_a_line(self):
         src = "import tempfile\nX = tempfile.mkdtemp()  # tmp-leak-ok: kept for inspection\n"
-        self.assertEqual(self.leaks(src), [])
+        self.assertEqual(python_leaks(src), [])
 
     def test_shell_mktemp_needs_rm(self):
         self.assertEqual(len(shell_leaks('T=$(mktemp -d)\necho "$T"\n')), 1)
@@ -376,7 +364,4 @@ class CheckerSelfTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--list"]:
-        print("\n".join(scan()))
-    else:
-        unittest.main()
+    unittest.main()

@@ -56,9 +56,6 @@ rc=1
   rc=$?
   echo "=== $(date '+%F %T %z') [$NAME] exit=$rc"
 } >>"$LOG" 2>&1
-# Hand launchd the child's real status (a timeout kill stays 124), so
-# `launchctl list` shows a failed fire. The group above is a brace group, not a
-# subshell, so rc survives it; the EXIT trap still releases the lock (a signal
-# that kills zsh skips it, as before: the stale-lock reclaim covers that). If
-# the group never ran (the log redirect failed), rc keeps its preset 1.
+# The child's real status (a timeout kill stays 124), so launchd sees a failed
+# fire; if the log redirect failed, the group never ran and rc stays 1.
 exit "$rc"

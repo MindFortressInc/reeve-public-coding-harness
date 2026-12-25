@@ -61,7 +61,9 @@ class WorktreeReapMerged(unittest.TestCase):
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
         }
         self.git(self.tmp, "init", "-q", "--bare", "-b", "main", self.origin)
-        self.main = self.clone(os.path.join(self.root, "app"))
+        self.main = os.path.join(self.root, "app")
+        self.git(self.tmp, "clone", "-q", self.origin, self.main)
+        self.git(self.main, "checkout", "-q", "-B", "main")
         self.write(self.main, ".gitignore", "node_modules\n.venv\n")
         self.commit(self.main, "base")
         self.git(self.main, "push", "-q", "origin", "main")
@@ -74,20 +76,11 @@ class WorktreeReapMerged(unittest.TestCase):
         self.assertEqual(r.returncode, 0, f"git {args}: {r.stderr}")
         return r.stdout.strip()
 
-    def clone(self, path):
-        self.git(self.tmp, "clone", "-q", self.origin, path)
-        self.git(path, "checkout", "-q", "-B", "main")
-        return path
-
     def write(self, cwd, name, text):
         path = os.path.join(cwd, name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
             f.write(text)
-
-    def ignore(self, pattern):
-        with open(os.path.join(self.main, ".git", "info", "exclude"), "a") as f:
-            f.write(pattern + "\n")
 
     def commit(self, cwd, msg):
         self.write(cwd, msg + ".txt", msg)
@@ -95,18 +88,11 @@ class WorktreeReapMerged(unittest.TestCase):
         self.git(cwd, "commit", "-qm", msg)
         return self.git(cwd, "rev-parse", "HEAD")
 
-    def commit_and_push(self, cwd, msg, branch):
-        oid = self.commit(cwd, msg)
-        self.git(cwd, "push", "-q", "origin", branch)
-        return oid
-
-    def worktree(self, branch, main=None, commits=1):
+    def worktree(self, branch):
         """A worktree on `branch` with its work pushed."""
-        main = main or self.main
         path = os.path.join(self.root, "app." + branch)
-        self.git(main, "worktree", "add", "-q", "-b", branch, path, "origin/main")
-        for i in range(commits):
-            self.commit(path, f"{branch}-{i}")
+        self.git(self.main, "worktree", "add", "-q", "-b", branch, path, "origin/main")
+        self.commit(path, f"{branch}-0")
         self.git(path, "push", "-q", "origin", branch)
         return path
 
@@ -117,10 +103,6 @@ class WorktreeReapMerged(unittest.TestCase):
         # GitHub keeps every PR's head here, branch deleted or not.
         self.git(self.origin, "update-ref", f"refs/pull/{number}/head", head)
 
-    def delete_remote_branch(self, branch):
-        """What GitHub does after a squash merge."""
-        self.git(self.origin, "update-ref", "-d", f"refs/heads/{branch}")
-
     def index(self, path):
         return os.path.join(self.git(path, "rev-parse", "--absolute-git-dir"), "index")
 
@@ -128,9 +110,9 @@ class WorktreeReapMerged(unittest.TestCase):
         t = time.time() - hours * 3600
         os.utime(self.index(path), (t, t))
 
-    def merged(self, branch="feat", number=1, **kw):
+    def merged(self, branch="feat", number=1):
         """The common case: pushed, merged, idle. Returns the path."""
-        path = self.worktree(branch, **kw)
+        path = self.worktree(branch)
         self.pr(branch, "MERGED", self.git(path, "rev-parse", "HEAD"), number)
         self.age(path)
         return path
@@ -170,7 +152,7 @@ class WorktreeReapMerged(unittest.TestCase):
 
     def test_squash_merged_branch_deleted_on_github_is_removed(self):
         path = self.merged()
-        self.delete_remote_branch("feat")
+        self.git(self.origin, "update-ref", "-d", "refs/heads/feat")  # as GitHub does after a squash merge
         self.assertReaped(path, self.reap("--apply"))
 
     def test_root_flag_works_without_the_env_var(self):
