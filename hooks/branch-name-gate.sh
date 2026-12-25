@@ -137,8 +137,8 @@ esac
 # operand itself is un-quoted above), which shifts the positional parse:
 # `-b x "origin/main"` would read as an implicit-HEAD cut. Can't parse it
 # faithfully -> fail open rather than deny the very remedy this check suggests.
-grep -qE "(checkout +-[bB]|switch +-[cC]|worktree +add|git +branch)[^;&|]*[\"']" \
-  <<<"$(unquote_plain_operands "$cmd")" && start_unknown=1
+grep -qE "(checkout +-[bB]|switch +-[cC]|worktree +add|git +branch)[^;&|]*[\"']|(-C|cd) +[\"']" \
+  <<<"$(unquote_plain_operands "$cmd")" && start_unknown=1  # a quoted -C/cd dir is dropped too
 # Repo the create runs in: the session cwd, then every `cd` BEFORE the create
 # (a `cd` into the new worktree afterwards is irrelevant), then the create's
 # OWN `git -C` -- each relative one resolved against the previous, as bash would.
@@ -149,6 +149,8 @@ resolve_dir() {  # $1 = path, $2 = base
 repo_dir=$(jq -r '.cwd // ""' <<<"$input" 2>/dev/null)
 [ -z "$repo_dir" ] && repo_dir=$PWD
 prefix=${scan%%"$create_seg"*}
+# An earlier checkout/switch/reset moves HEAD before the create runs.
+grep -qE '(checkout|switch|reset)( |$)' <<<"$prefix" && start_unknown=1
 while read -r d; do
   [ -n "$d" ] && repo_dir=$(resolve_dir "$d" "$repo_dir")
 done < <(grep -oE '(^|[;&|(] *)cd +[^ ;&|)]+' <<<"$prefix" | awk '{print $NF}')
@@ -173,7 +175,7 @@ if [ -z "$start_unknown" ] && [ -d "$repo_dir" ] && command -v git >/dev/null 2>
     case "$b" in main|master|develop|trunk) is_default=1 ;; esac
     g for-each-ref --format='%(symref:lstrip=3)' 'refs/remotes/*/HEAD' | grep -qxF "$b" && is_default=1
     # A gone upstream makes rev-parse fail: then there is nothing to compare.
-    up=$(g rev-parse --symbolic-full-name "refs/heads/$b@{upstream}") || up=
+    up=$(g rev-parse --symbolic-full-name "$b@{upstream}") || up=
     [ -z "$up" ] && g show-ref --verify -q "refs/remotes/origin/$b" && up="refs/remotes/origin/$b"
     if [ -n "$is_default" ] && [ -n "$up" ]; then
       g merge-base --is-ancestor "refs/heads/$b" "$up"

@@ -298,6 +298,20 @@ class BranchNameGateTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 rc, out, _ = self._run_in(cmd, clean)
                 self.assertEqual(decision(out), want)
+        spaced = os.path.join(self.sbx.dir, "clean copy")  # a quoted dir the scan cannot see
+        subprocess.run(["git", "clone", "-q", os.path.join(self.sbx.dir, "origin.git"), spaced],
+                       env=self.sbx.env(), check=True, capture_output=True)
+        _, out, _ = self._run_in('git -C "%s" checkout -b me/eng-2242-x main' % spaced, dirty)
+        self.assertIsNone(decision(out))
+
+    def test_the_branchs_own_upstream_is_used(self):
+        # main tracks a branch that has its commits; origin/main is only the fallback.
+        self.sbx = HookSandbox()
+        clone = self._repo(diverge=True)
+        subprocess.run(["git", "-C", clone, "branch", "-q", "--set-upstream-to=feature", "main"],
+                       env=self.sbx.env(), check=True)
+        _, out, _ = self._run_in("git checkout -b me/eng-2242-x", clone)
+        self.assertIsNone(decision(out))
 
     def test_clean_or_safe_start_points_allow(self):
         # In-sync or merely-behind main, a remote start point (quoted too), and
@@ -308,6 +322,7 @@ class BranchNameGateTest(unittest.TestCase):
             "git checkout -b me/eng-2242-x origin/main",
             'git checkout -b me/eng-2242-x "origin/main"',
             "git checkout -b me/eng-2242-x feature",
+            "git checkout feature && git checkout -b me/eng-2242-x",
         ):
             with self.subTest(cmd=cmd):
                 rc, out, _ = self._run_in(cmd, dirty)
