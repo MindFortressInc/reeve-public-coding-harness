@@ -35,8 +35,7 @@ print(json.dumps([{k: r[k] for k in opt("--json").split(",")} for r in rows]))
 
 # A git hook exports these; they override cwd, so the fixtures would write to the real repo.
 GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
-                "GIT_CONFIG_COUNT")
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_CONFIG")
 
 
 class WorktreeReapMerged(unittest.TestCase):

@@ -12,7 +12,7 @@ OPT-IN, and a DRY RUN unless --apply. An entry is removed only when ALL hold:
     complete `lsof` snapshot; if that snapshot is missing or truncated,
     --apply deletes nothing
 
-macOS, only with --chrome-clones: Chrome copies itself to <T>/../X/<bundle>.code_sign_clone/
+macOS: Chrome copies itself to <T>/../X/<bundle>.code_sign_clone/
 code_sign_clone.XXXXXX at launch and removes the copy only on a clean exit,
 so each crashed instance strands a multi-GB copy. Those copies are reaped the
 same way, and one is also live when a running Chrome browser started at most
@@ -22,7 +22,7 @@ Clone roots come from the default temp dir only: with --dir, pass --clone-dir.
 
 Prints one summary line per root.
 
-usage: tmp-reaper.py [--apply] [--dir DIR] [--chrome-clones] [--clone-dir DIR]... [--min-age-hours H]
+usage: tmp-reaper.py [--apply] [--dir DIR] [--clone-dir DIR]... [--min-age-hours H]
 """
 import argparse
 import calendar
@@ -53,7 +53,7 @@ TEST_PREFIXES = (
 )
 NAME_RE = re.compile(  # used with fullmatch: `$` would accept a trailing newline
     "^(?:" + "|".join(re.escape(p) for p in sorted(TEST_PREFIXES, key=len, reverse=True))
-    + r")[a-z0-9_]{8}(?:\.json)?")  # mkstemp(suffix=".json") files too
+    + ")[a-z0-9_]{8}")
 CLONE_RE = re.compile(r"code_sign_clone\.[A-Za-z0-9]{6}")  # mktemp's XXXXXX
 LSOF = os.environ.get("TMP_REAPER_LSOF", "/usr/sbin/lsof")
 PS = os.environ.get("TMP_REAPER_PS", "/bin/ps")
@@ -282,10 +282,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("--apply", action="store_true", help="delete (default: dry run)")
     ap.add_argument("--dir", default=None, help="temp dir to reap (default: $TMPDIR)")
-    ap.add_argument("--chrome-clones", action="store_true",
-                    help="also reap Chrome code-sign clones beside $TMPDIR (macOS; ignored with --dir)")
     ap.add_argument("--clone-dir", action="append", default=None,
-                    help="a <bundle>.code_sign_clone dir to reap")
+                    help="a <bundle>.code_sign_clone dir to reap (default: the ones "
+                         "beside $TMPDIR, only when --dir is not given)")
     ap.add_argument("--min-age-hours", type=float, default=6.0)
     a = ap.parse_args(argv)
     root = a.dir or os.environ.get("TMPDIR") or tempfile.gettempdir()
@@ -301,7 +300,7 @@ def main(argv=None):
             return 2
     # No trailing slash: it would resolve a symlinked clone dir despite O_NOFOLLOW.
     clones = ([d.rstrip("/") or d for d in a.clone_dir] if a.clone_dir is not None
-              else clone_roots(root) if a.chrome_clones and not a.dir else [])
+              else [] if a.dir else clone_roots(root))
     t0 = time.time()
     paths = lsof_paths()
     if paths is None and a.apply:

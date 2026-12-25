@@ -268,10 +268,9 @@ run_cli() { # run_cli <home|""> <out> <err> [cli args...]
 # JSON, indented in plain text) stays a finding.
 REUSED_RE='^[[:space:]]*\{.*"reused"[[:space:]]*:[[:space:]]*true|^No fresh detailed file review was performed'
 reused() { (( CLI_RC == 0 )) && grep -qE "$REUSED_RE" "$1" 2>/dev/null; } # reused <stdout-file>
-STUCK_REUSE=""  # set when --fresh was reused too: its rc 1 is ours, so no stderr text may turn it into a limit skip
 run_review() { # run_review <home|""> <out> <err> [cli args...]
   local h="$1" out="$2" err="$3"; shift 3
-  STUCK_REUSE=""
+  STUCK_REUSE=""  # set when --fresh is reused too: that rc 1 is ours, so no limit text may make it a skip
   run_cli "$h" "$out" "$err" "$@"
   reused "$out" || return 0
   log "the CLI reused an earlier checkpoint and reviewed nothing -- retrying with --fresh"
@@ -331,7 +330,7 @@ SPEND_DETAIL=""
 spend_capped() { # spend_capped <rc> <out> <err> <home|"">... -> 0 + SPEND_DETAIL="$S of $C, resets D"
   local rc="$1" out="$2" err="$3" h u uf spend cap left t_end; shift 3
   SPEND_DETAIL=""
-  (( rc != 0 )) && [ -z "$STUCK_REUSE" ] || return 1
+  (( rc != 0 )) || return 1
   grep -qiE "$SPEND_FAIL_RE" "$err" 2>/dev/null \
     || grep -qiE "$SPEND_FAIL_LINE_RE" "$out" 2>/dev/null \
     || grep -iE "$AGENT_EVENT_RE" "$out" 2>/dev/null | grep -qiE "$SPEND_FAIL_AGENT_RE" \

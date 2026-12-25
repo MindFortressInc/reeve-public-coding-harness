@@ -72,16 +72,15 @@ log what they would remove, and remove nothing until you add `--apply` to the
 command in the plist.
 - `examples/com.you.claude-tmp-reaper.plist` runs `hooks/tmp-reaper.py` hourly:
   temp dirs this repo's tests leaked (allowlisted names, >= 6h old, held by no
-  live process). Add `--chrome-clones` to also reap stale Chrome code-sign
-  clones (macOS).
+  live process), plus stale Chrome code-sign clones.
 - `examples/com.you.worktree-reap-merged.plist` runs `bin/worktree-reap-merged`
   every 6h: worktrees under `WORKTREE_REAP_ROOTS` whose PR is merged. It keeps
   any worktree with uncommitted, untracked or unpushed work, or a live process
   in it. With the variable empty it scans nothing and says so.
 
-Both create and write their own log under `~/.claude/logs/` and use `$HOME`, so
-there is no path to edit once the worktree reaper is installed:
-`mkdir -p ~/.claude/bin && cp bin/worktree-reap-merged ~/.claude/bin/`.
+Both create and write their own log under `~/.claude/logs/` and use `$HOME`. The
+one value to set is `WORKTREE_REAP_ROOTS`, in the worktree plist's
+`EnvironmentVariables`.
 
 ## Caveats
 - launchd only fires while the machine is awake; missed calendar fires coalesce
