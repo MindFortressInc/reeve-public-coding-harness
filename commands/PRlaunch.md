@@ -388,7 +388,7 @@ cd <repo>
    - **OUT-OF-SCOPE** — finding is in a file your diff did NOT touch → pre-existing; never bundle the fix into this feature PR.
 2. Filter known CR junk (build your own list; ours includes a `dependency_overrides try/finally` suggestion that's known-buggy, and opaque char-count flags on YAML tone fields):
    - Don't blindly apply CR's suggested patches; verify them first. CR's own severity/origin labels are unreliable (it has called `user_id == None` a CRITICAL — a false positive; SQLAlchemy compiles `== None` to `IS NULL`).
-3. **Every finding gets an explicit disposition — nothing is silently dropped** (fixes wait for `trim-check.sh round cr_cli <findings to fix>`, as in phase 1):
+3. **Every finding gets an explicit disposition — nothing is silently dropped** (fixes wait for `REVIEW_TARGET=<target-branch> LEDGER_DRIVER='<driver>' ~/.claude/hooks/trim-check.sh round cr_cli <findings to fix>`, as in phase 1):
    - IN-SCOPE actionable → fix in the working tree by `~/.claude/playbooks/lean.md`, commit.
    - IN-SCOPE nit → fix if trivial, else file a follow-up ticket.
    - OUT-OF-SCOPE but legitimate → **file a tracker ticket** (batch related findings into one ticket; link the source PR + the finding's `file:line`), parented per the 3 follow-up filing buckets in `## Work Taxonomy` of `~/.claude/CLAUDE.md` — never parentless; a Bulldozer 1-off files **unassigned**, the other two assign the owner. This is the step that's easy to skip — don't. "Out of scope" means *track it elsewhere*, not *discard it*.
