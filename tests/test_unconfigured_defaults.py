@@ -10,8 +10,10 @@ Each optional lane in the PRlaunch stack is opt-in:
   * Codex second opinion   -- only when CODEX_REVIEW_ENABLED=1 AND a
                               codex-review.sh wrapper is installed; no model id
                               is ever defaulted.
-  * Phase 1.5 invariants   -- the checklist needs no lens file: with none
-                              configured it uses a built-in generic set.
+  * Phase 0.5 / 1.5 tools  -- ruff, mypy, tsc, eslint, vitest and the ratchets
+                              each run only when installed / present; a missing
+                              one is a named WARN, never a failure. The
+                              invariants checklist needs no lens file.
 
 These tests run the real hooks in a sandbox HOME with every one of those knobs
 scrubbed from the environment, so an ambient export on the developer's machine
@@ -20,6 +22,7 @@ cannot make the default path look configured.
 import glob
 import os
 import re
+import shutil
 import subprocess
 import sys
 import unittest
@@ -151,7 +154,9 @@ class ReviewGateStatusOffByDefaultTest(unittest.TestCase):
 
 
 class PreReviewGatesUnconfiguredTest(unittest.TestCase):
-    """A repo with no tools installed, no lens file and no ratchets."""
+    """A repo with no tools installed, no lens file and no ratchets: the
+    mechanical pass names every tool it could not run and passes, and the
+    invariants template falls back to the built-in generic set."""
 
     def setUp(self):
         self.sbx = HookSandbox()
@@ -166,8 +171,11 @@ class PreReviewGatesUnconfiguredTest(unittest.TestCase):
             fh.write("{}\n")
         with open(os.path.join(self.repo, "web.ts"), "w") as fh:
             fh.write("export const x = 1;\n")
-        # Only system dirs: no ruff, mypy, tsc, eslint or vitest on PATH.
-        self.env = _clean_env(self.sbx, {"PATH": "/usr/bin:/bin"})
+        # Only git on PATH: no ruff, mypy, tsc, eslint or vitest, whatever /usr/bin holds.
+        only_git = os.path.join(self.sbx.dir, "only-git")
+        os.mkdir(only_git)
+        os.symlink(shutil.which("git"), os.path.join(only_git, "git"))
+        self.env = _clean_env(self.sbx, {"PATH": only_git})
 
     def tearDown(self):
         self.sbx.close()
@@ -176,6 +184,14 @@ class PreReviewGatesUnconfiguredTest(unittest.TestCase):
         p = subprocess.run([sys.executable, *args], capture_output=True, text=True, env=self.env,
                            cwd=self.repo)
         return p.returncode, p.stdout + p.stderr
+
+    def test_mechanical_pass_names_each_missing_tool_and_passes(self):
+        rc, out = self._run(self.sbx.hook_path("mechanical-pass.py"), "--base", "main")
+        self.assertEqual(rc, 0, out)
+        for tool in ("ruff", "mypy", "eslint"):
+            self.assertRegex(out, r"%s\b.*WARN .*%s not found" % (tool, tool))
+        self.assertRegex(out, r"ratchets\s+WARN .*NONE")
+        self.assertIn("mechanical-pass: OK (WARN:", out)
 
     def test_invariants_template_uses_the_built_in_generic_set(self):
         dest = os.path.join(self.sbx.dir, "inv.md")
