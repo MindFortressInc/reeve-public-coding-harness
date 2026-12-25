@@ -685,6 +685,20 @@ def gh_json(gh_bin, args, attempts=GH_ATTEMPTS):
         return None
 
 
+def gh_json_all(gh_bin, endpoint, attempts=GH_ATTEMPTS):
+    """Every item of a paged list endpoint, in the order GitHub serves it.
+
+    `issues/{n}/comments` ignores `sort`/`direction` and serves the OLDEST 100
+    ascending, so one page hid a PR's newest comments -- a "Review limit
+    reached" refusal after 100 bump comments read as an old clean summary.
+    `--paginate --slurp` prints one array per page; flatten them. None
+    (FETCH_FAIL) if any page fails or the shape is not a list of lists."""
+    data = gh_json(gh_bin, ["api", endpoint, "--paginate", "--slurp"], attempts)
+    if isinstance(data, list) and all(isinstance(page, list) for page in data):
+        return [item for page in data for item in page]
+    return None
+
+
 def is_cr(obj):
     """Exact-login match against CR_BOT_LOGINS -- see there for why a
     substring match let any account manufacture review state."""
@@ -947,9 +961,9 @@ def classify_pr(gh_bin, pr, now, review_recs=None, waived_findings=None):
     mss = view.get("mergeStateStatus")
     scr = view.get("statusCheckRollup") or []
 
-    reviews = gh_json(gh_bin, ["api", f"repos/{owner}/{repo}/pulls/{num}/reviews?per_page=100"])
-    inline = gh_json(gh_bin, ["api", f"repos/{owner}/{repo}/pulls/{num}/comments?per_page=100&sort=created&direction=desc"])
-    issues = gh_json(gh_bin, ["api", f"repos/{owner}/{repo}/issues/{num}/comments?per_page=100&sort=created&direction=desc"])
+    reviews = gh_json_all(gh_bin, f"repos/{owner}/{repo}/pulls/{num}/reviews?per_page=100")
+    inline = gh_json_all(gh_bin, f"repos/{owner}/{repo}/pulls/{num}/comments?per_page=100")
+    issues = gh_json_all(gh_bin, f"repos/{owner}/{repo}/issues/{num}/comments?per_page=100")
     # empty-after-retries on ANY CR-data fetch -> FETCH_FAIL, never NO_CR/green.
     if reviews is None or inline is None or issues is None:
         e = _fetch_fail(repo, pr)

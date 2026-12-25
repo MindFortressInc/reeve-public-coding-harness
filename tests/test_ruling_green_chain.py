@@ -92,12 +92,13 @@ def classify(issues, *, waived_findings=None, review_recs=None,
 
     def fake_gh_json(gh_bin, args, attempts=None):
         joined = " ".join(args)
-        if "/pulls/" in joined and joined.endswith("reviews?per_page=100"):
-            return reviews or []
+        # Paged list reads ask for `--paginate --slurp`: one array per page.
+        if "/pulls/" in joined and "/reviews?" in joined:
+            return [reviews or []]
         if "/pulls/" in joined and "/comments" in joined:
-            return []            # no inline comments
+            return [[]]          # no inline comments
         if "/issues/" in joined and "/comments" in joined:
-            return issues
+            return [issues]
         if "/commits/" in joined:
             return {"commit": {"committer": {"date": OLD_PUSH}}}
         raise AssertionError(f"unexpected gh call: {joined}")

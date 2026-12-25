@@ -107,7 +107,18 @@ elif argv[0] == "api":
         f = dict(a.split("=", 1) for a in argv[2:] if "=" in a)
         emit("graphql_threads_%s_%s_%s.json" % (f.get("o", ""), f.get("r", ""), f.get("n", "")))
     endpoint = endpoint.split("?", 1)[0].strip("/")
-    emit("api_" + endpoint.replace("/", "_") + ".json")
+    path = os.path.join(fx, "api_" + endpoint.replace("/", "_") + ".json")
+    if endpoint.endswith(("/comments", "/reviews")):
+        # GitHub pages these lists. A fixture written as a list of pages is
+        # served whole only to `--paginate --slurp` (one array per page);
+        # without it gh returns the first page, as the real API does.
+        if os.path.exists(path):
+            with open(path) as fh:
+                data = json.load(fh)
+            pages = data if data and all(isinstance(p, list) for p in data) else [data]
+            sys.stdout.write(json.dumps(pages if "--slurp" in argv else pages[0]))
+        sys.exit(0)
+    emit(os.path.basename(path))
 elif "pr" in argv and "view" in argv:
     owner = repo = num = ""
     if "-R" in argv:
@@ -487,6 +498,23 @@ class RateBounceTests(SweepCase):
         pr = self.pr(run_sweep(self.fx, self.state), 4364)
         self.assertEqual(pr["state"], "RATE_LIMITED")
         self.assertEqual(pr["tier"], "")
+
+    def test_a_bounce_on_the_second_comment_page_is_rate_limited(self):
+        """GitHub serves issue comments oldest first, 100 a page, and ignores
+        sort/direction. With 101 comments the newest "Review limit reached"
+        sat on page 2, unread, and the old clean summary on page 1 made the
+        PR `strict`."""
+        bumps = [{"user": {"login": AUTHOR}, "created_at": ago(500 - i),
+                  "body": "@coderabbitai review"} for i in range(99)]
+        comments = ([cr_issue(NO_ACTIONABLE_BODY, ago(600))] + bumps
+                    + [cr_issue(REVIEW_LIMIT_BODY, ago(5))])
+        f = Fixtures(self.fx)
+        f.add_pr("acme-api", 4366, commit_date=ago(700))
+        f.finalize()
+        _w(os.path.join(self.fx, f"api_repos_{OWNER}_acme-api_issues_4366_comments.json"),
+           [comments[:100], comments[100:]])
+        pr = self.pr(run_sweep(self.fx, self.state), 4366)
+        self.assertEqual((pr["state"], pr["tier"]), ("RATE_LIMITED", ""))
 
     def test_a_clean_summary_newer_than_the_bounce_is_clean(self):
         """Control: CodeRabbit recovered and reviewed after bouncing."""
