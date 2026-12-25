@@ -41,8 +41,10 @@ class PrGateTest(unittest.TestCase):
         return {"sha": sha, "ts": "2026-07-06T00:00:00Z"}
 
     def _valid_gates(self):
-        return {g: self._gate_entry(self.head)
-                for g in ("deep_review", "cr_cli", "outcome_eval", "tests")}
+        gates = {g: self._gate_entry(self.head)
+                 for g in ("deep_review", "cr_cli", "outcome_eval", "tests")}
+        gates["invariants"] = self.sbx.invariants_entry(self.repo_name, self.branch, self.head)
+        return gates
 
     def _reason(self, out):
         return load_json(out)["hookSpecificOutput"]["permissionDecisionReason"]
@@ -126,6 +128,7 @@ class PrGateTest(unittest.TestCase):
         head = make_git_repo(repo, "feature/nolink2", self.sbx.env())
         gates = {g: {"sha": head, "ts": "2026-07-06T00:00:00Z"}
                  for g in ("deep_review", "cr_cli", "outcome_eval", "tests")}
+        gates["invariants"] = self.sbx.invariants_entry(os.path.basename(repo), "feature/nolink2", head)
         self.sbx.write_ledger(os.path.basename(repo), "feature/nolink2", gates)
         rc, out, _ = run_hook(
             self.sbx, "pr-gate.sh",
@@ -458,7 +461,12 @@ class PrGateWorktreeIdentityTest(unittest.TestCase):
         scen = os.path.join(self.sbx.dir, "scen.md")
         with open(scen, "w") as fh:
             fh.write("scenario 1: user sees X, PASS if Y\n")
-        for args in (("deep_review",), ("cr_cli",), ("scenarios", scen, "--expect", "ENG-9254"),
+        answers = os.path.join(self.sbx.dir, "answers.md")
+        with open(answers, "w") as fh:  # the built-in generic set: the fixture has no CLAUDE.md
+            fh.write("### 1. Fail closed\nN/A because fixture has no config.\n\n"
+                     "### 2. Tests must be able to fail\nN/A because fixture has no tests.\n\n"
+                     "### 3. No secrets in logs\nN/A because fixture logs nothing.\n")
+        for args in (("deep_review",), ("invariants", answers), ("cr_cli",), ("scenarios", scen, "--expect", "ENG-9254"),
                      ("outcome_eval",), ("tests", "--cmd", "x")):
             rc, out, err = self._gate(wt, "record", *args)
             self.assertEqual(rc, 0, out + err)
