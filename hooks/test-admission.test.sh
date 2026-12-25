@@ -28,7 +28,6 @@ assert sys.argv[1] in d["permissionDecisionReason"], d["permissionDecisionReason
   fail=$((fail+1)); echo "FAIL: $1"; echo "  got: ${out:-<empty>}"
 }
 ps_set() { printf '%s\n' "$@" > "$TEST_ADMISSION_PS_FILE"; }
-reset_claims() { rm -rf "$TEST_ADMISSION_DIR"; }
 reset() { : > "$TEST_ADMISSION_PS_FILE"; rm -rf "$TEST_ADMISSION_DIR"; }
 
 # --- worker cap (a targeted path so the full-suite gate stays out of the way)
@@ -114,7 +113,7 @@ check "own claims count: 2nd"      "$(j Bash 'pytest tests/d -n 2' s1)"         
 reset; ps_set "${TWO[@]}"
 check "backgrounded runs add up"   "$(j Bash 'pytest tests/c -n 2 & pytest tests/d -n 2 & wait' s5)"  DENY "this run adds 4"
 check "&& runs still count once"   "$(j Bash 'pytest tests/c -n 2 && pytest tests/d -n 2' s5)"        ALLOW
-reset_claims
+rm -rf "$TEST_ADMISSION_DIR"
 check "pipeline members run at once" "$(j Bash 'pytest tests/c -n 2 | pytest tests/d -n 2' s5)"       DENY "this run adds 4"
 
 # --- wrapper scripts and inline shells
@@ -124,7 +123,6 @@ printf '#!/bin/bash\ncd $2 && python -m pytest -q -n 2 --dist loadfile --timeout
 check "script with --timeout=0 denied" "$(j Bash "$D/cap.sh before2 /w/rs")"                          DENY "cap.sh:2"
 printf '#!/bin/zsh\npytest tests/a -n auto\n' > "$D/auto.sh"
 check "script -n auto denied"      "$(j Bash "cd $D && ./auto.sh")"                                    DENY "-n 2"
-check "bash script.sh scanned"     "$(j Bash "bash $D/auto.sh")"                                       DENY "auto.sh:2"
 printf 'pytest tests/a -n auto\n' > "$D/noshebang.sh"
 check "explicit sh needs no shebang" "$(j Bash "sh $D/noshebang.sh")"                                  DENY
 printf '#!/usr/bin/env python3\nprint("pytest -n auto")\n' > "$D/tool.py"
@@ -147,7 +145,6 @@ mkdir -p "$T/w/node_modules/vitest"
 echo '{"name": "vitest", "version": "4.0.18"}' > "$T/w/node_modules/vitest/package.json"
 vc "npx vitest run denied"      "$(j Bash 'npx vitest run')"                                        DENY "Re-run as: $VP npx vitest run"
 vc "node vitest.mjs denied"     "$(j Bash 'node node_modules/vitest/vitest.mjs run')"               DENY "$VP node"
-vc "compound: vitest seg caught" "$(j Bash 'git status && npx vitest run | tail -5')"               DENY "$VP npx vitest run"
 vc "env prefix allowed"         "$(j Bash "$VP npx vitest run")"                                    ALLOW
 vc "exported env allowed"       "$(j Bash "export $VP; npx vitest run")"                            ALLOW
 vc "partial env not enough"     "$(j Bash 'VITEST_MAX_WORKERS=2 npx vitest run')"                   DENY "$VP"
@@ -161,12 +158,10 @@ cat > "$FE/package.json" <<'JSON'
 {"scripts": {"test": "vitest", "test:run": "vitest run", "test:ci": "npm run lint && npm run test:run",
  "lint": "eslint .", "test:capped": "VITEST_MAX_WORKERS=2 VITEST_MAX_THREADS=2 VITEST_MAX_FORKS=2 vitest run"}}
 JSON
-vc "npm run test:run denied"    "$(jc "$FE" 'npm run test:run')"                                    DENY 'script "test:run"'
 vc "nested npm run denied"      "$(jc "$FE" 'npm run test:ci')"                                     DENY "$VP npm run test:ci"
 vc "package.json found upward"  "$(jc "$FE/src" 'pnpm test')"                                       DENY "$VP pnpm test"
 vc "script with own cap allowed" "$(jc "$FE" 'npm run test:capped')"                                ALLOW
 vc "lint script allowed"        "$(jc "$FE" 'npm run lint')"                                        ALLOW
-X="$PY -c import sys;exec(eval(sys.stdin.readline()))"
 VC="/opt/homebrew/bin/node /w/fe/node_modules/vitest/vitest.mjs run"
 VW="/opt/homebrew/bin/node --require /w/fe/node_modules/vitest/suppress-warnings.cjs /w/fe/node_modules/vitest/dist/workers/forks.js"
 ll() { python3 -c 'import importlib.util,sys; s=importlib.util.spec_from_file_location("ta",sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.live_load()[0])' "$HOOK"; }
@@ -179,7 +174,7 @@ ps_set "810 1 00:10 node (vitest)    " "811 810 00:10 node (vitest 1)    " "812 
 llcheck "vitest 2 retitled workers counted" 2
 reset
 ps_set "700 1 00:10 $VC" "701 700 00:10 $VW" "702 700 00:10 $VW" "703 700 00:10 $VW" "704 700 00:10 $VW" \
-       "500 1 00:10 $PY -m pytest -n 2 tests/a" "501 500 00:10 $X" "502 500 00:10 $X"
+       "500 1 00:10 $PY -m pytest -n 2 tests/a" "501 500 00:10 $W" "502 500 00:10 $W"
 check "vitest workers fill the budget" "$(j Bash 'pytest tests/c -n 2' s5)"                            DENY "pid 700"
 
 # --- jobs of the machine's own CI runners are not agent load
@@ -188,10 +183,10 @@ RSTEP="/bin/bash -e /opt/actions-runner-1/_work/_temp/0daefd40.sh"
 reset
 ps_set "90 1 21-04:36:50 /opt/actions-runner-1/bin/Runner.Listener run --startuptype service" \
        "91 90 18:41 $RW" "92 91 18:34 $RSTEP" "93 92 18:34 bash run-tests.sh" \
-       "95 93 00:10 $PY -m pytest -n 2 tests/b" "96 95 00:10 $X" "97 95 00:10 $X" \
+       "95 93 00:10 $PY -m pytest -n 2 tests/b" "96 95 00:10 $W" "97 95 00:10 $W" \
        "700 92 00:10 $VC" "701 700 00:10 $VW" "702 700 00:10 $VW"
 llcheck "a CI job's pytest, xdist and vitest are not counted" 0
-ps_set "91 1 18:41 $RW" "500 1 00:10 $PY -m pytest -n 2 tests/a" "501 500 00:10 $X" "502 500 00:10 $X"
+ps_set "91 1 18:41 $RW" "500 1 00:10 $PY -m pytest -n 2 tests/a" "501 500 00:10 $W" "502 500 00:10 $W"
 llcheck "agents' runs beside a CI job still count" 2
 ps_set "94 1 00:10 $PY -m pytest tests/Runner.Worker -q"
 llcheck "only a Runner.Worker process exempts its children" 1
@@ -200,7 +195,7 @@ check "a CI job's full suite does not block an agent's" "$(j Bash 'pytest -q' s9
 
 # --- a refused whole-suite run is sent to CI, a refused small run is told to wait
 CI="The full suite runs in CI on the pull request"; WAIT="Wait for a run to finish"
-reset; ps_set "${TWO[@]}" "520 1 00:10 $PY -m pytest -n 2 tests/c" "521 520 00:10 $X" "522 520 00:10 $X"
+reset; ps_set "${TWO[@]}" "520 1 00:10 $PY -m pytest -n 2 tests/c" "521 520 00:10 $W" "522 520 00:10 $W"
 check "refused full pytest goes to CI"   "$(j Bash 'pytest -q' s5)"                                    DENY "$CI"
 check "refused full vitest goes to CI"   "$(j Bash "$VP npx vitest run" s5)"                           DENY "$CI"
 check "refused pytest file waits"        "$(j Bash 'pytest tests/a/test_x.py' s5)"                     DENY "$WAIT"

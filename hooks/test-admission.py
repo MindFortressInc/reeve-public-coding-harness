@@ -24,23 +24,21 @@ Rules, DENY only:
      here or in rule 2. A refused run that names no test files is sent to CI.
   4. No `--timeout=0`: it switches off pytest-timeout, the one
      in-process brake on a runaway.
-  5. Vitest: with no cap it starts one worker per core minus one (one
-     frontend `vitest run` was measured holding 23 workers at ~657% CPU). A run -- `vitest`, `npx|pnpm|yarn vitest`, `node .../vitest.mjs`,
-     or an npm/pnpm/yarn script whose package.json body runs vitest (nested
-     `npm run` and workspace selectors followed) -- must carry
-     VITEST_MAX_WORKERS (v4) + VITEST_MAX_THREADS/FORKS (v2) <= TEST_MAX_WORKERS,
-     or, on an installed vitest 4+, `--maxWorkers=N` <= it; and is held to rule 3. The env form is the fix
-     the deny hands back: it passes through package-manager scripts and in v4
+  5. Vitest: with no cap it starts one worker per core minus one. A run --
+     `vitest`, `npx|pnpm|yarn vitest`, `node .../vitest.mjs`, or an npm/pnpm/yarn
+     script whose package.json body runs vitest (nested `npm run` and workspace
+     selectors followed) -- must carry VITEST_MAX_WORKERS (v4) +
+     VITEST_MAX_THREADS/FORKS (v2) <= TEST_MAX_WORKERS, or, on an installed
+     vitest 4+, `--maxWorkers=N` <= it; and is held to rule 3. The deny hands
+     back the env form: it passes through package-manager scripts and in v4
      overrides the config file. Live vitest workers count toward rule 3: fork
      workers carry `--require .../vitest/suppress-warnings.cjs`; a controller
      with none (threads pool) counts as TEST_MAX_WORKERS. Fails open on a
      script body that launches vitest through something other than a package
      manager (a shell script, concurrently, npm-run-all) and on `cd $VAR`.
 
-Wrapper scripts are read too. A subagent once wrote
-`cap.sh` (`pytest -n 2 --timeout=0 ...`) and ran it twice; the gate saw only
-`cap.sh before2 <dir>`, logged nothing, and the four workers grew to ~27 GB
-each until the kernel panicked. A segment that executes a shell script
+Wrapper scripts are read too: a `cap.sh` running `pytest -n 2 --timeout=0`
+once slipped past and panicked the kernel. A segment that executes a shell script
 (`./x.sh`, `/abs/x.sh`, `bash|sh|zsh x.sh`) has the script's pytest lines held
 to rules 1, 3 and 4, and its vitest lines to rule 5. Rule 2 is not applied
 inside scripts: their path args are usually variables. An unreadable or
@@ -193,7 +191,6 @@ def _redir(text, wants_target):
 
 
 REDIR_OP = re.compile(r"&>>|&>|>>|>\||>&|<<<|<<-|<<|<&|<>|>|<")
-BARE_REDIR = re.compile(r"\d*(&>>|&>|>>|>\||>&|<<<|<<-|<<|<&|<>|>|<)")  # its target is the next word
 MAX_NESTING = 64  # deeper `(` levels share their parent's scope: keeps segments() linear
 # Commands whose heredoc is data, not shell: messages (git, gh) and other languages' code.
 # Not `cat`: what it prints is too often run (`| bash`, `> run.sh && bash run.sh`, `eval "$(cat ...)"`).
@@ -703,8 +700,8 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
 def apply_cd(scope, to, maybe):
     """`cd to` in scope. It moves the cwd either way (`git fetch && cd fe`
     nearly always runs); a conditional one (`[ -d x ] && cd x`) may not, so
-    the cwd it left stays an alternate that script lookups also try (the 4
-    most recent)."""
+    the cwd it left stays an alternate that script lookups also try (up to
+    16)."""
     join = lambda base: os.path.normpath(os.path.join(base or "/", os.path.expanduser(to)))  # noqa: E731
     old, moved = scope["cwd"], [join(a) for a in scope["alt"]]  # a later cd moves the alternates too
     scope["cwd"] = join(old)
@@ -1549,9 +1546,8 @@ def live_load():
         if node and ppid in vctl:  # vitest 2 pre-retitle forks, tsc, a setup server: load, not the pool
             load += 1
             continue
-        if not toks or not _is_python(toks[0]):
-            if not (toks and _is_pytest(toks[0])):
-                continue
+        if not toks or not (_is_python(toks[0]) or _is_pytest(toks[0])):
+            continue
         if XDIST_WORKER.replace(" ", "") in cmd.replace(" ", ""):
             load += 1
             continue
