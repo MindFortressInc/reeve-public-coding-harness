@@ -89,6 +89,8 @@ CLI (for bash callers, e.g. a detached CR-CLI launcher script):
     worktree_lease.py reap
 """
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import signal
@@ -123,6 +125,33 @@ def _read(path):
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
+
+
+@contextlib.contextmanager
+def _record_lock(path):
+    """Serialize every check-then-mutate of an EXISTING lease file.
+
+    The heartbeat daemon reads the record, checks the owner, then os.replace()s
+    it. Without a shared lock, a reap (or a release) that removes the file
+    between that check and that replace is undone: the daemon writes the old
+    lease straight back, over whatever a new acquirer has just created. The
+    daemon, refresh, both release paths and the reaper all take this lock.
+
+    It is a sidecar (`<lease>.json.lock`) rather than the lease itself,
+    because the lease's inode changes on every os.replace. It is never
+    unlinked: unlinking a flock file lets two processes lock two different
+    inodes. A missing lease dir holds no lease, so the caller runs unlocked."""
+    try:
+        fd = os.open(path + ".lock", os.O_RDONLY | os.O_CREAT, 0o666)
+    except FileNotFoundError:
+        fd = None
+    try:
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _write_atomic(path, record):
@@ -194,34 +223,33 @@ def _reap_stale_record(path, seen, ttl=None, max_age=None):
     Anything else is someone's live lease: it is linked back (link() is
     exclusive, so it never clobbers) and reported "live".
 
-    Residual window: between the rename and the link-back the path is absent.
-    A reader there sees "not leased", and a THIRD party that create-exclusives
-    a lease in exactly that window displaces the moved live lease -- the
-    link-back then finds the path taken and leaves the newcomer in place
-    rather than clobbering it, so two workers can believe they hold the key.
-    That needs a stale read, a fresh acquire, and a second acquire on one key
-    within microseconds. Closing it fully needs a lock that every acquirer
-    takes; the heartbeat daemon tolerates the window itself (see
-    _heartbeat_daemon_loop)."""
+    The rename-to-link-back runs under _record_lock, so the owner's heartbeat
+    daemon never observes the gap or writes into it. Residual window: an
+    unlocked reader or acquirer can still find the path absent. A reader
+    there sees "not leased", and a THIRD party that create-exclusives a lease
+    in exactly that window displaces the moved live lease -- the link-back
+    then finds the path taken and leaves the newcomer in place rather than
+    clobbering it. That needs a stale read, a fresh acquire, and a second
+    acquire on one key within microseconds; closing it fully needs
+    _create_exclusive to take the lock too."""
     d = os.path.dirname(path) or "."
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".lease-reap-")
     os.close(fd)
     try:
-        try:
-            os.rename(path, tmp)
-        except FileNotFoundError:
-            return "gone"
-        moved = _read(tmp)
-        if moved is None or (_same_lease(moved, seen) and is_stale(moved, ttl, max_age=max_age)):
-            return "reaped"
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            # Either the live owner's daemon re-wrote it (os.replace) during
-            # the window -- the same lease, nothing lost -- or a third party
-            # took the path (the residual window above). Never clobber either.
-            pass
-        return "live"
+        with _record_lock(path):
+            try:
+                os.rename(path, tmp)
+            except FileNotFoundError:
+                return "gone"
+            moved = _read(tmp)
+            if moved is None or (_same_lease(moved, seen)
+                                 and is_stale(moved, ttl, max_age=max_age)):
+                return "reaped"
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                pass  # a third party took the path (the window above): never clobber it
+            return "live"
     finally:
         try:
             os.unlink(tmp)
@@ -322,21 +350,20 @@ def _default_watch_pid(max_depth=12):
 def _heartbeat_daemon_loop(key, owner, lease_dir, ttl, heartbeat_interval, watch_pid):
     path = _lease_path(key, lease_dir)
     while _pid_alive(watch_pid):
-        record = _read(path)
-        if not record:
-            # A reaper acting on a stale read moves a LIVE lease aside for an
-            # instant before linking it back (_reap_stale_record). One re-read
-            # tells that window apart from a real release/reap; stopping on
-            # it would strand a live holder's heartbeat.
-            time.sleep(0.1)
+        # The owner check and the write share one _record_lock hold. Checked
+        # first and written after, a reap that removed the file in between
+        # had the old lease written straight back over a new acquirer's. The
+        # lock also hides a reaper's move-aside-and-link-back gap
+        # (_reap_stale_record), so an absent file here is a real release.
+        with _record_lock(path):
             record = _read(path)
-        if not record or record.get("owner") != owner:
-            return  # released, stolen, or reaped out from under us -- stop
-        record["heartbeat"] = _now()
-        # Recorded so a separate `release` process can stop THIS daemon
-        # before it unlinks (see _stop_heartbeat_daemon).
-        record["daemon_pid"] = os.getpid()
-        _write_atomic(path, record)
+            if not record or record.get("owner") != owner:
+                return  # released, stolen, or reaped out from under us -- stop
+            record["heartbeat"] = _now()
+            # Recorded so a separate `release` process can stop THIS daemon
+            # before it unlinks (see _stop_heartbeat_daemon).
+            record["daemon_pid"] = os.getpid()
+            _write_atomic(path, record)
         time.sleep(heartbeat_interval)
     # watch_pid confirmed dead: stop WITHOUT writing again. A stray write
     # here would "resurrect" a lease is_leased() may already have reaped.
@@ -413,11 +440,14 @@ class WorktreeLease:
         if self._create_exclusive(record):
             return self._finish_acquire(watch_pid)
 
-        existing = _read(self.path)
-        if existing and existing.get("owner") == self.owner:
-            # re-entrant acquire by the same owner -- not a race target,
-            # a plain overwrite is fine.
-            _write_atomic(self.path, record)
+        with _record_lock(self.path):
+            existing = _read(self.path)
+            reentrant = bool(existing) and existing.get("owner") == self.owner
+            if reentrant:
+                # re-entrant acquire by the same owner -- not a race target,
+                # a plain overwrite is fine.
+                _write_atomic(self.path, record)
+        if reentrant:
             return self._finish_acquire(watch_pid)
         if existing and not is_stale(existing, self.ttl, max_age=self.max_age):
             return False  # genuinely held live by someone else
@@ -475,21 +505,23 @@ class WorktreeLease:
         # Stamp the daemon pid now rather than waiting for its first
         # heartbeat, so a `release` that lands before that write can still
         # stop it first.
-        record = _read(self.path)
-        if self._daemon_pid and record and record.get("owner") == self.owner:
-            record["daemon_pid"] = self._daemon_pid
-            _write_atomic(self.path, record)
+        with _record_lock(self.path):
+            record = _read(self.path)
+            if self._daemon_pid and record and record.get("owner") == self.owner:
+                record["daemon_pid"] = self._daemon_pid
+                _write_atomic(self.path, record)
         return True
 
     def refresh(self):
         """Manual refresh. Not required for correctness (the daemon already
         refreshes continuously) -- exposed for callers/tests that want an
         immediate bump."""
-        record = _read(self.path)
-        if not record or record.get("owner") != self.owner:
-            return False
-        record["heartbeat"] = _now()
-        _write_atomic(self.path, record)
+        with _record_lock(self.path):
+            record = _read(self.path)
+            if not record or record.get("owner") != self.owner:
+                return False
+            record["heartbeat"] = _now()
+            _write_atomic(self.path, record)
         return True
 
     def release(self):
@@ -503,11 +535,13 @@ class WorktreeLease:
         for pid in pids - {None}:
             _stop_heartbeat_daemon(pid, self.key)
         self._daemon_pid = None
-        if mine:
-            try:
-                os.unlink(self.path)
-            except FileNotFoundError:
-                pass
+        with _record_lock(self.path):
+            record = _read(self.path)
+            if record and record.get("owner") == self.owner:
+                try:
+                    os.unlink(self.path)
+                except FileNotFoundError:
+                    pass
         self._held = False
 
     def __enter__(self):
@@ -703,10 +737,13 @@ def main(argv=None):
         # first (verified by command line, never a bare pid), then unlink.
         if record.get("host") == socket.gethostname():
             _stop_heartbeat_daemon(record.get("daemon_pid"), args.key)
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
+        # Same lock as the daemon, so one that was not stopped (another host,
+        # a pid the record did not name) cannot write back what this deletes.
+        with _record_lock(path):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
         print("RELEASED key=%s owner=%s" % (args.key, record.get("owner")))
         return 0
 

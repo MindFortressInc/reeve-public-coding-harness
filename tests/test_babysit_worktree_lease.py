@@ -331,6 +331,29 @@ class HeartbeatDaemonReleaseTests(unittest.TestCase):
         time.sleep(1.5)  # > one heartbeat interval
         self.assertFalse(os.path.exists(path), "lease resurrected after release")
 
+    def test_a_reaped_lease_is_not_written_back_over_the_next_holder(self):
+        """MAX_AGE reaps a lease whose watched pid is alive, so its daemon is
+        still heartbeating. A daemon that read the record before the reap
+        used to os.replace it straight back over the next holder's lease."""
+        clobbered = []
+        for i in range(20):
+            key = "acme-api-reap-%d" % i
+            old = WorktreeLease(key, lease_dir=self.tmp, owner="old", heartbeat_interval=0)
+            self.assertTrue(old.acquire(watch_pid=self.watch.pid))
+            self.addCleanup(_kill_if_heartbeat_daemon, old._daemon_pid, key)
+            time.sleep(0.06)
+            self.assertEqual(is_leased(key, lease_dir=self.tmp, max_age=0.05), (False, None))
+            new = WorktreeLease(key, lease_dir=self.tmp, owner="new", max_age=0,
+                                heartbeat_interval=60)
+            self.assertTrue(new.acquire(watch_pid=self.watch.pid))
+            self.addCleanup(_kill_if_heartbeat_daemon, new._daemon_pid, key)
+            time.sleep(0.05)
+            if (worktree_lease._read(new.path) or {}).get("owner") != "new":
+                clobbered.append(i)
+            new.release()
+            _kill_if_heartbeat_daemon(old._daemon_pid, key)
+        self.assertEqual(clobbered, [], "old daemon wrote a reaped lease back")
+
     def test_release_never_signals_a_pid_that_is_not_a_heartbeat_daemon(self):
         key = "acme-api-8081"
         path = os.path.join(self.tmp, "babysit-worktree-lease.%s.json" % key)
