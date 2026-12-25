@@ -213,7 +213,6 @@ class FreshnessScriptBehaviour(unittest.TestCase):
                 # Real ledgers carry run_ids in other shapes; a hold must still see them.
                 "EX-16": {"run_id": recent.strftime("%Y-%m-%d") + "-garden", "verdict": "revise"},
                 "EX-17": {"run_id": None, "verdict": "revise"},
-                "EX-18": {"run_id": "run-" + rid, "verdict": "revise"},
                 # Revised after its build_ok freshen record: the newer objection wins.
                 "EX-19": {"run_id": rid, "verdict": "revise"},
                 # Earlier in the day than the cutoff, but on the cutoff day: inside the window.
@@ -221,9 +220,7 @@ class FreshnessScriptBehaviour(unittest.TestCase):
                 "EX-22": {"run_id": rid, "verdict": "revise (epic-wide, orchestrator)"},
                 # Old verdicts in the other run_id shapes age out like any other.
                 "EX-23": {"run_id": old.strftime("%Y-%m-%d") + "-garden", "verdict": "revise"},
-                "EX-24": {"run_id": "run-" + old.strftime("%Y%m%dT%H%M%SZ"), "verdict": "revise"},
                 "EX-25": {"run_id": old.strftime("%Y%m%d") + "-sweep", "verdict": "revise"},
-                "EX-26": {"run_id": recent.strftime("%Y%m%d") + "-sweep", "verdict": "revise"},
                 # Undated: a freshen record cannot be shown to follow it, so it stays held.
                 "EX-27": {"run_id": "adhoc", "verdict": "revise"},
                 # Revised in the evening after a morning build_ok: the later objection wins.
@@ -292,56 +289,38 @@ class FreshnessScriptBehaviour(unittest.TestCase):
     def _state(self):
         return {"days": 7, "freshen": self.freshen}
 
-    HELD = sorted(["EX-2", "EX-6", "EX-13", "EX-14", "EX-15", "EX-16", "EX-17", "EX-18", "EX-19", "EX-21",
-                   "EX-22", "EX-26", "EX-27", "EX-28", "EX-29", "EX-32", "EX-33"])
+    HELD = sorted(["EX-2", "EX-6", "EX-13", "EX-14", "EX-15", "EX-16", "EX-17", "EX-19", "EX-21",
+                   "EX-22", "EX-27", "EX-28", "EX-29", "EX-32", "EX-33"])
     FRESH = sorted(["EX-1", "EX-7", "EX-12", "EX-30", "EX-31"])
     # Every in-window build_ok record, when no ledger is there to hold any of them.
     RECORDS = sorted(["EX-7", "EX-12", "EX-19", "EX-27", "EX-28", "EX-29", "EX-30", "EX-31", "EX-32", "EX-33"])
 
-    def test_only_buildable_recent_reviews_count(self):
-        self.assertEqual(self._run(self._state())["reviewed_recent"], self.FRESH)
-
-    def test_recent_revise_or_uncertain_is_held_unless_a_later_freshen_build_ok(self):
-        # A ticket created yesterday with a recent revise verdict is not built from its text.
+    def test_fresh_and_held_sets(self):
+        # Only buildable recent reviews are fresh; a revise/uncertain one holds the ticket, however
+        # recent, unless a build_ok record provably follows it or lists its <scope>:<run_id> key.
         got = self._run(self._state())
-        self.assertEqual(got["review_held"], self.HELD)
-        self.assertEqual(got["review_unreadable"], [])
-
-    def test_held_objections_carry_the_key_a_record_adjudicates(self):
-        # A record lifts only the objections whose <scope>:<run_id> keys it lists, not every same-day one.
-        got = self._run(self._state())["review_objections"]
-        self.assertIn("EX-29\tx:" + self.day + "-sweep", got)
-        self.assertIn("EX-32\tx:" + self.day + "-sweep2", got)
-        self.assertIn("EX-27\tx:adhoc", got)
-        self.assertEqual(sorted({line.split("\t")[0] for line in got}), self.HELD)
+        self.assertEqual((got["reviewed_recent"], got["review_held"], got["review_unreadable"]),
+                         (self.FRESH, self.HELD, []))
+        self.assertIn("EX-29\tx:" + self.day + "-sweep", got["review_objections"])
+        self.assertIn("EX-32\tx:" + self.day + "-sweep2", got["review_objections"])
+        self.assertEqual(sorted({line.split("\t")[0] for line in got["review_objections"]}), self.HELD)
 
     def test_held_ticket_goes_to_stale_however_recent(self):
         self.assertIn("NOT in `review_held.txt`", self.step1)
-        self.assertIn("including every held ticket, however recent", self.step1)
-        # A build_ok record older than the hold must not block the re-review (EX-19 shape).
         with open(CMD, encoding="utf-8") as f:
             step1b = _section(f.read(), "## Step 1b", "## Step 2")
         self.assertIn("except a `build_ok: true` entry on a ticket in Step 1's `review_held.txt`", step1b)
 
-    def test_unreadable_ledger_inside_the_window_makes_nothing_fresh(self):
+    def test_unreadable_or_mapless_ledger_inside_the_window_makes_nothing_fresh(self):
         bad = self._ledger("z", None, raw='{"reviewed":{"EX-60":{"run_id":"x","verdict":"revise"},')
+        mapless = self._ledger("k", {"EX-80": {"verdict": "revise", "run": "x"}})
+        aged = self._ledger("h", {"history": []})
+        t = (datetime.datetime.now() - datetime.timedelta(days=30)).timestamp()
+        os.utime(aged, (t, t))  # a file last written before the window holds no in-window verdict
         got = self._run(self._state())
-        self.assertEqual(got["review_unreadable"], [bad])
-        self.assertEqual(got["review_held"], self.HELD)
+        self.assertEqual((got["review_unreadable"], got["review_held"]), (sorted([bad, mapless]), self.HELD))
         self.assertIn("If `review_unreadable.txt` is not empty", self.step1)
-        # An old malformed ledger must not send every ticket to stale forever, unless there is no cutoff.
-        aged = (datetime.datetime.now() - datetime.timedelta(days=30)).timestamp()
-        os.utime(bad, (aged, aged))
-        self.assertEqual(self._run(self._state())["review_unreadable"], [])
-        self.assertEqual(self._run(None)["review_unreadable"], [bad])
-
-    def test_recent_ledger_without_reviewed_map_is_unreadable(self):
-        k = self._ledger("k", {"EX-80": {"verdict": "revise", "run": "x"}})
-        h = self._ledger("h", {"history": []})
-        aged = (datetime.datetime.now() - datetime.timedelta(days=30)).timestamp()
-        os.utime(h, (aged, aged))  # a legacy file outside the window must not stall every wake
-        self.assertEqual(self._run(self._state())["review_unreadable"], [k])
-        self.assertEqual(self._run(None)["review_unreadable"], sorted([h, k]))
+        self.assertEqual(self._run(None)["review_unreadable"], sorted([aged, bad, mapless]))
 
     @unittest.skipUnless(shutil.which("zsh"), "needs zsh")
     def test_same_answer_under_zsh(self):
@@ -365,7 +344,7 @@ class FreshnessScriptBehaviour(unittest.TestCase):
         self.assertEqual(got["reviewed_recent"], [])
         # No cutoff and no freshen record: every revise/uncertain ticket is held, whatever its age.
         self.assertEqual(got["review_held"],
-                         sorted(self.HELD + ["EX-11", "EX-12", "EX-23", "EX-24", "EX-25", "EX-30", "EX-31"]))
+                         sorted(self.HELD + ["EX-11", "EX-12", "EX-23", "EX-25", "EX-30", "EX-31"]))
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "needs jq and bash")

@@ -57,17 +57,12 @@ def _parse_frontmatter(text):
 
 _STASH_CMD = re.compile(r"git\s+(?:-C\s+\S+\s+)?stash\b(?!\s+(?:list|show)\b)")
 _STASH_BAN = re.compile(r"\b(?:never|avoid|ban\w*|forbid\w*|den(?:y|ies)|do not|don't|must not)\b", re.I)
-# A clause ends at sentence/clause punctuation or at the previous stash command,
-# so a ban only exempts the stash command it governs.
+# A ban word exempts only the stash command in its own clause.
 _CLAUSE_BREAK = re.compile(r"[;:.!?](?:\s|$)|\s[\u2014-]\s|" + _STASH_CMD.pattern)
 
 
 def _prescribes_git_stash(line):
-    """True when `line` tells the reader to run a mutating `git stash`.
-
-    `list`/`show` are read-only and fine. Any other stash command is allowed
-    only when a ban word (never/avoid/ban/deny/...) precedes it in its own clause.
-    """
+    """True when `line` tells the reader to run a mutating `git stash`."""
     prev = 0
     for m in _STASH_CMD.finditer(line):
         clause = _CLAUSE_BREAK.split(line[prev:m.start()])[-1]
@@ -287,12 +282,7 @@ class StaticChecksTest(unittest.TestCase):
             self.assertIn("description", keys, "%s: frontmatter needs description" % rel)
 
     def test_no_markdown_prescribes_git_stash(self):
-        """Agent-facing prose must never tell an agent to run `git stash`.
-
-        refs/stash is one stack shared by every worktree, so a pop can take a
-        sibling's WIP. hooks/stash-guard.py denies it in Claude Code, but Codex
-        runs no hooks, so a skill that prescribes it is the bug.
-        """
+        """refs/stash is shared by every worktree, and Codex runs no stash-guard hook."""
         ls = subprocess.run(["git", "-C", REPO_ROOT, "ls-files", "-z"], capture_output=True, text=True)
         tracked = set(ls.stdout.split("\0")) if ls.returncode == 0 else None
         files = sorted(

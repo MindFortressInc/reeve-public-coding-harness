@@ -342,7 +342,7 @@ When you **change existing UI** (a redesign, a mobile pass, an "improve / fix / 
 
 ### The workflow
 
-1. **Capture the TRUE baseline before you edit.** The cleanest before/after is same-environment. Run the dev server on the *unmodified* code and screenshot every target surface — *then* start editing. If you already edited, recover the baseline from a detached worktree: `git worktree add --detach <scratchpad>/<unit>/base <base-sha>`, start the dev server there on a different port (symlink `node_modules` and copy the gitignored env files in first; a fresh worktree has neither) and capture `before/`, capture `after/` from your branch, then `git worktree remove <scratchpad>/<unit>/base` (the worktree you created). Both sets still come from one consistent capture pass. Never set your edits aside with `git stash`: `refs/stash` is shared across worktrees, so the pop can take a sibling agent's WIP.
+1. **Capture the TRUE baseline before you edit.** The cleanest before/after is same-environment. Run the dev server on the *unmodified* code and screenshot every target surface — *then* start editing. If you already edited, recover the baseline from a detached worktree: `git worktree add --detach <scratchpad>/<unit>/base <base-sha>`, start the dev server there on a different port (symlink `node_modules` and copy the gitignored env files in first; a fresh worktree has neither) and capture `before/`, capture `after/` from your branch, then `git worktree remove <scratchpad>/<unit>/base`. Never set your edits aside with `git stash`: `refs/stash` is shared across worktrees, so the pop can take a sibling agent's WIP.
 2. **Edit, verifying each surface as you go** (per §10). Re-screenshot into a scratch dir while iterating; only the final `after/` matters.
 3. **Build the walkthrough** from the `before/` + `after/` pair (script below) and **open it for the user** (`open walkthrough.html`). Also drop the tall `walkthrough-full.png` inline so they see it without leaving the terminal.
 
@@ -379,7 +379,7 @@ It's a frontend artifact too — hold it to this whole skill. Off-black canvas, 
 
 ### Auditing an existing app for §7 tells
 
-A sweep ("scan the app for banned patterns") is a measurement — make it complete and say what it covers.
+A sweep ("scan the app for banned patterns") must be complete and say what it covers.
 - **Grep every spelling of a glyph, not just the literal.** Stars hide as HTML entities and escapes: ✦ `&#10022;`/`&#x2726;`, ✨ `&#10024;`/`&#x2728;`, ⭐ `&#11088;`/`&#x2B50;`, ✳ `&#10035;`/`&#x2733;`, plus JS/CSS escapes (`\u2728`, `\2728`). For icons, match the import name (`/Sparkle/` catches `Sparkle`, `Sparkles`, `WandSparkles`, `SparklesIcon`).
 - **Split LIVE from dead code.** Walk the import graph (dynamic imports included) from every framework entrypoint — pages, layouts, `loading`/`error`/`not-found` files, middleware, and directly served files (`public/*.html` plus the scripts it loads) — not just pages: a hit is LIVE only if a live entrypoint reaches it. LIVE hits are the fix list; code reachable only from a dead lineage is deletion work, not polish. Non-import references (`new Worker(new URL(...))`, string-loaded files) count as reachable — when unsure, call it LIVE. A scan-only request reports; it doesn't edit or delete.
 - **Report candidates, not verdicts.** Static counts include real-data rating stars, chart series and sample content — each needs a per-site call. Note what the scan didn't see (modals, dynamic `[id]` routes, package or backend-supplied content).
