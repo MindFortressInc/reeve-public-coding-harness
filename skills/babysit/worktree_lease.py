@@ -726,8 +726,14 @@ def main(argv=None):
         # first (verified by command line, never a bare pid), then unlink.
         if record.get("host") == socket.gethostname():
             _stop_heartbeat_daemon(record.get("daemon_pid"), args.key)
-        # Same lock as the daemon, so one not stopped cannot write it back.
+        # Same lock as the daemon, so one not stopped cannot write it back;
+        # re-read under it, so a lease taken over meanwhile is left alone.
         with _record_lock(path):
+            now_held = _read(path)
+            if now_held and now_held.get("owner") != record.get("owner"):
+                print("NOT-OWNER key=%s owner=%s (taken over; left intact)"
+                      % (args.key, now_held.get("owner")))
+                return 3
             try:
                 os.unlink(path)
             except FileNotFoundError:
@@ -758,7 +764,7 @@ def main(argv=None):
             # held_for exposes a keepalive-pinned strand: its heartbeat stays
             # fresh while the hold keeps ageing.
             since = r.get("held_since") or r.get("started")
-            held = "%ds" % int(now - since) if since else "-"
+            held = "%ds" % int(now - since) if isinstance(since, (int, float)) else "-"
             print("%s owner=%s pid=%s worktree=%s heartbeat_age=%ds held_for=%s"
                   % (r.get("key"), r.get("owner"), r.get("pid"), r.get("worktree") or "-", age, held))
         return 0

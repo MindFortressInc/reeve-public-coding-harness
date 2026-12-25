@@ -161,19 +161,24 @@ INLINE_FINDING_MARKER = "<!-- actionable-inline:"
 def _severity_list_counts(body_lower):
     """(placed inline, body only) for the severity-list layout, else (0, 0).
 
-    Nitpick lists are left out, as "Nitpick comments (N)" always was. If any
-    list is unreadable, or the lists add up to fewer than the inline markers,
-    that counts as one body-only finding: only a push may clear it, never a
-    resolved thread."""
+    Each list is counted on its own, so a marked nitpick never cancels an
+    unmarked finding in another list. Nitpick lists add no body-only
+    findings, as "Nitpick comments (N)" never did. If any list is unreadable,
+    or holds more markers than its count, that counts as one body-only
+    finding: only a push may clear it, never a resolved thread."""
     if not SEVERITY_LISTS_RE.search(body_lower):
         return 0, 0
     inline = body_lower.count(INLINE_FINDING_MARKER)
-    lists = SEVERITY_LIST_COUNT_RE.findall(body_lower)
-    listed = sum(int(n) for badge, n in lists if badge != "nitpick")
-    unread = body_lower.count(SEVERITY_LIST_TITLE) > len(lists)
-    if not lists or unread or listed < inline:
-        return inline, 1
-    return inline, listed - inline
+    body_only = 0
+    sections = body_lower.split(SEVERITY_LIST_TITLE)[1:]
+    for section in sections:
+        m = SEVERITY_LIST_COUNT_RE.search(section)
+        marked = section.count(INLINE_FINDING_MARKER)
+        if not m or int(m.group(2)) < marked:
+            return inline, 1
+        if m.group(1) != "nitpick":
+            body_only += int(m.group(2)) - marked
+    return inline, (body_only if sections else 1)
 
 
 def body_actionable_count(body_lower):
@@ -2259,6 +2264,8 @@ def resolve_retarget_to(gh_bin, owner, repo, base, default_cache):
         default_cache[(owner, repo)] = (gh_json(gh_bin, ["api", f"repos/{nwo}"])
                                         or {}).get("default_branch") or None
     default = default_cache[(owner, repo)]
+    if default is None:
+        return None  # an unread default branch: the walk could run past it
     b, seen = base or "", set()
     for _ in range(6):
         if not b or b in seen:

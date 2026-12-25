@@ -376,6 +376,10 @@ class RetargetPlanningTests(unittest.TestCase):
                              "main")
             rows["merged feat/grand"] = None            # unreadable -> stay put
             self.assertIsNone(bc.resolve_retarget_to("gh", "o", "r", "feat/parent", {}))
+            # an unread default branch: the walk cannot tell where to stop
+            rows["open feat/grand"] = [{"number": 9, "isCrossRepository": False}]
+            self.assertIsNone(bc.resolve_retarget_to("gh", "o", "r", "feat/parent",
+                                                     {("o", "r"): None}))
         acts, _ = bc.build_actions([entry(11, base="feat/parent", parent_state="MERGED",
                                           parent_pr=10, retarget_to="feat/grand")],
                                    NOW, "no:test")

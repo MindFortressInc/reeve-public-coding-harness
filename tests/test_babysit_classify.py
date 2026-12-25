@@ -127,6 +127,10 @@ elif "pr" in argv and "view" in argv:
     if vi + 1 < len(argv):
         num = argv[vi + 1]
     emit("prview_%s_%s_%s.json" % (owner, repo, num))
+elif "pr" in argv and "list" in argv and "--head" in argv:
+    owner, _, repo = argv[argv.index("-R") + 1].partition("/")
+    head = argv[argv.index("--head") + 1].replace("/", "_")
+    emit("prlist_%s_%s_%s_%s.json" % (owner, repo, head, argv[argv.index("--state") + 1]))
 sys.exit(0)
 '''
 
@@ -394,6 +398,27 @@ class BabysitClassifyTests(SweepCase):
         f.finalize()
         self.assertNotIn("error", run_sweep(self.fx, self.state))
 
+    def test_a_sweep_retargets_a_merged_parents_child_to_the_open_ancestor(self):
+        """The sweep wires the walk in: the parent merged into a still-open
+        grandparent's branch, so the child moves there, not to main."""
+        f = Fixtures(self.fx)
+        f.add_pr("acme-api", 880, title="child (stacked on #50)",
+                 base="feat/parent", mss="DIRTY")
+        f.finalize()
+        fx = lambda name, data: _w(os.path.join(self.fx, name), data)  # noqa: E731
+        fx(f"prview_{OWNER}_acme-api_50.json", {"state": "MERGED", "mergedAt": ago(60)})
+        fx(f"api_repos_{OWNER}_acme-api.json", {"default_branch": "main"})
+        fx(f"prlist_{OWNER}_acme-api_feat_parent_open.json", [])
+        fx(f"prlist_{OWNER}_acme-api_feat_parent_merged.json",
+           [{"number": 50, "baseRefName": "feat/grand", "isCrossRepository": False}])
+        fx(f"prlist_{OWNER}_acme-api_feat_grand_open.json",
+           [{"number": 40, "isCrossRepository": False}])
+        out = run_sweep(self.fx, self.state)
+        self.assertEqual([(a["type"], a.get("retarget_to"))
+                          for a in out["actions"]
+                          if a["pr"] == 880 and a["type"] in ("rebase", "retarget")],
+                         [("retarget", "feat/grand")])
+
     def test_d_hyphenated_repos_parse(self):
         f = Fixtures(self.fx)
         for repo, num in (("acme-api", 8), ("acme-web-app", 7), ("acme-other", 9)):
@@ -623,6 +648,24 @@ class CodeRabbitLayoutTests(SweepCase):
                  review_threads=[resolved_thread(5)])
         f.finalize()
         self.assertEqual(self.pr(run_sweep(self.fx, self.state), 2191)["state"],
+                         "HAS_ACTIONABLE")
+
+    def test_a_marked_nitpick_never_cancels_an_unmarked_finding(self):
+        """Each list counts its own markers: a nitpick placed inline must not
+        stand in for an outside-diff finding written only in the body."""
+        body = ("## Actionable comments\n\n"
+                + _severity_list("major", 1, ["<!-- actionable-inline:aa11 -->Close it."])
+                + _severity_list("outside diff", 1, ["Lock the row first."])
+                + _severity_list("nitpick", 1, ["<!-- actionable-inline:ee55 -->Rename."]))
+        self.assertEqual(bc.body_only_findings(body.lower()), 1)
+        f = Fixtures(self.fx)
+        f.add_pr("acme-api", 2192, commit_date=ago(10),
+                 reviews=[cr_review(body, ago(5), rid=92)],
+                 inline=[cr_inline(7, MAJOR, ago(5), review_id=92),
+                         cr_inline(8, "_\U0001f9f9 Nitpick_\n\nRename.", ago(5), review_id=92)],
+                 review_threads=[resolved_thread(7), resolved_thread(8)])
+        f.finalize()
+        self.assertEqual(self.pr(run_sweep(self.fx, self.state), 2192)["state"],
                          "HAS_ACTIONABLE")
 
 

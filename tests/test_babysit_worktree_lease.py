@@ -452,6 +452,27 @@ class CliReleaseOwnerDerivationTests(unittest.TestCase):
         )
         return proc.returncode, proc.stdout.strip()
 
+    def test_release_leaves_a_lease_taken_over_meanwhile(self):
+        """The owner is checked before the daemon is stopped: a lease reaped
+        and re-acquired in that window is someone else's, never unlinked."""
+        key = "acme-api-9"
+        path = worktree_lease._lease_path(key, self.tmp)
+        now = time.time()
+        old = {"key": key, "owner": "old", "host": socket.gethostname(), "pid": 1,
+               "started": now, "heartbeat": now, "daemon_pid": None}
+        worktree_lease._write_atomic(path, old)
+
+        def take_over(pid, k):
+            worktree_lease._write_atomic(path, dict(old, owner="new"))
+
+        with mock.patch.object(worktree_lease, "_stop_heartbeat_daemon",
+                               side_effect=take_over), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = worktree_lease.main(["release", key, "--owner", "old",
+                                      "--lease-dir", self.tmp])
+        self.assertEqual(rc, 3)
+        self.assertEqual(worktree_lease._read(path)["owner"], "new")
+
     def _acquire(self, key, owner=None):
         argv = ["acquire", key, "--lease-dir", self.tmp]
         if owner:
