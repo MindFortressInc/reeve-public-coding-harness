@@ -2017,24 +2017,26 @@ def build_actions(entries, now, quiet):
     for e in rebase:
         # A parent CONFIRMED merged gets the RETARGET rung instead: same list,
         # same cap, same attempt gate -- only the label changes, so the skill
-        # first proves (retarget-plan) that pointing the child at the default
-        # branch is safe before touching any conflict, and a retarget is never
+        # first proves (retarget-plan) that pointing the child at `retarget_to`
+        # is safe before touching any conflict, and a retarget is never
         # reported as a resolved rebase.
-        # Only while the child still TARGETS something other than a default
-        # branch: once GitHub (or a stack-guard workflow) has already moved
-        # its base, the title marker still names the merged parent, but a
-        # retarget is a no-op and its conflict is an ordinary one -- planning
-        # `retarget` there would loop every sweep without ever reaching the
-        # guarded merge or the attempt cap.
-        if (e.get("parent_state") == "MERGED"
-                and (e.get("base") or "") not in DEFAULT_BRANCHES):
+        # The base moves only to `retarget_to` (sweep()'s walk up to the
+        # nearest open ancestor's branch, else the default branch), and only
+        # when that differs from the current base. A child already there has
+        # nothing to move -- planning `retarget` would loop every sweep without
+        # reaching the guarded merge or the attempt cap -- and a child whose
+        # grandparent is still open must never go to the default branch, which
+        # would put the grandparent's unmerged work in its diff. None (the walk
+        # could not read a step) never moves the base.
+        base, retarget_to = e.get("base") or "", e.get("retarget_to")
+        if e.get("parent_state") == "MERGED" and retarget_to and retarget_to != base:
             actions.append({
                 "type": "retarget", "repo": e["repo"], "pr": e["number"],
                 "owner": e.get("owner"),
-                "why": f"parent PR #{e.get('parent_pr')} merged — retarget to the "
-                       f"default branch if the files do not overlap",
+                "why": f"parent PR #{e.get('parent_pr')} merged — retarget "
+                       f"{base or 'base'} → {retarget_to} if the files do not overlap",
                 "verify_open": True, "mode": "retarget",
-                "parent_pr": e.get("parent_pr"),
+                "parent_pr": e.get("parent_pr"), "retarget_to": retarget_to,
             })
             continue
         actions.append({
@@ -2235,6 +2237,72 @@ def resolve_parent_state(gh_bin, owner, repo, parent_pr, entries_by_number):
     if v is None:
         return None, None
     return v.get("state"), v.get("mergedAt")
+
+
+RETARGET_WALK_MAX_DEPTH = 6
+
+
+def fetch_default_branch(gh_bin, owner, repo, cache):
+    """The repo's REAL default branch (not the DEFAULT_BRANCHES name guess),
+    read once per repo per sweep through `cache`; None on any failure."""
+    if (owner, repo) not in cache:
+        cache[(owner, repo)] = (gh_json(gh_bin, ["api", f"repos/{owner}/{repo}"])
+                                or {}).get("default_branch") or None
+    return cache[(owner, repo)]
+
+
+def _same_repo_prs(rows):
+    """The `gh pr list` rows whose head branch is this repo's own, or None when
+    the read failed or a row lacks the fork bit. `--head` matches the branch
+    NAME only, so a fork PR sharing the name comes back too, and counting one
+    would let anyone who can fork stop the walk on a branch of their choosing."""
+    if not isinstance(rows, list) or not all(
+            isinstance(r, dict) and isinstance(r.get("isCrossRepository"), bool)
+            for r in rows):
+        return None
+    return [r for r in rows if not r["isCrossRepository"]]
+
+
+def resolve_retarget_to(gh_bin, owner, repo, base, default_cache,
+                        max_depth=RETARGET_WALK_MAX_DEPTH):
+    """The branch a parent-merged child's base should move to, else None.
+
+    Walks up from the child's current base. It stops at the repo's real
+    default branch, or at a branch that is the head of an OPEN same-repo PR:
+    that is the nearest ancestor still in flight, and the child's diff must
+    stay against it. A branch whose PR merged is followed to that PR's base.
+    Moving the child of a parent that merged into a still-open grandparent's
+    branch straight to the default branch put all of the grandparent's
+    unmerged work in the child's diff.
+
+    None means "do not move the base": a read failed, no PR ever had the
+    branch as its head, merged PRs disagree on where it went, the walk loops,
+    or it passes `max_depth` branches. Read-only."""
+    nwo = f"{owner}/{repo}"
+    b, seen = base or "", set()
+    for _ in range(max_depth):
+        if not b or b in seen:
+            return None
+        if b == fetch_default_branch(gh_bin, owner, repo, default_cache):
+            return b
+        seen.add(b)
+        opened = _same_repo_prs(gh_json(gh_bin, [
+            "-R", nwo, "pr", "list", "--head", b, "--state", "open",
+            "--json", "number,isCrossRepository"]))
+        if opened is None:
+            return None
+        if opened:
+            return b
+        merged = _same_repo_prs(gh_json(gh_bin, [
+            "-R", nwo, "pr", "list", "--head", b, "--state", "merged",
+            "--json", "number,baseRefName,isCrossRepository"]))
+        if merged is None:
+            return None
+        bases = {r.get("baseRefName") for r in merged}
+        if len(bases) != 1 or not all(isinstance(x, str) and x for x in bases):
+            return None
+        b = bases.pop()
+    return None
 
 
 # ============================================================================
@@ -2475,6 +2543,7 @@ def sweep(repos_filter, state_path, gh_bin, owner=OWNER_DEFAULT):
             entries_by_branch[(e["repo"], e["branch"])] = e["number"]
         entries_by_number.setdefault(e["repo"], set()).add(e["number"])
     owner_by_repo = {p["_repo"]: p["_owner"] for p in survivors}
+    default_branches = {}  # fetch_default_branch's per-sweep cache
     for e in entries:
         parent_pr = resolve_parent_pr(e, entries_by_branch)
         e["parent_pr"] = parent_pr
@@ -2483,6 +2552,11 @@ def sweep(repos_filter, state_path, gh_bin, owner=OWNER_DEFAULT):
             e["parent_state"], _merged_at = resolve_parent_state(
                 gh_bin, owner_by_repo.get(e["repo"], owner), e["repo"],
                 parent_pr, entries_by_number)
+        # Where a parent-merged child's base belongs; build_actions moves the
+        # base only when this is set and differs from it.
+        e["retarget_to"] = (resolve_retarget_to(
+            gh_bin, owner_by_repo.get(e["repo"], owner), e["repo"], e.get("base"),
+            default_branches) if e["parent_state"] == "MERGED" else None)
 
     quiet = is_owner_quiet(now)
     actions, bumped = build_actions(entries, now, quiet)
