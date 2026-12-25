@@ -133,11 +133,68 @@ REVIEW_DONE_ACKS = ["review finished", "does not re-review already reviewed comm
 # no inline comment exists for them -- they sit in the body's "Outside diff
 # range" / "Duplicate comments" sections. Ignoring the body read such a PR as
 # reviewed-and-clean and shipped it as a merge-ready green with unaddressed
-# findings in it.
-BODY_ACTIONABLE_RE = re.compile(r"actionable comments posted:\s*(\d+)")
+# findings in it. CodeRabbit has spelled the count three ways, all still live
+# on open PRs: "Actionable comments posted: N", "**Actionable comments posted
+# (N)**" and "**N actionable comments inline**". Each newer shape is anchored
+# to its own line so a finding that quotes one is not read as one. Read it
+# through body_actionable_count, which also handles the layout with no N.
+BODY_ACTIONABLE_RE = re.compile(
+    r"actionable comments posted:\s*(\d+)"
+    r"|^\*\*actionable comments posted \((\d+)\)"
+    r"|^\*\*(\d+) actionable comments? inline\b", re.M)
 # Review-body sections whose findings live ONLY in the body -- never as an
-# inline comment -- so no inline root can account for them.
-BODY_ONLY_SECTION_RE = re.compile(r"(?:outside diff range|duplicate) comments \((\d+)\)")
+# inline comment -- so no inline root can account for them. The colon and
+# "###" forms are CodeRabbit's newer spellings.
+BODY_ONLY_SECTION_RE = re.compile(
+    r"(?:outside diff range|duplicate) comments(?: \((\d+)\)|: (\d+)</summary>)"
+    r"|^### (?:outside the diff|additional findings) \((\d+)\)", re.M)
+# The layout with no count: a bare "## Actionable comments" over one list per
+# severity, each titled by a badge image and a number. A listed finding that
+# was placed inline carries an `actionable-inline:` marker; one with no marker
+# is written out in the body and exists nowhere else.
+SEVERITY_LISTS_RE = re.compile(r"^## actionable comments\s*$", re.M)
+SEVERITY_LIST_COUNT_RE = re.compile(
+    r'alt="([^"]*)"[^<]*></picture></sub>\s*(\d+)\s*</summary>')
+SEVERITY_LIST_TITLE = "<summary><sub>"
+INLINE_FINDING_MARKER = "<!-- actionable-inline:"
+
+
+def _severity_list_counts(body_lower):
+    """(placed inline, body only) for the severity-list layout, else (0, 0).
+
+    Nitpick lists are left out, as "Nitpick comments (N)" always was. If any
+    list is unreadable, or the lists add up to fewer than the inline markers,
+    that counts as one body-only finding: only a push may clear it, never a
+    resolved thread."""
+    if not SEVERITY_LISTS_RE.search(body_lower):
+        return 0, 0
+    inline = body_lower.count(INLINE_FINDING_MARKER)
+    lists = SEVERITY_LIST_COUNT_RE.findall(body_lower)
+    listed = sum(int(n) for badge, n in lists if badge != "nitpick")
+    unread = body_lower.count(SEVERITY_LIST_TITLE) > len(lists)
+    if not lists or unread or listed < inline:
+        return inline, 1
+    return inline, listed - inline
+
+
+def body_actionable_count(body_lower):
+    """How many findings a review body says it posted INLINE; 0 when it says
+    none or carries no count. Body-only findings are body_only_findings'."""
+    m = BODY_ACTIONABLE_RE.search(body_lower)
+    if m:
+        return int(m.group(m.lastindex))
+    return _severity_list_counts(body_lower)[0]
+
+
+def body_only_findings(body_lower):
+    """How many findings a review body carries in its body-only sections
+    (outside-diff, duplicate, additional) -- findings with no inline comment
+    anywhere. CodeRabbit omits the actionable header when these are ALL it
+    found, so this is read with or without one."""
+    return (sum(int(n) for groups in BODY_ONLY_SECTION_RE.findall(body_lower)
+                for n in groups if n)
+            + _severity_list_counts(body_lower)[1])
+
 # A root inline CR comment must carry the structural markers of a genuine
 # finding to count as actionable. Counting a root purely by PRESENCE + TIMING
 # (never reading its body) flagged HAS_ACTIONABLE on CodeRabbit's own
@@ -150,7 +207,11 @@ GENUINE_FINDING_RE = re.compile(
     r"_(?:🔴\s*critical|🟠\s*major|🟡\s*minor|🔵\s*trivial|"
     r"🛠️?\s*refactor suggestion|⚠️?\s*potential issue|"
     r"💡\s*verification agent|🧹\s*nitpick)_"          # CR's severity/category tags
-    r"|prompt for (?:all review comments with )?ai agents?",  # the AI-prompt block
+    r"|prompt for (?:all review comments with )?ai agents?"   # the AI-prompt block
+    # The newer inline layout: a badge image plus a bold severity word, and
+    # the prompt block inside its own marker.
+    r"|>\s*(?:critical|major|minor|trivial|nitpick)\*\*\s*·"
+    r"|<!-- ai-agent-prompt:start -->",
     re.I)
 # CodeRabbit's in-thread SELF-WITHDRAWAL of one of its own findings. Two text
 # detectors, because the marker alone has already failed in the field: CR
@@ -176,13 +237,12 @@ def _is_genuine_cr_finding(body):
     body = body or ""
     if GENUINE_FINDING_RE.search(body):
         return True
-    m = BODY_ACTIONABLE_RE.search(body.lower())
-    return bool(m and int(m.group(1)) > 0)
+    return body_actionable_count(body.lower()) > 0
 
 
 def _body_has_unplaced_findings(review, body_lower, n, cr_inline):
-    """True when a review body's "Actionable comments posted: N" covers a
-    finding that no inline root comment attached to that review accounts for.
+    """True when a review body's inline count N (body_actionable_count) covers
+    a finding that no inline root comment attached to that review accounts for.
 
     Measured over ~250 CodeRabbit reviews: N equals the review's inline ROOT
     comments (`pull_request_review_id`) in the large majority, N exceeds them
@@ -195,17 +255,25 @@ def _body_has_unplaced_findings(review, body_lower, n, cr_inline):
     Every uncertain direction keeps the body actionable: a review with no id,
     roots missing from the first-page inline fetch (N > placed), a root without
     the genuine-finding markers (not counted as placed), or any body-only
-    section."""
+    section.
+
+    A nitpick root is placed only where N is the severity lists' marker
+    count, which includes nitpicks; a header's N leaves them out, so a
+    nitpick root there must not stand in for an unplaced finding. A root's
+    first tag is its own; a tag later in its prose is quoted."""
     rid = review.get("id")
+    header = BODY_ACTIONABLE_RE.search(body_lower)
     placed = 0
     if rid is not None:
         placed = sum(1 for c in cr_inline
                      if not c.get("in_reply_to_id")
                      and c.get("pull_request_review_id") == rid
-                     and _is_genuine_cr_finding(c.get("body")))
+                     and _is_genuine_cr_finding(c.get("body"))
+                     and not (header and "nitpick" in (GENUINE_FINDING_RE.search(
+                         c.get("body") or "") or [""])[0].lower()))
     if n > placed:
         return True
-    return any(int(k) > 0 for k in BODY_ONLY_SECTION_RE.findall(body_lower))
+    return body_only_findings(body_lower) > 0
 
 # ---- CR-CLI harvest comments (the local-review channel) --------------------
 # The header babysit writes when it posts a CR-CLI harvest. Authored by the
@@ -1042,10 +1110,12 @@ def classify_pr(gh_bin, pr, now, review_recs=None, waived_findings=None):
             actionable = [c for c in actionable
                           if c.get("id") not in resolved_roots]
 
-    # Findings CR could not place inline still count (BODY_ACTIONABLE_RE). Aged
-    # the same way as inline ones: a review OLDER than the last push was
+    # Findings CR could not place inline still count (body_actionable_count).
+    # Aged the same way as inline ones: a review OLDER than the last push was
     # already addressed by that push. And only the findings no inline root
-    # accounts for -- see _body_has_unplaced_findings.
+    # accounts for -- see _body_has_unplaced_findings. A body whose ONLY
+    # findings sit outside the diff carries no actionable header at all, so a
+    # body-only section counts on its own, header or not.
     body_actionable = []
     if last_push:
         for r in cr_reviews:
@@ -1053,9 +1123,9 @@ def classify_pr(gh_bin, pr, now, review_recs=None, waived_findings=None):
             if not (t and t > last_push):
                 continue
             rbody = (r.get("body") or "").lower()
-            m = BODY_ACTIONABLE_RE.search(rbody)
-            if m and int(m.group(1)) > 0 and _body_has_unplaced_findings(
-                    r, rbody, int(m.group(1)), cr_inline):
+            n = body_actionable_count(rbody)
+            if (n > 0 and _body_has_unplaced_findings(r, rbody, n, cr_inline)) \
+                    or body_only_findings(rbody) > 0:
                 body_actionable.append(r)
 
     # last CR activity timestamp (bump rotation + fingerprint).

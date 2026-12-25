@@ -529,6 +529,86 @@ class RateBounceTests(SweepCase):
         self.assertEqual(pr["tier"], "strict")
 
 
+def _badge(sev):
+    return ('<sub><picture><source media="(prefers-color-scheme: dark)" '
+            f'srcset="https://example.invalid/{sev}-dark.svg" /><img width="72" '
+            f'height="16" alt="{sev.capitalize()}" '
+            f'src="https://example.invalid/{sev}.svg" /></picture></sub>')
+
+
+def _severity_list(sev, n, items):
+    return (f"<details>\n<summary>{_badge(sev)} {n}</summary>\n<ol>\n"
+            + "".join(f"<li>{i}</li>\n" for i in items) + "</ol>\n</details>\n")
+
+
+# CodeRabbit's newer review layouts, synthetic but with its real markup.
+CR_LAYOUTS = {
+    # "**Actionable comments posted (N)**": N inline, none in the body
+    "posted_paren": ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                     "**Actionable comments posted (2)**\n\n---\n", 2, 0),
+    # "## Actionable comments": one list per severity, no count anywhere.
+    # A marked item was placed inline; an unmarked one exists only here.
+    "severity_lists": ("<!-- actionable-findings-layout:v1 -->\n\n## Actionable comments\n\n"
+                       + _severity_list("major", 1, ["<!-- actionable-inline:aa11 -->Close the handle."])
+                       + _severity_list("outside diff", 1, ["<strong>Lock the row first.</strong>"])
+                       + _severity_list("nitpick", 1, ["Rename the test."]), 1, 1),
+    # "**N actionable comments inline**" with a body-only section
+    "inline_outside": ("**3 actionable comments inline** · " + _badge("major") + " 3\n\n"
+                       + "<!-- actionable-inline:bb22 -->\n" * 3
+                       + "\n### Outside the diff (1)\n\n<details>Re-read the file.</details>\n",
+                       3, 1),
+    "inline_additional": ("**1 actionable comment inline**\n\n<!-- actionable-inline:cc33 -->\n"
+                          "\n### Additional findings (1)\n\n<details>Confirm the repo.</details>\n",
+                          1, 1),
+}
+CR_INLINE_NEW = ('**<picture><img src="https://example.invalid/major-16.svg" alt=""></picture> '
+                 "Major** · **Functional Correctness** · **Quick win**\n\n"
+                 "**Keep the writer's status.**\n\n<!-- ai-agent-prompt:start -->\n")
+
+
+class CodeRabbitLayoutTests(SweepCase):
+    """CodeRabbit reworded its review headers three times; a review in a
+    layout the classifier did not recognise read as clean, findings and all."""
+
+    def test_every_layout_counts_its_findings_and_holds_the_pr(self):
+        f = Fixtures(self.fx)
+        for i, (body, inline, body_only) in enumerate(CR_LAYOUTS.values()):
+            self.assertEqual(bc.body_actionable_count(body.lower()), inline)
+            self.assertEqual(bc.body_only_findings(body.lower()), body_only)
+            f.add_pr("acme-api", 2180 + i, commit_date=ago(10),
+                     reviews=[cr_review(body, ago(5), rid=70 + i)])
+        f.finalize()
+        out = run_sweep(self.fx, self.state)
+        for i, layout in enumerate(CR_LAYOUTS):
+            with self.subTest(layout=layout):
+                self.assertEqual(self.pr(out, 2180 + i)["state"], "HAS_ACTIONABLE")
+                self.assertNotIn(2180 + i, self.tier_prs(out, "strict"))
+
+    def test_an_inline_root_in_the_new_layout_is_a_finding(self):
+        self.assertTrue(bc._is_genuine_cr_finding(CR_INLINE_NEW))
+        f = Fixtures(self.fx)
+        f.add_pr("acme-api", 2190, commit_date=ago(10),
+                 inline=[cr_inline(1, CR_INLINE_NEW, ago(5))])
+        f.finalize()
+        self.assertEqual(self.pr(run_sweep(self.fx, self.state), 2190)["state"],
+                         "HAS_ACTIONABLE")
+
+    def test_an_unreadable_severity_list_holds_past_resolved_threads(self):
+        """An unreadable list may hide a body-only finding, so placed and
+        resolved inline roots must not clear it."""
+        body = ("## Actionable comments\n\n<!-- actionable-inline:dd44 -->\n"
+                "<summary><sub>Outside diff</sub> one</summary>\n")
+        self.assertEqual(bc.body_only_findings(body.lower()), 1)
+        f = Fixtures(self.fx)
+        f.add_pr("acme-api", 2191, commit_date=ago(10),
+                 reviews=[cr_review(body, ago(5), rid=91)],
+                 inline=[cr_inline(5, MAJOR, ago(5), review_id=91)],
+                 review_threads=[resolved_thread(5)])
+        f.finalize()
+        self.assertEqual(self.pr(run_sweep(self.fx, self.state), 2191)["state"],
+                         "HAS_ACTIONABLE")
+
+
 # ===========================================================================
 # fix 2: CR identity is an exact login allowlist
 # ===========================================================================
@@ -691,6 +771,30 @@ class BodyActionableTests(SweepCase):
         out = run_sweep(self.fx, self.state)
         for num in (903, 904):
             self.assertEqual(self.pr(out, num)["state"], "CLEAN", num)
+
+    def test_outside_diff_only_review_without_a_header_is_actionable(self):
+        """A review whose only finding sits outside the diff carries no
+        "Actionable comments posted" header at all; it read as CLEAN."""
+        body = ("> [!CAUTION]\n> Some comments are outside the diff.\n\n"
+                "<details><summary>Outside diff range comments (1)</summary>"
+                "stale cache key</details>")
+        f = Fixtures(self.fx)
+        f.add_pr("acme-api", 905, commit_date=ago(10),
+                 reviews=[cr_review(body, ago(5), rid=9050)])
+        f.finalize()
+        out = run_sweep(self.fx, self.state)
+        self.assertEqual(self.pr(out, 905)["state"], "HAS_ACTIONABLE")
+        self.assertNotIn(905, self.tier_prs(out, "strict"))
+
+    def test_a_nitpick_root_does_not_place_a_counted_finding(self):
+        """A header's N leaves nitpicks out, so a nitpick root on that review
+        must not stand in for the counted finding that was never placed."""
+        nit = "_\U0001f9f9 Nitpick_\n\nRename this."
+        u = bc._body_has_unplaced_findings
+        self.assertTrue(u({"id": 7}, "actionable comments posted: 1", 1,
+                          [cr_inline(1, nit, ago(5), review_id=7)]))
+        self.assertFalse(u({"id": 7}, "actionable comments posted: 1", 1,
+                           [cr_inline(1, MAJOR, ago(5), review_id=7)]))
 
     def test_unplaced_helper(self):
         inline = [cr_inline(1, MAJOR, ago(5), review_id=7)]
