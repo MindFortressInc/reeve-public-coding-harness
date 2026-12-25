@@ -35,6 +35,7 @@ linear_key() {
 # arguments are not argv.
 linear_query() {
   local body
+  case $1 in *[\"\\]*|*$'\n'*) return 1 ;; esac  # would end the config line early
   body=$(jq -cn --arg q "$2" --argjson v "${3:-null}" \
     'if $v == null then {query:$q} else {query:$q,variables:$v} end') || return 1
   curl -s --max-time 8 -X POST "${LINEAR_API_URL:-https://api.linear.app/graphql}" \
@@ -48,5 +49,7 @@ linear_query() {
 # response. Returns 1 without a request when the team is unset.
 linear_issue_query() {
   [ -n "${LINEAR_DEV_TEAM_ID:-}" ] || return 1
+  case $2 in ''|*[!0-9]*) return 1 ;; esac                        # both go into the query text
+  case $LINEAR_DEV_TEAM_ID in *[!0-9A-Za-z-]*) return 1 ;; esac
   linear_query "$1" "query { issues(filter: { number: { eq: $2 }, team: { id: { eq: \"${LINEAR_DEV_TEAM_ID}\" } } }) { nodes { $3 } } }"
 }

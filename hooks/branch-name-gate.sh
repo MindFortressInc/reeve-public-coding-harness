@@ -172,8 +172,7 @@ if [ -z "$start_unknown" ] && [ -d "$repo_dir" ] && command -v git >/dev/null 2>
     is_default=
     case "$b" in main|master|develop|trunk) is_default=1 ;; esac
     g for-each-ref --format='%(symref:lstrip=3)' 'refs/remotes/*/HEAD' | grep -qxF "$b" && is_default=1
-    # rev-parse prints `X@{upstream}` even when it FAILS (upstream gone), so
-    # the exit code, not the output, decides.
+    # A gone upstream makes rev-parse fail: then there is nothing to compare.
     up=$(g rev-parse --symbolic-full-name "refs/heads/$b@{upstream}") || up=
     [ -z "$up" ] && g show-ref --verify -q "refs/remotes/origin/$b" && up="refs/remotes/origin/$b"
     if [ -n "$is_default" ] && [ -n "$up" ]; then
@@ -202,7 +201,7 @@ fi
 # Need curl + the shared transport + key to verify the canonical name; if any
 # is unavailable, fail-open (the token floor already passed).
 command -v curl >/dev/null 2>&1 || exit 0
-declare -F linear_issue_query >/dev/null 2>&1 || exit 0
+declare -F linear_issue_query >/dev/null 2>&1 || { echo "branch-name-gate: hooks/lib/linear-query.sh not found — skipped the Linear name check" >&2; exit 0; }
 key=$(linear_key)
 [ -z "$key" ] && exit 0
 

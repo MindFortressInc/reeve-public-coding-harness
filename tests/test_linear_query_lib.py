@@ -103,7 +103,14 @@ class LinearQueryLibTest(unittest.TestCase):
 
     def test_issue_query_without_a_team_sends_nothing(self):
         p = self._bash('. "$1"; linear_issue_query KEY 42 "identifier"; echo "rc=$?"')
-        self.assertIn("rc=1", p.stdout)
+        self.assertIn("rc=1\n", p.stdout)
+        self.assertEqual(self._bodies(), [])
+
+    def test_values_that_would_rewrite_the_request_send_nothing(self):
+        p = self._bash('. "$1"; linear_issue_query KEY "42 } }" x; echo "rc=$?"; '
+                       'LINEAR_DEV_TEAM_ID=\'t" }\' linear_issue_query KEY 42 x; echo "rc=$?"; '
+                       'linear_query \'k"\' "query { x }"; echo "rc=$?"', {"LINEAR_DEV_TEAM_ID": "TEAM-X"})
+        self.assertEqual(p.stdout, "rc=1\nrc=1\nrc=1\n")
         self.assertEqual(self._bodies(), [])
 
     def test_issue_query_honours_team_api_and_key_file_overrides(self):

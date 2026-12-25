@@ -63,10 +63,11 @@ _lq_lib="$(CDPATH='' cd -- "$(dirname "$_lq_self")" && pwd)/lib/linear-query.sh"
 
 # Health URL for a repo whose merge is not its deploy, or "" (merge = deployed).
 health_url_for() {
-  local want entry
+  local want entry u
   want=$(tr '[:upper:]' '[:lower:]' <<<"$1")
   for entry in $DEPLOY_HEALTH; do
-    [ "$(tr '[:upper:]' '[:lower:]' <<<"${entry%%=*}")" = "$want" ] && { echo "${entry#*=}"; return; }
+    # A listed repo with a blank URL ("owner/repo=") still needs proof; "-" can never prove it.
+    [ "$(tr '[:upper:]' '[:lower:]' <<<"${entry%%=*}")" = "$want" ] && { u=${entry#*=}; echo "${u:--}"; return; }
   done
 }
 
@@ -74,24 +75,26 @@ health_url_for() {
 # (or equal to) the reported git_sha. Prints the reason and returns 1 when not.
 # Both must be hex shas: a ref like `main` would compare `ahead` and prove nothing.
 deploy_proven() {
-  local served st
+  local served st=
   served=$(curl -s --max-time 8 "$3" </dev/null 2>/dev/null | jq -r '.git_sha // empty' 2>/dev/null)
-  if grep -qE '^[0-9a-f]{7,40}$' <<<"$2" && grep -qE '^[0-9a-f]{7,40}$' <<<"$served"; then
+  # Only a hex sha is ever echoed: the body is remote text an agent reads.
+  grep -qE '^[0-9a-f]{7,40}$' <<<"$served" || { echo "/health git_sha unreadable"; return 1; }
+  if grep -qE '^[0-9a-f]{7,40}$' <<<"$2"; then
     st=$(gh api "repos/$1/compare/$2...$served" --jq '.status' </dev/null 2>/dev/null)
     [ "$st" = "identical" ] || [ "$st" = "ahead" ] && return 0
   fi
-  echo "/health git_sha (${served:-unreadable}) does not contain merge ${2:0:10}"
+  echo "could not confirm /health git_sha ${served:0:10} contains merge ${2:0:10}${st:+ (compare: $st)}"
   return 1
 }
 
-command -v jq   >/dev/null 2>&1 || exit 0
-command -v curl >/dev/null 2>&1 || exit 0
-command -v gh   >/dev/null 2>&1 || exit 0
 if [ -z "${LINEAR_DEV_TEAM_ID:-}" ] || [ -z "$DEPLOYED" ]; then
   echo "reconcile-ticket: LINEAR_DEV_TEAM_ID or LINEAR_DEPLOYED_STATE_ID unset — skipping" >&2
   exit 0
 fi
-declare -F linear_issue_query >/dev/null 2>&1 || exit 0
+command -v jq   >/dev/null 2>&1 || exit 0
+command -v curl >/dev/null 2>&1 || exit 0
+command -v gh   >/dev/null 2>&1 || exit 0
+declare -F linear_issue_query >/dev/null 2>&1 || { echo "reconcile-ticket: hooks/lib/linear-query.sh not found — skipping" >&2; exit 0; }
 ADVANCE_FROM=$(tr -d '[:space:]' <<<"$ADVANCE_FROM")   # "id1, id2" must still match id2
 if [ -z "$ADVANCE_FROM" ]; then
   # Configured otherwise but missing the allowlist: say so once (stderr) rather

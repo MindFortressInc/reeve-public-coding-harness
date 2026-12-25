@@ -346,6 +346,7 @@ The effect compounds: deploy gotchas, reviewer false-positive lists, infra quirk
    ```bash
    mkdir -p ~/.claude/hooks
    for f in hooks/*.sh hooks/*.py; do case "$f" in *.test.sh) ;; *) cp "$f" ~/.claude/hooks/ ;; esac; done
+   mkdir -p ~/.claude/hooks/lib && cp hooks/lib/*.sh ~/.claude/hooks/lib/
    chmod +x ~/.claude/hooks/*.sh ~/.claude/hooks/*.py
    ```
 

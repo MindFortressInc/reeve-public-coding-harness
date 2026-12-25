@@ -50,7 +50,7 @@ _lq_lib="$(CDPATH='' cd -- "$(dirname "$_lq_self")" && pwd)/lib/linear-query.sh"
 
 command -v jq   >/dev/null 2>&1 || exit 0
 command -v curl >/dev/null 2>&1 || exit 0
-declare -F linear_issue_query >/dev/null 2>&1 || exit 0
+declare -F linear_issue_query >/dev/null 2>&1 || { echo "linear-startwork: hooks/lib/linear-query.sh not found — skipping" >&2; exit 0; }
 
 input=$(cat)
 cmd=$(jq -r '.tool_input.command // ""' <<<"$input")
