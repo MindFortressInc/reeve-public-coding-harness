@@ -540,7 +540,7 @@ class InvariantsGateTest(unittest.TestCase):
             "WAREHOUSE_DSN": "x", "DATABASE_URL": "postgresql://u:p@prod/db"})[0], 0)
         self.assertIn("DB=[]", self._fake_log())
         # Value-based blanking: any env var whose value carries URL userinfo.
-        env = {"POSTGRES_URL": "postgresql://admin:p@ss@prod-db.internal:5432/app",
+        env = {"POSTGRES_URL": "postgresql://admin:p@ss@prod-db:5432/app",
                "FAKE_PYTEST_RC": "4"}
         shim = self.sbx.add_shim("echopy", FAKE_PY.replace(
             'printf \'%s\\n\' "${FAKE_SUMMARY-3 passed in 0.10s}"',
@@ -554,7 +554,7 @@ class InvariantsGateTest(unittest.TestCase):
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks"))
         import invariants_gate as g
         cases = {
-            "postgresql://admin:p@ss@prod-db.internal:5432/app": "p@ss",
+            "postgresql://admin:p@ss@prod-db:5432/app": "p@ss",
             "Authorization: Bearer sk-live-abc123": "sk-live-abc123",
             "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI": "wJalrXUtnFEMI",
             "dsn=admin/S3cret@db": "S3cret",
