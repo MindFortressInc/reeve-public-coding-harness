@@ -80,7 +80,8 @@ command in the plist.
 
 Both create and write their own log under `~/.claude/logs/` and use `$HOME`. The
 one value to set is `WORKTREE_REAP_ROOTS`, in the worktree plist's
-`EnvironmentVariables`.
+`EnvironmentVariables`. The worktree plist runs `~/.claude/bin/worktree-reap-merged`, so copy
+it there first: `mkdir -p ~/.claude/bin && cp bin/worktree-reap-merged ~/.claude/bin/`.
 
 ## Caveats
 - launchd only fires while the machine is awake; missed calendar fires coalesce
