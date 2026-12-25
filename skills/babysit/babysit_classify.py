@@ -2264,8 +2264,6 @@ def resolve_retarget_to(gh_bin, owner, repo, base, default_cache):
         default_cache[(owner, repo)] = (gh_json(gh_bin, ["api", f"repos/{nwo}"])
                                         or {}).get("default_branch") or None
     default = default_cache[(owner, repo)]
-    if default is None:
-        return None  # an unread default branch: the walk could run past it
     b, seen = base or "", set()
     for _ in range(6):
         if not b or b in seen:

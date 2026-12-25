@@ -764,7 +764,7 @@ def main(argv=None):
             # held_for exposes a keepalive-pinned strand: its heartbeat stays
             # fresh while the hold keeps ageing.
             since = r.get("held_since") or r.get("started")
-            held = "%ds" % int(now - since) if isinstance(since, (int, float)) else "-"
+            held = "%ds" % int(now - since) if since else "-"
             print("%s owner=%s pid=%s worktree=%s heartbeat_age=%ds held_for=%s"
                   % (r.get("key"), r.get("owner"), r.get("pid"), r.get("worktree") or "-", age, held))
         return 0

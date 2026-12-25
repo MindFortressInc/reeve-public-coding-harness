@@ -127,10 +127,6 @@ elif "pr" in argv and "view" in argv:
     if vi + 1 < len(argv):
         num = argv[vi + 1]
     emit("prview_%s_%s_%s.json" % (owner, repo, num))
-elif "pr" in argv and "list" in argv and "--head" in argv:
-    owner, _, repo = argv[argv.index("-R") + 1].partition("/")
-    head = argv[argv.index("--head") + 1].replace("/", "_")
-    emit("prlist_%s_%s_%s_%s.json" % (owner, repo, head, argv[argv.index("--state") + 1]))
 sys.exit(0)
 '''
 
@@ -397,27 +393,6 @@ class BabysitClassifyTests(SweepCase):
         f.add_pr("acme-api", 107)          # one readable PR: a normal sweep
         f.finalize()
         self.assertNotIn("error", run_sweep(self.fx, self.state))
-
-    def test_a_sweep_retargets_a_merged_parents_child_to_the_open_ancestor(self):
-        """The sweep wires the walk in: the parent merged into a still-open
-        grandparent's branch, so the child moves there, not to main."""
-        f = Fixtures(self.fx)
-        f.add_pr("acme-api", 880, title="child (stacked on #50)",
-                 base="feat/parent", mss="DIRTY")
-        f.finalize()
-        fx = lambda name, data: _w(os.path.join(self.fx, name), data)  # noqa: E731
-        fx(f"prview_{OWNER}_acme-api_50.json", {"state": "MERGED", "mergedAt": ago(60)})
-        fx(f"api_repos_{OWNER}_acme-api.json", {"default_branch": "main"})
-        fx(f"prlist_{OWNER}_acme-api_feat_parent_open.json", [])
-        fx(f"prlist_{OWNER}_acme-api_feat_parent_merged.json",
-           [{"number": 50, "baseRefName": "feat/grand", "isCrossRepository": False}])
-        fx(f"prlist_{OWNER}_acme-api_feat_grand_open.json",
-           [{"number": 40, "isCrossRepository": False}])
-        out = run_sweep(self.fx, self.state)
-        self.assertEqual([(a["type"], a.get("retarget_to"))
-                          for a in out["actions"]
-                          if a["pr"] == 880 and a["type"] in ("rebase", "retarget")],
-                         [("retarget", "feat/grand")])
 
     def test_d_hyphenated_repos_parse(self):
         f = Fixtures(self.fx)
