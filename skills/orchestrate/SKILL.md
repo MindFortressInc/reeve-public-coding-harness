@@ -116,6 +116,9 @@ A worker's "shipped" is a claim, not a fact. Before accepting each return: `gh p
   share one scratchpad, across repos too: an unscoped `pr_body.md` was
   overwritten mid-run by another ticket's body and nearly opened a PR with the
   wrong `Closes DEV-NNNN`.
+- Before writing code, read ~/.claude/playbooks/lean.md and follow it: the same
+  feature in the least code, replace a faulty fix instead of adding to it, one
+  test per behaviour.
 ```
 
 ## Recovery playbook (orchestrator side)

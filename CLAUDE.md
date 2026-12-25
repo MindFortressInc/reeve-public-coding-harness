@@ -18,7 +18,7 @@ A repo's own `CLAUDE.md` / `AGENTS.md` adds to these and wins where they conflic
 
 When an issue tracker is configured and reachable, spec, design and implementation-plan output goes into it—a ticket with the full spec in its description—never a local file handed to the user. Reply with the ticket link. With no tracker available, say so and deliver the spec, design or plan in your response instead. A scratch file is fine as your own working copy, never as the deliverable.
 
-A UI acceptance criterion that requires a source, basis, scope or 'why unavailable' must say that text is reachable through the card's or surface's info tip (an ⓘ that opens its sources and notes), never inline copy (a marker of 2 words or fewer beside the value, like 'Org-wide', is fine), and must give button labels of 2 words or fewer. Errors, permission requirements and validation messages stay visible. Ticket review flags a criterion that says "labelled", "say why" or "state the source" without saying where the text goes.
+A UI acceptance criterion that requires a source, basis, scope or 'why unavailable' must say that text is reachable through the card's or surface's info tip (an ⓘ that opens its sources and notes), never inline copy (a marker of 2 words or fewer beside the value, like 'Org-wide', is fine), and must give button labels of 2 words or fewer. Errors, permission requirements and validation messages stay visible. When you review a ticket, flag a criterion that says "labelled", "say why" or "state the source" without saying where the text goes.
 
 ## Work Taxonomy
 

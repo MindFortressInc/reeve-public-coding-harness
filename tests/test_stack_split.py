@@ -167,10 +167,16 @@ class PlanTests(unittest.TestCase):
                                        ["api/services/b/z.py"]])
 
     def test_one_file_over_the_threshold_is_unsplittable(self):
-        self.r.commit({"api/services/huge.py": 2600})
+        self.r.commit({"api/services/huge.py": 2600, "web/pnpm-lock.yaml": 100})  # a 0-line file opens no child
         p = self.r.plan("main")
         self.assertEqual(p["verdict"], "unsplittable")
         self.assertEqual([c["over"] for c in p["children"]], [True])
+
+    def test_a_packed_seam_keeps_a_test_with_its_source(self):
+        self.r.commit({"web/components/A.tsx": 1900, "web/components/Bill.test.tsx": 50,
+                       "web/components/Bill.tsx": 300})
+        self.assertEqual(files_of(self.r.plan("main")), [["web/components/A.tsx"],
+                                                         ["web/components/Bill.test.tsx", "web/components/Bill.tsx"]])
 
     def test_diff_cmd_reads_next_js_paths_literally(self):
         """`[id]` is a glob that also matches app/i/; `(group)` breaks an unquoted shell line."""
@@ -178,6 +184,7 @@ class PlanTests(unittest.TestCase):
         p = self.r.plan("main", "--threshold", "1500")
         child = p["children"][0]
         self.assertEqual(child["files"], ["web/app/(shop)/[id]/page.tsx"])
+        git(self.r.d, "config", "diff.noprefix", "true")  # the patch must not depend on user diff config
         out = subprocess.run(["bash", "-c", child["diff_cmd"] + " | git apply --numstat"], cwd=self.r.d, env=ENV,
                              capture_output=True, text=True, check=True).stdout
         self.assertEqual(sorted(x.split("\t")[2] for x in out.splitlines()), sorted(child["files"]))
@@ -357,6 +364,7 @@ class RestackTests(unittest.TestCase):
         git(self.r.d, "add", "-A")
         git(self.r.d, "commit", "-q", "-m", "merge parent v2, adapt")
         squash_merge(self.r, "parent")
+        git(self.r.d, "config", "rebase.rebaseMerges", "true")  # user config must not turn this into a conflict
         rc, res, err = self.restack()
         self.assertEqual(rc, 0, err)
         self.assertEqual(res["restored"], ["api/services/adapt.py"])
@@ -452,7 +460,7 @@ class SkillTextTests(unittest.TestCase):
     def test_split_playbook_carries_the_procedure(self):
         text = read(SPLIT_MD)
         for needle in ("model/migration → service → router → UI", "(stacked on #NNNN)",
-                       "diff_cmd", '(set -o pipefail; eval "$cmd" | git apply --index)', "<base> for k=1",
+                       "diff_cmd", '(set -o pipefail; eval "$cmd" | git apply --index --whitespace=nowarn)', "<base> for k=1",
                        "stack_split.py restack --old-parent", "refs/pull/<parent pr>/head",
                        "--force-with-lease=refs/heads/<branch>:<remote_head>", "every child above it",
                        "--cascade", "gh pr edit <pr> --base <default>", "split_waived.txt", "sibling tickets",

@@ -116,8 +116,9 @@ def chunk(files, seam, threshold):
     if sum(map(lines, files)) <= threshold:
         return [([seam], files)]
     out, cur = [], []
-    for f in sorted(files, key=lambda f: f["path"]):
-        if cur and sum(map(lines, cur)) + lines(f) > threshold:
+    # a test sorts right after its source, so the two land in one child; a 0-line file never opens a child
+    for f in sorted(files, key=lambda f: (os.path.dirname(f["path"]), stem(f["path"]), is_test(f["path"]), f["path"])):
+        if cur and lines(f) and sum(map(lines, cur)) + lines(f) > threshold:
             out.append(([seam], cur))
             cur = []
         cur.append(f)
@@ -153,7 +154,7 @@ def plan(cwd, target, threshold):
     merged = [groups[0]]
     for g_seams, g_files in groups[1:]:
         m_seams, m_files = merged[-1]
-        if sum(map(lines, m_files + g_files)) <= threshold:
+        if not sum(map(lines, g_files)) or sum(map(lines, m_files + g_files)) <= threshold:
             merged[-1] = (m_seams + [s for s in g_seams if s not in m_seams], m_files + g_files)
         else:
             merged.append((g_seams, g_files))
@@ -161,8 +162,10 @@ def plan(cwd, target, threshold):
         paths = sorted(f["path"] for f in g_files)
         spec = paths + sorted(f["old_path"] for f in g_files if f.get("old_path"))
         n_lines = sum(map(lines, g_files))
-        # --literal-pathspecs: a Next.js app/[id]/ path is a glob that also matches app/i/ and app/d/
-        diff = ["git", "--literal-pathspecs", "diff", "--binary", "-M", base, head, "--", *spec]
+        # --literal-pathspecs: a Next.js app/[id]/ path is a glob that also matches app/i/ and app/d/.
+        # The rest pin a patch `git apply` reads the same way whatever the user's diff.* config says.
+        diff = ["git", "--literal-pathspecs", "diff", "--binary", "-M", "--no-ext-diff", "--no-textconv",
+                "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", base, head, "--", *spec]
         out["children"].append({"n": n, "seams": g_seams, "lines": n_lines, "over": n_lines > threshold,
                                 "files": paths, "pathspec": spec, "diff_cmd": shlex.join(diff)})
     out["verdict"] = "split" if len(merged) > 1 else "unsplittable"
@@ -247,7 +250,8 @@ def restack(cwd, old_parent, onto, cascade=False):
     if at_risk:
         res["detail"] = "move aside the untracked or ignored files the rebase would overwrite: " + ", ".join(at_risk[:5])
         raise Refused("busy", res)
-    if git(cwd, "rebase", "-q", "--onto", onto_sha, base, check=False).returncode:
+    if git(cwd, "-c", "rebase.rebaseMerges=false", "-c", "rebase.updateRefs=false", "rebase", "-q",
+           "--no-autostash", "--onto", onto_sha, base, check=False).returncode:
         git(cwd, "rebase", "--abort", check=False)
         raise Refused("conflict", res)
     new = rev(cwd, "HEAD")

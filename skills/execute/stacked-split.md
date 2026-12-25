@@ -30,13 +30,14 @@ A child with `"over": true` is still over the threshold: split it by hand, or wa
 
 ```bash
 cd "$(git rev-parse --show-toplevel)" &&
+git diff --quiet && git diff --cached --quiet &&   # a staged file would ride into the child's commit
 cmd=$(jq -er '.children[<k-1>].diff_cmd' <scratchpad>/<unit>/split.json) &&
 git switch --no-overwrite-ignore -c <unit branch>-p<k> <child k-1 branch, or <base> for k=1> &&
-(set -o pipefail; eval "$cmd" | git apply --index) &&
+(set -o pipefail; eval "$cmd" | git apply --index --whitespace=nowarn) &&
 git commit -m "DEV-NNNN: part <k>/<N> — <seams>"
 ```
 
-- The top child's tree must equal `<head>`'s tree (`git diff <head> HEAD` is empty). Otherwise a file was dropped.
+- The top child's tree must equal `<head>`'s tree (`git diff <head> HEAD` is empty). Otherwise a file was dropped or added.
 - Each child must pass its own targeted tests and the repo's ratchet tests. A child that fails without a file from a higher child gets that file moved down, then you re-check the tree.
 - All children share the ticket: every PR body says `Part k/N of DEV-NNNN`, and only the top one says `Closes DEV-NNNN`. Children 2..N end their title with "(stacked on #NNNN)", naming the PR below.
 - Run `/PRlaunch` on each child, bottom first, with its `<target>` set to its **parent branch**. That target reaches deep-review and `review-size.sh`, CR CLI (`--base-commit $(git merge-base HEAD origin/<target>)`), `REVIEW_TARGET` on the gate stamps, and `gh pr create --base <target>`. Each review then sees only that child's own files.
@@ -52,7 +53,7 @@ git switch --no-overwrite-ignore <child branch> &&
 python3 -I ~/.claude/skills/execute/stack_split.py restack --old-parent "$OLD" --onto origin/<default>
 ```
 
-Only the child's own commits move onto `<default>`. What a linear rebase would drop from the child's merge commits comes back in one commit, listed in `restored`. A rerun prints `already_restacked`.
+Only the child's own commits move onto `<default>`. What a linear rebase would drop from the child's merge commits comes back in one commit, listed in `restored`. A rerun after the push prints `already_restacked`. Before the push, the old remote tip still holds the parent's commits, so a rerun reports `remote_ahead`: push the first run's result instead of pulling.
 
 It refuses with exit 1 and leaves HEAD alone in these cases; `status` says which:
 - `busy`: uncommitted changes, a detached HEAD, a rebase, merge or cherry-pick in progress, or an untracked or ignored file (a local `.env`) where the rebase would write. Move that file aside.
