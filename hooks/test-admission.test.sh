@@ -92,6 +92,9 @@ out=$(j Bash 'pytest -q' s9 | TEST_MAX_FULL=2 python3 "$HOOK")
 reset
 check "--timeout=0 denied"         "$(j Bash 'pytest tests/a --timeout=0')"                            DENY "--timeout=900"
 check "--timeout 00 denied"        "$(j Bash 'pytest tests/a --timeout 00 -n 2')"                      DENY "pytest-timeout"
+check "--timeout=0.0 denied"       "$(j Bash 'pytest tests/a --timeout=0.0')"                          DENY "pytest-timeout"
+check "--timeout=-1 denied"        "$(j Bash 'pytest tests/a --timeout=-1')"                           DENY "pytest-timeout"
+check "-o timeout=0 denied"        "$(j Bash 'pytest tests/a -o timeout=0')"                           DENY "pytest-timeout"
 check "--timeout=900 allowed"      "$(j Bash 'pytest tests/a --timeout=900')"                          ALLOW
 
 # --- machine-wide worker total (TEST_MAX_TOTAL_WORKERS=6 here)
@@ -105,6 +108,9 @@ check "6 live + 2 denied"          "$(j Bash 'pytest tests/d -n 2' s5)"         
 check "6 live + serial denied"     "$(j Bash 'pytest tests/d' s5)"                                     DENY "this run adds 1"
 reset; ps_set "${TWO[@]}" "530 1 00:10 timeout 60 $PY -m pytest tests/s" "531 530 00:10 $PY -m pytest tests/s"
 check "serial controller counts once" "$(j Bash 'pytest tests/d -n 2' s5)"                             DENY "pid 531"
+reset; ps_set "${TWO[@]}" "530 1 00:10 python3 -m pytest tests/s --api-token ghp_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+out=$(j Bash 'pytest tests/d -n 2' s5 | python3 "$HOOK")
+case "$out" in *ghp_BBBB*|"") fail=$((fail+1)); echo "FAIL: deny reason redacts other runs' commands";; *) pass=$((pass+1));; esac
 reset; ps_set "${TWO[@]}" "530 1 00:10 $PY -m pytest -n 0 tests/s"
 check "-n 0 controller counts as serial" "$(j Bash 'pytest tests/d -n 2' s5)"                          DENY "pid 530"
 reset; ps_set "${TWO[@]}"
@@ -162,6 +168,10 @@ vc "nested npm run denied"      "$(jc "$FE" 'npm run test:ci')"                 
 vc "package.json found upward"  "$(jc "$FE/src" 'pnpm test')"                                       DENY "$VP pnpm test"
 vc "script with own cap allowed" "$(jc "$FE" 'npm run test:capped')"                                ALLOW
 vc "lint script allowed"        "$(jc "$FE" 'npm run lint')"                                        ALLOW
+mkdir -p "$T/ff/node_modules/vitest"; mkfifo "$T/ff/node_modules/vitest/package.json"
+python3 -c 'import subprocess,sys; subprocess.run([sys.executable, sys.argv[1]], input=sys.argv[2], text=True, capture_output=True, timeout=10)' \
+  "$HOOK" "$(jc "$T/ff" 'npx vitest run --maxWorkers=2 src/a.test.ts')" 2>/dev/null \
+  && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL: a FIFO package.json does not hang the hook"; }
 VC="/opt/homebrew/bin/node /w/fe/node_modules/vitest/vitest.mjs run"
 VW="/opt/homebrew/bin/node --require /w/fe/node_modules/vitest/suppress-warnings.cjs /w/fe/node_modules/vitest/dist/workers/forks.js"
 ll() { python3 -c 'import importlib.util,sys; s=importlib.util.spec_from_file_location("ta",sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.live_load()[0])' "$HOOK"; }

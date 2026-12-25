@@ -42,7 +42,8 @@ once slipped past and panicked the kernel. A segment that executes a shell scrip
 (`./x.sh`, `/abs/x.sh`, `bash|sh|zsh x.sh`) has the script's pytest lines held
 to rules 1, 3 and 4, and its vitest lines to rule 5. Rule 2 is not applied
 inside scripts: their path args are usually variables. An unreadable or
-oversized script fails open.
+oversized script fails open, and so do arguments a caller forwards into a
+script or `bash -c` body (`"$@"`, `$1`).
 
 WHY DENY, NEVER REWRITE: PreToolUse `updatedInput` does not chain. With two
 rewriting hooks on one command only one rewrite lands and the winner is
@@ -702,7 +703,9 @@ def apply_cd(scope, to, maybe):
     nearly always runs); a conditional one (`[ -d x ] && cd x`) may not, so
     the cwd it left stays an alternate that script lookups also try (up to
     16)."""
-    join = lambda base: os.path.normpath(os.path.join(base or "/", os.path.expanduser(to)))  # noqa: E731
+    def join(base):
+        return os.path.normpath(os.path.join(base or "/", os.path.expanduser(to)))
+
     old, moved = scope["cwd"], [join(a) for a in scope["alt"]]  # a later cd moves the alternates too
     scope["cwd"] = join(old)
     keep = (scope["alt"] + [old] + moved) if maybe else moved  # oldest first: keep where we may still be
@@ -919,7 +922,7 @@ def vitest_corrected(seg):
 def read_package(path):
     """A package.json as a dict, or {} (missing, oversized, malformed)."""
     try:
-        if os.path.getsize(path) > PACKAGE_MAX_BYTES:
+        if not os.path.isfile(path) or os.path.getsize(path) > PACKAGE_MAX_BYTES:  # a FIFO would hang
             return {}
         with open(path) as f:
             pkg = json.load(f)
@@ -1209,7 +1212,7 @@ def cli_cap_holds(cwd, args):
     if path is None:
         return not explicit
     try:
-        if os.path.getsize(path) > PACKAGE_MAX_BYTES:
+        if not os.path.isfile(path) or os.path.getsize(path) > PACKAGE_MAX_BYTES:
             return False
         with open(path, errors="replace") as f:
             return not VITEST_PROJECTS.search(f.read())
@@ -1351,11 +1354,24 @@ def over_cap(val):
 
 
 def timeout_disabled(args):
+    """pytest-timeout switches off for any value <= 0, from --timeout or `-o timeout=`."""
+    vals = []
     for k, tok in enumerate(args):
-        if tok == "--timeout" and k + 1 < len(args) and re.fullmatch(r"0+", args[k + 1]):
-            return True
-        if re.fullmatch(r"--timeout=0+", tok):
-            return True
+        nxt = args[k + 1] if k + 1 < len(args) else ""
+        if tok == "--timeout":
+            vals.append(nxt)
+        elif tok.startswith("--timeout="):
+            vals.append(tok[10:])
+        elif tok in ("-o", "--override-ini") and nxt.startswith("timeout="):
+            vals.append(nxt[8:])
+        elif tok.startswith(("-otimeout=", "--override-ini=timeout=")):
+            vals.append(tok.split("=", 2)[-1])
+    for v in vals:
+        try:
+            if float(v) <= 0:
+                return True
+        except ValueError:
+            pass
     return False
 
 
@@ -1557,11 +1573,11 @@ def live_load():
     for pid, (ppid, etime, cmd) in ctl.items():
         if ppid not in ctl:
             load += 1
-            holders.append(f"pid {pid} ({etime}): {cmd[:100]}")
+            holders.append(f"pid {pid} ({etime}): {_redact(cmd)[:100]}")
     for pid, (etime, cmd) in vctl.items():
         n = vworkers.get(pid, 0)
         load += 0 if n else MAX_WORKERS
-        holders.append(f"pid {pid} ({etime}, {n or MAX_WORKERS} vitest workers): {cmd[:100]}")
+        holders.append(f"pid {pid} ({etime}, {n or MAX_WORKERS} vitest workers): {_redact(cmd)[:100]}")
     return load, holders
 
 
@@ -1617,7 +1633,7 @@ def admit(session_id, cwd, command, want, full, whole):
         if full and max(len(live), len(full_claims)) >= MAX_FULL:
             if live:
                 pid, etime, cmd = live[0]
-                who = f"pid {pid}, running {etime}, cwd {proc_cwd(pid)}: {cmd[:160]}"
+                who = f"pid {pid}, running {etime}, cwd {proc_cwd(pid)}: {_redact(cmd)[:160]}"
             else:
                 c = full_claims[0]
                 who = f"just admitted for session {c.get('session_id')} in {c.get('cwd')}"
