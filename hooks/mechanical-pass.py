@@ -214,7 +214,7 @@ def check_ruff(top, base_tree, files):
     if not ruff:
         return Result("ruff", "WARN", "ruff not found (.venv or PATH) -- not checked")
     cmd = [ruff, "check", "--output-format", "json", "--exit-zero", "--no-fix"]
-    rc, out, err = run(cmd + files, top)
+    rc, out, err = run(cmd + ["--"] + files, top)
     if rc != 0:
         return Result("ruff", "WARN", "ruff did not run cleanly (%s)" % ("timeout" if rc is None else "exit %d" % rc),
                       tail(err))
@@ -228,7 +228,7 @@ def check_ruff(top, base_tree, files):
     olds = [o for o in moved if os.path.isfile(os.path.join(base_tree, o))]
     old = []
     if olds:
-        rc, out, err = run(cmd + olds, base_tree)
+        rc, out, err = run(cmd + ["--"] + olds, base_tree)
         if rc != 0:
             return Result("ruff", "WARN", "ruff failed on the base versions", tail(err))
         try:
@@ -263,7 +263,7 @@ def check_mypy(top, base_tree, files):
     # every time (measured: 122s for one changed file in a fresh worktree).
     cmd = [mypy, "--show-error-codes", "--no-error-summary", "--no-color-output", "--no-pretty",
            "--cache-dir", os.path.join(main_clone(top), ".mypy_cache")]
-    rc, out, err = run(cmd + files, top)
+    rc, out, err = run(cmd + ["--"] + files, top)
     if rc is None or rc > 1:
         return Result("mypy", "WARN", "mypy did not run (%s)" % ("timeout" if rc is None else "exit %d" % rc),
                       tail(out + err))
@@ -275,7 +275,7 @@ def check_mypy(top, base_tree, files):
     olds = [o for o in moved if os.path.isfile(os.path.join(base_tree, o))]
     old = []
     if olds:
-        rc, out, err = run(cmd + olds, base_tree)
+        rc, out, err = run(cmd + ["--"] + olds, base_tree)
         if rc is None or rc > 1:
             return Result("mypy", "WARN", "mypy failed on the base versions", tail(out + err))
         old, parsed = mypy_ids(base_tree, out, set(olds))
@@ -358,6 +358,22 @@ def tsc_ids(out):
     return ids
 
 
+def same_names(ids, tree, head_pkg):
+    """Make the two runs' identities comparable: a file (the base tree's linked
+    node_modules resolve into the head package) relative to whichever root holds
+    it, and either root's absolute path dropped from the message."""
+    roots = [os.path.realpath(head_pkg), os.path.realpath(tree), tree, head_pkg]
+    out = []
+    for f, code, msg in ids:
+        real = os.path.realpath(f if os.path.isabs(f) else os.path.join(tree, f))
+        if f != "<project>":
+            f = next((os.path.relpath(real, r) for r in roots[:2] if real.startswith(r + os.sep)), f)
+        for r in roots:
+            msg = msg.replace(r + os.sep, "")
+        out.append((f, code, msg))
+    return out
+
+
 def check_tsc(top, pkg, base_tree):
     name = "tsc (%s)" % (pkg or ".")
     tsc = find_tool("tsc", *node_bins(top, pkg))
@@ -372,7 +388,7 @@ def check_tsc(top, pkg, base_tree):
         rc, out, err = run(cmd, tree)
         if rc is None:
             return Result(name, "WARN", "timed out after %ds" % TIMEOUT)
-        ids = tsc_ids(out)
+        ids = same_names(tsc_ids(out), tree, os.path.join(top, pkg))
         if rc != 0 and not ids:
             return Result(name, "WARN", "tsc exit %d with no parseable errors" % rc, tail(out + err))
         results.append(ids)
@@ -418,7 +434,7 @@ def check_eslint(top, pkg, base_tree, files):
             continue
         if src != pkg:
             link_node_modules(top, base_tree, src)
-        rc, out, err = run([eslint, "-f", "json", *present], tree)
+        rc, out, err = run([eslint, "-f", "json", *("./" + f if f.startswith("-") else f for f in present)], tree)
         if rc not in (0, 1):  # 2 = config/fatal error, None = timeout: nothing was checked
             return Result(name, "WARN", "eslint did not run (%s)" % ("timeout" if rc is None else "exit %d" % rc),
                           tail(err))

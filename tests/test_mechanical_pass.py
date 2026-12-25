@@ -82,6 +82,7 @@ for root, dirs, names in os.walk("."):
                         print("%s(%d,1): error TS2307: Cannot find module './%s'." % (path, n, dep)); rc = 2
                 if "// TSERR " in line:
                     code, msg = line.split("// TSERR ", 1)[1].split(" ", 1)
+                    msg = msg.replace("{cwd}", os.getcwd())  # tsc names some files by absolute path
                     print("%s(%d,1): error %s: %s" % (path, n, code, msg)); rc = 2
 sys.exit(rc)
 '''
@@ -360,7 +361,8 @@ class MechanicalPassTest(unittest.TestCase):
 
     def test_preexisting_tsc_error_elsewhere_passes_and_cleans_up(self):
         self.tools("tsc", "eslint")
-        base = self._ts_project({"web/src/old.ts": "// TSERR TS7006 Parameter 'x' implicitly has an 'any' type\n"})
+        base = self._ts_project({"web/src/old.ts": "// TSERR TS7006 Parameter 'x' implicitly has an 'any' type\n",
+                                 "web/src/abs.ts": "// TSERR TS6059 File '{cwd}/x.ts' is not under 'rootDir'\n"})
         self.commit({"web/src/a.ts": "export const a = 2;\n"})
         rc, out = self.run_pass(base=base)
         self.assertEqual(rc, 0, out)
