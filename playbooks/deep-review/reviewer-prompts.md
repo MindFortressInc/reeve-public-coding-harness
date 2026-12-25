@@ -78,13 +78,13 @@ size=$(mktemp)  # outside the checkout: a repository's own size.json is never ov
 `<size-file>` below is the path that command printed.
 
 * `filtered` is the changed-line count without lockfiles, generated code, vendored trees and snapshots (§ Generated-code exclusions). At or under `shard_threshold` (1,500), or when one file or one group of inseparable paths (a deleted file `a` and an added `a/x.py` share a shard) holds the diff, `shards` is `[]`: review as the level row says.
-* **`over_cap: true`** (over 4,800 filtered lines), with or without shards: record one MEDIUM structural finding: "split this PR: <filtered> changed lines exceed 6 review shards". A single file holding the diff still gets one review; with shards, they run bigger than 800 lines, and you run them anyway. `/execute` splits large units into stacked PRs before review.
+* **`over_cap: true`** (over 4,800 filtered lines), with or without shards: record one MEDIUM structural finding: "split this PR: <filtered> changed lines exceed 6 review shards". A single file holding the diff still gets one review; with shards, they run bigger than 800 lines, and you run them anyway.
 * Over 1,500 with a non-empty `shards` list, use it as given; do not re-cut it. There are 2 to 6, each about 800 lines, cut at directory boundaries with every file whole.
   * **Per shard:** a security + quality pair (Deep: per PR, as before). Each prompt carries everything marked "include in every prompt" here, the commonly-missed block (core § Commonly missed) and the quality detection prompts, plus only that shard's diff, run from the repository root. Build its arguments from the JSON, never by pasting a path into shell source (a quote in a file name breaks the command): `range`, then each entry of the shard's `pathspec` list as its own `:(literal)<path>` argument and each entry of its `exclude` list (usually empty) as its own `:(literal,exclude)<path>` argument:
 
     ```bash
     set -o pipefail  # a failed git diff fails the shard, never passes as an empty diff
-    python3 - <size-file> <n> <<'PY'
+    python3 -I - <size-file> <n> <<'PY'   # -I: a json.py in the reviewed repo must not load
     import json, subprocess, sys
     j = json.load(open(sys.argv[1]))
     s = next(x for x in j["shards"] if x["n"] == int(sys.argv[2]))

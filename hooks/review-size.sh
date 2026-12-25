@@ -2,9 +2,9 @@
 # review-size.sh — the ONE definition of a diff's review size.
 #
 # Deep-review's size row (playbooks/deep-review/reviewer-prompts.md § Size row:
-# shard the review), /execute's stacked-PR split and the ledger
-# stamps prlaunch-gate.sh writes on every gate_findings row (read back by
-# hooks/cr-parity.py) all call this. Never re-derive the count elsewhere.
+# shard the review), PRlaunch's trim gate (trim-check.sh) and the size stamp
+# prlaunch-gate.sh writes on gate_findings rows all call this. Never re-derive
+# the count elsewhere.
 #
 # STABLE CLI — callers depend on it; extend, never change:
 #

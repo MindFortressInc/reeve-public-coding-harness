@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Tests for hooks/review-size.sh, the one diff-size definition.
 
-PRlaunch's deep-review size row and /execute's stacked-PR split both
-read it, and prlaunch-gate.sh stamps it on every gate_findings ledger row, so
-cr-parity can bucket escapes by size offline. Its CLI and output are a contract.
+PRlaunch's deep-review size row and trim gate read it, and prlaunch-gate.sh
+stamps it on gate_findings ledger rows. Its CLI and output are a contract.
 """
 import json
 import os

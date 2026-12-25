@@ -121,7 +121,7 @@ This part runs on every review. The rest is in reference files, moved there unch
 | **Deep** | Payments, auth, data sensitive, infrastructure, multi-PR features | 4 (security + quality × each PR) | Full: code + runtime + E2E + infra |
 | **Standard** | UI features, incremental improvements, refactors | 2 (security + quality) | Code + runtime |
 | **Quick** | Typos, docs, config, dependency bumps | 0 (direct review) | Code only |
-| **+ Size** | Any level over 1,500 changed lines: `~/.claude/hooks/review-size.sh <target>` | Per shard (≤6): security + quality, then 1 cross-shard. `reviewer-prompts.md` § Size row | As the level |
+| **+ Size** | Any level over 1,500 filtered lines: `~/.claude/hooks/review-size.sh <target-branch>` | Per shard (≤6): security + quality, then 1 cross-shard. `reviewer-prompts.md` § Size row | As the level |
 
 #### File-size threshold (mechanical, v6.8)
 

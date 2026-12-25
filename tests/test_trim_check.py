@@ -140,7 +140,7 @@ class TrimCheckTest(unittest.TestCase):
         self.assertEqual(self.tc("trim", "1", REVIEW_TARGET="no-such-branch")[0], 3)
         for gate in ("deep_review", "cr_cli"):
             rc, out = self.tc("round", gate, "1", REVIEW_TARGET="no-such-branch")
-        self.assertEqual(rc, 0, out)
+            self.assertEqual(rc, 0, out)
 
 
 if __name__ == "__main__":
