@@ -286,7 +286,8 @@ class SkillTextTests(unittest.TestCase):
 
     def test_each_orchestrator_names_its_own_driver(self):
         self.assertIn("LEDGER_DRIVER=execute", read(EXECUTE_MD))
-        self.assertIn("LEDGER_DRIVER=orchestrate", read(ORCHESTRATE_MD))
+        self.assertIn("REVIEW_TARGET=<target> LEDGER_DRIVER=orchestrate ~/.claude/hooks/prlaunch-gate.sh",
+                      read(ORCHESTRATE_MD))  # the dead-worker recovery too: no target measures a child with its parent
         self.assertIn("LEDGER_DRIVER=bulldozer", read(BULLDOZER_MD))
 
     def test_execute_drops_todowrite_and_keeps_the_load_bearing_collision_rules(self):

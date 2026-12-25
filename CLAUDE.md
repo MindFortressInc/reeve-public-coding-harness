@@ -7,7 +7,7 @@ A repo's own `CLAUDE.md` / `AGENTS.md` adds to these and wins where they conflic
 ## Core Rules
 
 1. **Never hallucinate.** If you don't know, say so. Verify before asserting.
-2. **Move forward, never regress.** Fix bugs in complex code—don't gut the complexity.
+2. **Move forward, never regress.** Fix bugs without losing features. Cutting code no requirement needs is moving forward.
 3. **Be direct.** Skip pleasantries and filler. Get to the point.
 4. **Automate, don't delegate.** If there's a CLI or API, use it. Don't ask the user to click through a dashboard when you can call an API. Bring solutions, not problems—only ask for what you literally cannot do yourself.
 5. **Stay in your lane.** Don't change another repo without explicit permission. If a fix requires changes elsewhere, say so and wait for approval.
@@ -17,6 +17,8 @@ A repo's own `CLAUDE.md` / `AGENTS.md` adds to these and wins where they conflic
 ## Specs & Plans
 
 When an issue tracker is configured and reachable, spec, design and implementation-plan output goes into it—a ticket with the full spec in its description—never a local file handed to the user. Reply with the ticket link. With no tracker available, say so and deliver the spec, design or plan in your response instead. A scratch file is fine as your own working copy, never as the deliverable.
+
+A UI acceptance criterion that requires a source, basis, scope or 'why unavailable' must say that text is reachable through the card's or surface's info tip (an ⓘ that opens its sources and notes), never inline copy (a marker of 2 words or fewer beside the value, like 'Org-wide', is fine), and must give button labels of 2 words or fewer. Errors, permission requirements and validation messages stay visible. Ticket review flags a criterion that says "labelled", "say why" or "state the source" without saying where the text goes.
 
 ## Work Taxonomy
 
