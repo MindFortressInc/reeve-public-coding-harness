@@ -23,8 +23,6 @@ Order is fixed: deep-review first (nit fixes mutate code it just judged), CR CLI
 >
 > **You cannot finalize (push/PR) until the FINAL committed tree — the exact bytes you're shipping — has passed every applicable gate.** "It was green earlier" is not "the final version is green." Match the re-run to the change: a logging-only or type-alias delta needs tests+lint+a smoke confirmation, not a full multi-agent re-review; a logic change needs the real gate. Proportionate, but never skipped. Phase 4 is the explicit checkpoint that enforces this before any push.
 
-Use TodoWrite to track all 7 phases, plus phase 5's ops-step sweep as its own item. Mark each done as you go.
-
 ---
 
 ## 0. Identify session work
@@ -35,6 +33,7 @@ Before anything else, list what we're shipping:
 - Per repo: `git status --short`, `git log @{u}..HEAD --oneline` (or `git log origin/main..HEAD` if no upstream), `git branch --show-current`.
 - Group changes into shippable units. Usually = one branch = one PR. If a branch spans multiple tickets, ask the owner whether to split.
 - **Name the driver:** the skill that sent this unit here, for `/scorecard`. `execute`, `orchestrate` or `bulldozer` when the invoking skill or your brief names it; `manual` when a person ran `/PRlaunch` directly. Otherwise leave it empty: an untagged row is honest and a guessed one is not. Each Bash call is a new shell, so an `export` does not reach the next call. Put `LEDGER_DRIVER='<driver>'` inline on each ledger-writing call below; keep the quotes, so a placeholder left unfilled is a warned-and-dropped value rather than a shell redirect.
+- **Scope every intermediate file to the unit.** A body draft, eval harness, fixture, baseline copy or review output goes under `<scratchpad>/<unit>/`, never a bare `<scratchpad>/pr_body.md` or `/tmp/<file>`: parallel PRlaunch runs share the scratchpad, and a sibling can overwrite an unscoped body mid-run. `<unit>` is `<repo>-<TICKET-ID>-<h>`, or `<repo>-<branch>-<h>` with each `/` as `-` when there is no ticket, where `<h>` is the first 8 hex of the branch name's sha1 (`printf %s "$BRANCH" | shasum | cut -c1-8`). Fix it here and keep it after the PR opens.
 - Make sure changes are committed to a feature branch (not sitting uncommitted, not on `main`). If uncommitted, commit them now — HEREDOC message, match repo style via `git log --oneline -5`, and include the attribution trailer unless `PRLAUNCH_NO_TRAILER=1` is set (see below).
 - Report the list back to the owner and confirm before proceeding: "I'm about to ship these N units through PRlaunch — confirm?"
 
@@ -64,10 +63,22 @@ If there's no shippable work, stop and say so.
 Lint, typecheck and ratchets run first, so neither deep-review nor CR is the first to see a ruff, mypy, tsc or ratchet failure. Per unit, from inside the repo:
 
 ```bash
-python3 ~/.claude/hooks/mechanical-pass.py --base origin/develop   # the branch this PR targets (see the Deep review core)
+python3 ~/.claude/hooks/mechanical-pass.py --base origin/<target-branch>   # the branch this PR targets (phase 2)
 ```
 
 For lint and type diagnostics (ruff, mypy, tsc, eslint) it blocks only on what is new against the merge-base; the ratchets and vitest guards are tests and must pass on the current tree. Any `FAIL`: fix it, commit, and re-run before Phase 1. `WARN` (a tool not installed, ratchets not runnable) never blocks, but say it in the PR body's Testing section. Details: `~/.claude/playbooks/prlaunch/pre-review-gates.md`.
+
+---
+
+## 0.7 Trim — before deep-review
+
+On 300+ filtered lines (`~/.claude/hooks/review-size.sh <target-branch>`), a fresh agent that did not write the code gets the ticket, the diff and `~/.claude/playbooks/lean.md`, trims, and re-runs the affected tests. Then record it (a mechanical diff, such as a rename, codegen or vendored file, records `trim 1 --skipped "<reason>"`):
+
+```bash
+REVIEW_TARGET=<target-branch> LEDGER_DRIVER='<driver>' ~/.claude/hooks/trim-check.sh trim 1 --before <pre-trim head>
+```
+
+`record deep_review` refuses a 300+ line diff with no trim. Phases 1 and 2 call `trim-check.sh round` before every fix pass; exit 10 means a second trim is due, and both `record`s refuse until it is done. Steps, the second trim and its bar: `~/.claude/playbooks/prlaunch/pre-review-gates.md` § Phase 0.7.
 
 ---
 
@@ -110,6 +121,7 @@ This part runs on every review. The rest is in reference files, moved there unch
 | **Deep** | Payments, auth, data sensitive, infrastructure, multi-PR features | 4 (security + quality × each PR) | Full: code + runtime + E2E + infra |
 | **Standard** | UI features, incremental improvements, refactors | 2 (security + quality) | Code + runtime |
 | **Quick** | Typos, docs, config, dependency bumps | 0 (direct review) | Code only |
+| **+ Size** | Any level over 1,500 changed lines: `~/.claude/hooks/review-size.sh <target>` | Per shard (≤6): security + quality, then 1 cross-shard. `reviewer-prompts.md` § Size row | As the level |
 
 #### File-size threshold (mechanical, v6.8)
 
@@ -277,7 +289,7 @@ stated behavior:
 1. Revert the implementation under test — with your work committed, overwrite
    the source from the base (`git show <base>:<src> > <src>`) and restore it
    afterwards with `git checkout HEAD -- <src>`; or copy the test into a
-   `git worktree add --detach <scratchpad>/base <base>` checkout; or
+   `git worktree add --detach <scratchpad>/<unit>/base <base>` checkout; or
    monkeypatch the previous return value back in. Never `git stash` it:
    `refs/stash` is shared by every worktree of the repo, so the pop can land a
    parallel agent's WIP in your tree.
@@ -309,7 +321,7 @@ Then, for what the core found:
 
 1. Categorize findings: severity (CRITICAL / HIGH / MEDIUM / LOW) **and origin** (IN-SCOPE / ADJACENT / OUT-OF-SCOPE — see Classify finding origin in the core above). Structural findings (v6.8 lens) default to MEDIUM and follow the same disposition flow; a missed-simplification suggestion is never blocking.
    - **Fix-placement check (one-brain rule):** if the diff fixes shared-substrate behavior on ONE surface/lane, that's a HIGH structural finding. Tripwires: (a) a service importing from a routers/BFF layer to borrow logic; (b) a new comment saying "mirror"/"parity"/"same as <other path>" — that's a copy of an existing implementation; (c) the fix description scoped "on the <connector/X> path" when other lanes share the bug class (we shipped a per-lane fix once and a sibling lane kept the bug). Disposition: move the fix to the shared layer, or — if extraction is genuinely too big for this PR — keep the copy AND file a consolidation ticket referenced in the PR body. A parity comment with no ticket is an unrecorded disposition; phase 6 should catch it.
-2. Fix every IN-SCOPE CRITICAL + HIGH in the working tree. Discuss MEDIUM with the owner — fix or defer.
+2. First `REVIEW_TARGET=<target-branch> LEDGER_DRIVER='<driver>' ~/.claude/hooks/trim-check.sh round deep_review <findings to fix>`; exit 10: stop patching, second trim (0.7). Fix every IN-SCOPE CRITICAL + HIGH in the working tree, in the order `~/.claude/playbooks/lean.md` gives: delete or simplify first, and replace a faulty earlier fix instead of adding to it. Discuss MEDIUM with the owner — fix or defer.
 3. **Anything not fixed gets a recorded disposition — never silently dropped:** OUT-OF-SCOPE or deferred findings → **file a tracker ticket** (or batch into one), or waive with a one-line reason. Add each to the running disposition list (finding → fixed | ticket <id> | waived: reason) that phase 6 verifies. ADJACENT findings: fix opportunistically only if trivial (<5 lines, no risk), else ticket.
 4. Commit fixes (separate commit, don't amend — easier to reason about).
 5. Re-run the deep-review pass on the new diff.
@@ -317,8 +329,10 @@ Then, for what the core found:
 7. **Stamp the gate** — once deep-review is clean, record it against the current HEAD (run from inside the repo):
 
    ```bash
-   LEDGER_DRIVER='<driver>' ~/.claude/hooks/prlaunch-gate.sh record deep_review --findings '<json>'
+   REVIEW_BASE=<base> REVIEW_TARGET=<target-branch> LEDGER_DRIVER='<driver>' ~/.claude/hooks/prlaunch-gate.sh record deep_review --findings '<json>'
    ```
+
+   `<base>` is the full commit id the final pass diffed against, captured when that pass starts: `~/.claude/hooks/review-size.sh <target-branch> --json | jq -r '.range | split("...")[0]'`. The ledger's size stamp measures `<base>...HEAD`, so a stacked parent rebased after the review cannot inflate it. Without a commit id the row carries no size.
 
    This writes the gate's HEAD sha into the ledger the `pr-gate` hook enforces; any commit after this stales the entry and you re-record it here (the re-gate rule, as code).
 
@@ -360,26 +374,28 @@ cd <repo>
 ~/.claude/hooks/cr-review.sh --base <target-branch> >out.txt 2>&1
 ```
 
-**Call the wrapper, not bare `coderabbit review`.** With nothing configured it runs the CLI once under your own login, exactly like the bare command — what it adds is one exit-code contract every caller can trust (step 7; why: `~/.claude/playbooks/prlaunch/rationale.md` § CR CLI). **Seat pool (optional, off by default):** register one seat per teammate key with `~/.claude/hooks/cr-seats.sh add <name>` (key on stdin or in `$CR_SEAT_API_KEY`, never on the command line; or `adopt <name>` for the current login), and the wrapper rotates them with per-seat locks and cooldowns. `cr-seats.sh list` shows each seat's usage; with no seats registered, none of this runs. `<target-branch>` is the same branch phase 1 uses (`gh pr view [<pr>] --json baseRefName -q .baseRefName`, or before a PR exists the branch you will open it against): use that one value for the base here, the scope diff in step 1, and the re-run in step 5.
+**Call the wrapper, not bare `coderabbit review`.** With nothing configured it runs the CLI once under your own login, exactly like the bare command — what it adds is one exit-code contract every caller can trust (step 7; why: `~/.claude/playbooks/prlaunch/rationale.md` § CR CLI). **Seat pool (optional, off by default):** register one seat per teammate key with `~/.claude/hooks/cr-seats.sh add <name>` (key on stdin or in `$CR_SEAT_API_KEY`, never on the command line; or `adopt <name>` for the current login), and the wrapper rotates them with per-seat locks and cooldowns. `cr-seats.sh list` shows each seat's usage; with no seats registered, none of this runs. `<target-branch>` is the same branch phase 1 uses (`gh pr view [<pr>] --json baseRefName -q .baseRefName`, or before a PR exists the branch you will open it against): use that one value for the base here, the scope diff in step 1, and the re-run in step 5. A stacked child passes `--base-commit $(git merge-base HEAD origin/<target-branch>)` in place of `--base`, so CR sees only its own files.
 
 **Redirect the full run to a file (`>out.txt 2>&1`) and read the file — never pipe it through `| tail -N`.** In a background command only the final tail survives, and the findings before it are lost for good.
 
 1. **Classify every finding by origin FIRST** (CR CLI reviews the WHOLE repo, not just your diff, so it surfaces pre-existing main-branch findings on files you never touched). Anchor on:
    ```bash
-   git diff --name-only origin/<target-branch>..HEAD    # the files actually in scope
+   # the files in scope, against the base deep-review sized (a rename lists both paths, each JSON-quoted).
+   # Empty output with a review-size: line on stderr means <target-branch> did not resolve: stop.
+   ~/.claude/hooks/review-size.sh <target-branch> --json | jq -c '.files[] | .path, (.old_path // empty)'
    ```
    - **IN-SCOPE** — finding is in a file your diff changed → this PR owns it.
    - **OUT-OF-SCOPE** — finding is in a file your diff did NOT touch → pre-existing; never bundle the fix into this feature PR.
 2. Filter known CR junk (build your own list; ours includes a `dependency_overrides try/finally` suggestion that's known-buggy, and opaque char-count flags on YAML tone fields):
    - Don't blindly apply CR's suggested patches; verify them first. CR's own severity/origin labels are unreliable (it has called `user_id == None` a CRITICAL — a false positive; SQLAlchemy compiles `== None` to `IS NULL`).
-3. **Every finding gets an explicit disposition — nothing is silently dropped:**
-   - IN-SCOPE actionable → fix in the working tree, commit.
+3. **Every finding gets an explicit disposition — nothing is silently dropped** (fixes wait for `trim-check.sh round cr_cli <findings to fix>`, as in phase 1):
+   - IN-SCOPE actionable → fix in the working tree by `~/.claude/playbooks/lean.md`, commit.
    - IN-SCOPE nit → fix if trivial, else file a follow-up ticket.
    - OUT-OF-SCOPE but legitimate → **file a tracker ticket** (batch related findings into one ticket; link the source PR + the finding's `file:line`), parented per the 3 follow-up filing buckets in `## Work Taxonomy` of `~/.claude/CLAUDE.md` — never parentless; a Bulldozer 1-off files **unassigned**, the other two assign the owner. This is the step that's easy to skip — don't. "Out of scope" means *track it elsewhere*, not *discard it*.
    - Junk / not-a-real-issue → waive with a one-line reason (recorded in the wrapup report).
    Maintain a running disposition list (finding → fixed | ticket <id> | waived: reason). Phase 6 verifies it.
 4. Commit fixes.
-5. Re-run `~/.claude/hooks/cr-review.sh --base <target-branch> >out.txt 2>&1`.
+5. Re-run `~/.claude/hooks/cr-review.sh --base <target-branch> >out.txt 2>&1`; a stacked child re-runs its `--base-commit` form.
 6. Loop until every IN-SCOPE finding is fixed-or-ticketed and every OUT-OF-SCOPE finding is ticketed-or-waived.
 7. **Read the wrapper's exit code — never infer the gate from stdout** (a wrapper that dies prints nothing, which reads exactly like "reviewed, found nothing"):
    - **75 — limit-blown skip (authorized):** the account is rate-limited (or, with a seat pool, every seat is rate-limited or at cap; the wrapper already rotated and applied cooldowns). Before treating it as terminal, `pgrep -f 'coderabbit review'` and kill stale hung runs (a hung run holds the slot), and if you killed one, re-run the wrapper once — skip only if that also returns 75. If the dashboard shows credits exhausted, that is the same skip. `cr-seats.sh list` shows which seats are cooling/busy/at-cap.
@@ -392,13 +408,15 @@ cd <repo>
    On 75 only: record `CR CLI: skipped — <rate limit|credits exhausted>` in the disposition list, say so in the PR body's Testing section, and let cloud CR on the pushed PR + `/babysit-prs` be the backstop. The other two gates still run in full. Record the skip in the gate ledger so the `pr-gate` hook's `cr_cli` entry is satisfied with a reason:
 
    ```bash
-   ~/.claude/hooks/prlaunch-gate.sh record cr_cli --skipped "<rate limit|credits exhausted>"
+   REVIEW_TARGET=<target-branch> LEDGER_DRIVER='<driver>' ~/.claude/hooks/prlaunch-gate.sh record cr_cli --skipped "<rate limit|credits exhausted>"
    ```
 8. **Stamp the gate** — on the clean (non-skip) path, once every finding is fixed/ticketed/waived, record it against the current HEAD:
 
    ```bash
-   LEDGER_DRIVER='<driver>' ~/.claude/hooks/prlaunch-gate.sh record cr_cli --findings '<json>'
+   REVIEW_BASE=<base> REVIEW_TARGET=<target-branch> LEDGER_DRIVER='<driver>' ~/.claude/hooks/prlaunch-gate.sh record cr_cli --findings '<json>'
    ```
+
+   `<base>` is captured as deep-review's is, when the final `cr-review.sh` run starts.
 
    Same `--findings` contract as deep-review: every severity CR CLI reported this unit, with its disposition. Use CR's own severity words (`critical`/`major`/`minor`/`trivial`) — they are stored verbatim so this gate stays directly comparable to CodeRabbit's own review store. On a limit-skip there is nothing to record; pass no `--findings`. The wrapper's stderr names the run (`run=<id>`, plus `seat '<name>'` when a pool is registered); pass them as `--run-id <id>` (and `--seat <name>`) to tie the ledger entry to that exact run.
 
@@ -449,7 +467,9 @@ Required when the unit touches a **user-facing surface**: UI, an AI/LLM response
 
 5. **Visual pass — actually look.** Take screenshots (or read rendered `textContent`, not your own boolean asserts) of every changed surface. Look for: raw markdown, overlapping/stuck overlays, broken layout, truncated/garbled text. **Check the real viewport** — if the product is used at desktop width, eval at desktop width. **This applies to any file/binary the change produces or moves, too** — open the image (Read it), play the clip, open the PDF, and describe what it actually *depicts*; a hash/size/`Content-Type` check is not a look. (Incidents behind both rules: `~/.claude/playbooks/prlaunch/rationale.md` § Outcome eval.)
 
-6. **The annoyance test.** For each surface ask: *if I were the user and hit this, would I be annoyed or confused?* That question catches the "basic stuff" class better than any assertion. If yes → it's a finding, even if every status code was 200.
+   **5b. Text budget.** For each changed card or panel, read its rendered `textContent`, drop numbers, currency, dates, column headers, row names and state tokens ('—', 'Not connected', 'n/a'), and count the words left. FAIL on more than 25 words of non-data text, more than one muted line under the title, or a button label longer than 2 words. The fix is to move the text into the card's Sources & notes InfoTip, not to reword it. Errors, broken-connection, permission and validation messages are exempt. A caveat the spec mandates is not PASS evidence (rationale § Outcome eval).
+
+6. **The annoyance test.** For each surface ask: *if I were the user glancing at this dashboard and hit this, would I be annoyed or confused?* That question catches the "basic stuff" class better than any assertion. If yes → it's a finding, even if every status code was 200.
 
 ### Disposition
 Every FAIL is a finding with the same disposition rules as phases 1–2: fix IN-SCOPE in the working tree and re-run the scenario; or ticket; or waive with a reason. **Loop until every scenario PASSES or is explicitly waived by the owner.** Add results to the running disposition list. A bug found here that you fix → commit it and, if it changed code the earlier gates judged, re-run the relevant gate on the new diff.
@@ -501,7 +521,7 @@ For each unit:
 
    If `check` fails it names the exact missing or stale gate and the HEAD to re-run it on — go re-run that phase, `record` it again, and re-check. Any commit after a gate ran stales that gate's entry (the re-gate rule, enforced by the hook), so a late fix means re-recording the affected gate here before `check` goes green. Do NOT hand-write ledger entries to satisfy the hook — that defeats the entire gate. (Emergency owner-authorized bypass: `PRLAUNCH_SKIP=1` in the command.)
 
-2. `git push -u origin <branch>` (if no upstream) or `git push`.
+2. `git push origin HEAD:refs/heads/<branch>` (add `-u` on the first push). Always name the destination: a bare `git push` or `git push origin <branch>` can push a stale ref or the wrong branch and still exit 0. **Then check it landed:** the sha `git ls-remote origin refs/heads/<branch>` prints must equal `git rev-parse HEAD`. On a mismatch the push failed, whatever the exit code: stop and fix it before step 3.
 3. **(Optional) Publish the CR-CLI attestation, now that the sha exists on GitHub:**
 
    ```bash
@@ -512,14 +532,14 @@ For each unit:
 
 4. **Sweep ops steps → one tracker ticket each, filed BEFORE you write the body.** An **ops step** is anything a human must do outside this PR for the change to actually work in prod: provision infra (bucket, DB, queue, domain), create or scope a credential/token, DNS, an IAM/permission grant, an env var to set on a box, a dashboard/console click, third-party account config, a post-deploy migration or flag flip, or a verification code cannot perform. The usual tells: anything you stubbed, faked, or pointed at a local rig to get the eval green, and anything that would 4xx/5xx on prod today.
 
-   **Each one gets its own tracker issue** (`mcp__linear__save_issue`) — not a comment on the epic, not a bullet in this PR body, not a line in the wrapup report, and not one batched catch-all. Prose has no status, no assignee and no board presence (`~/.claude/playbooks/prlaunch/rationale.md` § Ops steps as tickets). Defaults: title prefixed `Ops:`, **same project as the originating ticket, and its labels copied verbatim** (don't invent an `Ops` label or add labels of your own), parent = the originating ticket, assign the owner, Urgent if it blocks the feature in prod. The description states the **exact command or console path**, the **blast radius** (what stays broken until it's done, and what else it touches), and **how to verify** it worked.
+   **Each one gets its own tracker issue** (`mcp__linear__save_issue`) — not a comment on the epic, not a bullet in this PR body, not a line in the wrapup report, and not one batched catch-all. Prose has no status, no assignee and no board presence (`~/.claude/playbooks/prlaunch/rationale.md` § Ops steps as tickets). Defaults: title prefixed `Ops:`, **same project as the originating ticket, and its labels copied verbatim** (don't invent an `Ops` label or add labels of your own), parent = the originating ticket, assign the owner, Urgent if it blocks the feature in prod. **Ticket-less PR (`LINEAR_SKIP=1`): file it in the repo's own project under that board's "Bulldozer 1-offs" epic, with no labels copied — never parentless.** The description states the **exact command or console path**, the **blast radius** (what stays broken until it's done, and what else it touches), and **how to verify** it worked.
 
    The body's **Ops** section then links the tickets — the steps live in the tickets, never in the prose. **Zero ops steps is a sentence you write, not a silence:** "Ops: none — nothing to provision, configure, or grant." Say it in the body and in the phase-6 report.
 
 5. Open the PR — **ready, not draft** (local gates are already clean). **The PR must link to its tracker ticket** — the `pr-gate` hook blocks `gh pr create` unless the branch carries a ticket token or the body carries the ticket id (e.g. `Closes <TICKET-ID>`), so the tracker auto-attaches it. (`LINEAR_SKIP=1` only for genuinely ticket-less PRs like config/infra.) The body MUST include a **Testing** section reporting everything actually run and passed before submission — past tense, with results, including the logic/outcome scenarios. This is the evidence trail for reviewers; an empty or future-tense ("- [ ] should test X") Testing section means Phase 5 isn't done:
 
    ```bash
-   gh pr create --title "<short title>" --body "$(cat <<'EOF'
+   gh pr create --base <target-branch> --title "<short title>" --body "$(cat <<'EOF'
    ## Summary
    <1-3 bullets — focus on the why>
 
@@ -528,6 +548,7 @@ For each unit:
 
    - **Tests:** <suite> — N passed, 0 failed (`<command used>`)
    - **Lint/types:** clean (`<command used>`); mechanical pass OK (WARNs: <list or none>)
+   - **Trimmed:** <before → after filtered lines, per trim>; cuts: <short list> — or: skipped, <reason>; or: not needed, N lines
    - **Review invariants:** N answered; ratchets <PASS | NONE | NOT RUNNABLE: reason | TIMED OUT>
    - **Deep review (diff):** N findings → all fixed/ticketed/waived; M iterations to clean
    - **CR CLI (repo):** clean after N findings dispositioned — or: skipped, rate-limit/credits (cloud CR on this PR is the backstop)
@@ -566,7 +587,7 @@ Same flow as `/wrapup`:
 1. **Tracker** — update tickets to "In Review", then **verify the PR attachment actually landed**: `mcp__linear__get_issue <id>` and confirm the PR URL is in `attachments`/links. If it's missing (the `Closes`/branch auto-link didn't fire), attach it explicitly (`mcp__linear__save_issue` with `links: [{url, title}]`) — don't assume the magic word stuck (tickets are systematically under-linked). Comment on session progress.
 2. **Disposition gate** — walk the running disposition list from phases 1+2+3. Every finding must be `fixed`, `ticket <id>`, or `waived: <reason>`; a heavy-lift CRITICAL/HIGH finding is `waived: <reason>` only together with a filed follow-up ticket linked from the review (`~/.claude/playbooks/deep-review/consolidation-detail.md`). **If any OUT-OF-SCOPE-but-legit finding has no ticket yet, file it now** (batch related ones; link source PR + `file:line`), parented and assigned exactly as in phase 2 step 3 (buckets: `## Work Taxonomy` of `~/.claude/CLAUDE.md`; a Bulldozer 1-off files **unassigned**, the other two assign the owner) — never parentless. A finding with no disposition is a bug in the wrapup — resolve it before reporting. **Ops steps disposition the same way:** every ops step from phase 5 appears here as its own ticket id, never as a sentence. If one survives only as prose — in a PR body, an epic comment, or this report — it isn't tracked; file it now. Zero ops steps → say so explicitly.
 
-   **Durable per-unit record (guarded no-op if the helper is absent).** For EACH shipped unit, append one `prlaunch`/`unit` event to `~/.claude/automation-ledger.jsonl` (a durable quality record a weekly scorecard can aggregate). Pull `cr_cli` (clean or its skip-reason) and `outcome_eval` (`na` or scenario count) straight from this unit's gate ledger; supply the deep-review CRITICAL+HIGH count, `regate` done, and whether `PRLAUNCH_SKIP` was used:
+   **Durable per-unit record (guarded no-op if the helper is absent).** For EACH shipped unit, append one `prlaunch`/`unit` event to `~/.claude/automation-ledger.jsonl` (a durable quality record a weekly scorecard can aggregate). Pull `cr_cli` (clean or its skip-reason) and `outcome_eval` (`na` or scenario count) straight from this unit's gate ledger; supply the deep-review CRITICAL+HIGH count, `regate` done, whether `PRLAUNCH_SKIP` was used, and any `split_waived` reason a driver's size check left:
    ```bash
    if [ -x ~/.claude/hooks/ledger-append.sh ]; then
      # This unit's gate ledger. NEVER reconstruct this path by hand:
@@ -595,12 +616,14 @@ Same flow as `/wrapup`:
      # recorded at each gate boundary via `record <gate> --findings`, which
      # also emits a `gate_findings` ledger event. Never treat `dr == 0` as
      # "deep-review found nothing"; it means "no CRITICAL or HIGH".
+     SW=$(cat "<scratchpad>/<unit>/split_waived.txt" 2>/dev/null)   # a driver's size-check waiver, if any
      U=$(jq -n -c --arg repo "<repo>" --argjson pr <PR#> \
          --argjson dr <deep-review CRITICAL+HIGH count> \
-         --arg cr "$CR" --arg oe "$OE" --arg iv "$IV" \
+         --arg cr "$CR" --arg oe "$OE" --arg iv "$IV" --arg sw "$SW" \
          --argjson regate true --argjson skip "$SKIP" \
        '{skill:"prlaunch", event:"unit", repo:$repo, pr:$pr,
-         gates:{deep_review_findings:$dr, cr_cli:$cr, outcome_eval:$oe, invariants_ratchets:$iv, regate:$regate, prlaunch_skip:$skip}}')
+         gates:{deep_review_findings:$dr, cr_cli:$cr, outcome_eval:$oe, invariants_ratchets:$iv, regate:$regate, prlaunch_skip:$skip}}
+        + if $sw == "" then {} else {split_waived:$sw} end')
      LEDGER_DRIVER='<driver>' ~/.claude/hooks/ledger-append.sh "$U" \
        || echo "WARN: unit row REJECTED — this unit is missing from the durable record" >&2
    fi

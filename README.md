@@ -58,7 +58,10 @@ hooks/pr-gate.sh                 # enforcement: blocks `gh pr create` unless eve
 hooks/prlaunch-gate.sh           # the per-gate evidence ledger CLI the phases stamp and pr-gate verifies
 hooks/mechanical-pass.py         #    phase 0.5: new-only ruff/mypy/tsc/eslint, vitest guards and ratchets before deep-review (each tool optional)
 hooks/invariants_gate.py         #    phase 1.5: answer the repo's Review Invariants with path:line evidence, re-run its ratchets
-playbooks/prlaunch/pre-review-gates.md  # what phases 0.5 and 1.5 run, their statuses and how to answer the checklist
+playbooks/prlaunch/pre-review-gates.md  # what phases 0.5, 0.7 and 1.5 run, their statuses and how to answer the checklist
+hooks/trim-check.sh              #    phase 0.7: records trims and review rounds, refuses review while a trim is due
+hooks/review-size.sh             #    the one diff-size definition (filtered lines, review shards) every gate and split reads
+playbooks/lean.md                #    the same feature in less code: build, fix, test and trim rules every code-writing prompt names
 hooks/cr-review.sh               # gate 2's CodeRabbit CLI wrapper: one exit-code contract (0/70/71/75), optional seat pool
 hooks/cr-seats.sh                #    manage the OPTIONAL CodeRabbit seat pool (off until you register seats)
 hooks/review-gate-status.sh      #    OPTIONAL `review-gate/cr-cli` commit-status publisher (PRLAUNCH_PUBLISH_CR_STATUS=1)

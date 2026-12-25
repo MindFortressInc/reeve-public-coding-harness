@@ -64,14 +64,16 @@ Receive PR link(s). Identify if there are related PRs (e.g., backend + frontend 
 When `gh pr diff` fails with HTTP 406 ("diff exceeded maximum number of lines"), the GitHub API cannot serve the full diff. Fallback to local git:
 
 ```bash
+# Per-PR dir: parallel reviews share the scratchpad, so a bare /tmp/pr_full_diff.txt is a sibling's to overwrite
+D=<scratchpad>/<repo>-<pr>; mkdir -p "$D"
 # Full diff (may be very large)
-git diff origin/develop...HEAD > /tmp/pr_full_diff.txt
+git diff origin/develop...HEAD > "$D/pr_full_diff.txt"
 
 # Focused diff on critical areas (preferred for agents)
-git diff origin/develop...HEAD -- app/api/ app/routers/ app/services/ > /tmp/pr_critical_diff.txt
+git diff origin/develop...HEAD -- app/api/ app/routers/ app/services/ > "$D/pr_critical_diff.txt"
 ```
 
-For agent prompts on large PRs, save focused diffs to temp files and include them in the prompt rather than passing the full 30K+ line diff. Split by area (routers, services, models, migrations) if needed.
+For agent prompts on large PRs, save focused diffs to files in that per-PR dir and include them in the prompt rather than passing the full 30K+ line diff. Split by area (routers, services, models, migrations) if needed.
 
 ---
 

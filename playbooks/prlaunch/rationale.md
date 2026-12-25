@@ -24,6 +24,8 @@ Phases 1–4 record every gate on the local, unpushed branch, and GitHub's Statu
 
 **Why open the file.** A brand-image mirror was graded ✅ on `200` + bytes-match over a random `picsum` filler photo nobody had opened. The round-trip was sound; the artifact was junk. This is also why the eval uses real input, not filler.
 
+**Why the text budget and the reader's seat.** A dashboard card passed 3 scenarios, and its eval quoted the card's footnotes as evidence: spec-mandated caveat strings counted as PASS. The visual pass checked only rendering defects, and the annoyance test sat in the writer's seat, so a card that rendered cleanly under paragraphs of explainer copy graded green. The fix moved that copy into one Sources & notes InfoTip.
+
 ## Ops steps as tickets
 
 Three ops steps once went into a single epic comment. Comments and prose have no status, no assignee and no board presence, and an unprovisioned storage bucket silently blocked a whole feature lane.

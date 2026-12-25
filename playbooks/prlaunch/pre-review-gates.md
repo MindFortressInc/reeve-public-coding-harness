@@ -32,6 +32,21 @@ A `.ts` file moved into another package is type-checked by that package's projec
 
 A fix for a Phase 0.5 failure is ordinary code: commit it, then re-run the pass before you start deep-review.
 
+## Phase 0.7: Trim
+
+300 filtered lines (`review-size.sh`, the one size) decides when a trim runs. It is not a PR size limit: a trimmed PR passes the gate at any size. Every `trim-check.sh` call below runs from the repo with `REVIEW_TARGET=<target-branch> LEDGER_DRIVER='<driver>'` inline.
+
+1. **First trim.** As PRlaunch.md 0.7 says; the agent cuts in place per lean.md § Trimming a PR and commits forward.
+2. **Every fix pass.** After each deep-review or CR CLI pass, before fixing anything, run `trim-check.sh round <deep_review|cr_cli> <findings to fix>`. The round row is written first because `gate_findings` rows are stamped only once a loop is clean. Exit 0: fix as usual.
+3. **Exit 10: a second trim is due**; `hooks/trim-check.sh`'s header has the rule. Only a trim row clears it; a commit message or PR-body note does not. Stop patching:
+   - Under 300 filtered lines: `trim-check.sh trim 2 --skipped "<reason>"`, then go to the review below.
+   - Otherwise the fresh trimmer goes back to the baseline version per lean.md § Trimming a PR step 2, ports over only the fixes that clear the bar below, files one follow-up ticket for the rest, and commits forward. Record `trim-check.sh trim 2 --before <pre-trim head>`. The result should be no bigger than the baseline plus 10%; when it is, the row carries `over_bar` and the PR body says why.
+   - Re-run the outcome eval (phase 3). If it cannot run, stop: the PR does not ship from this run.
+   - One review. A finding blocks only if it is security or tenant isolation, money, data loss or corruption, or a failure a normal user or operator would hit, with the steps written down. Everything else goes into the PR's one follow-up ticket; a critical is never deferred. There is no third trim.
+4. **PR body.** `Trimmed: <before> → <after>` filtered lines per trim, and a short list of the cuts (lean.md § Trimming a PR step 5).
+
+When `review-size.sh` cannot measure (an unknown target, a shallow clone), `trim-check.sh` says so and never blocks.
+
 ## Phase 1.5: Review Invariants checklist + ratchets
 
 Deep-review *reads* the repo's invariants. This phase makes you *answer* them, one by one, against your own diff, and it re-runs the ratchets on the HEAD you record.
