@@ -39,13 +39,19 @@ RG_MAX_DESCRIPTION=140
 #
 # Handles the three remote shapes git hands out: https://host/owner/name[.git],
 # scp-style git@host:owner/name[.git], and ssh://git@host[:port]/owner/name.
-# Prints nothing (rather than guessing) when there is no origin, or when the URL
-# has no owner segment -- a bogus slug would post a status to a repo that isn't
-# ours, which is worse than not posting one.
+# Reads the remote the current branch tracks, falling back to `origin`: in a
+# fork clone `origin` is the fork while the PR lives upstream.
+# Prints nothing (rather than guessing) when there is no such remote, or when the
+# URL has no owner segment -- a bogus slug would post a status to a repo that
+# isn't ours, which is worse than not posting one.
 rg_repo_slug() {
-  local dir="${1:-}" url name rest owner
+  local dir="${1:-}" url name rest owner branch remote=""
   [ -n "$dir" ] || return 0
-  if ! url=$(git -C "$dir" remote get-url origin 2>/dev/null); then
+  if branch=$(git -C "$dir" symbolic-ref -q --short HEAD 2>/dev/null); then
+    remote=$(git -C "$dir" config "branch.$branch.remote" 2>/dev/null) || remote=""
+  fi
+  case "$remote" in ""|.) remote=origin ;; esac
+  if ! url=$(git -C "$dir" remote get-url "$remote" 2>/dev/null); then
     return 0
   fi
   [ -n "$url" ] || return 0

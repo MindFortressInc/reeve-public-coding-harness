@@ -14,8 +14,15 @@
 # Run from inside the target repo (it resolves repo/branch/HEAD itself), or pass
 # --repo-dir <dir> anywhere on the command line.
 #
+# --expect <PREFIX-NNNN> (also anywhere) names the unit's ticket. Required by
+# `record scenarios` and `path --scenarios`: it must exactly equal the ticket
+# token (LINEAR_BRANCH_PREFIX, default dev) in the resolved branch, or
+# `branch:<exact branch name>` on a ticketless branch, else exit 1 before any
+# path is printed or ledger written. A worker run from a sibling's worktree
+# would otherwise read or overwrite that sibling's scenarios.
+#
 # Subcommands:
-#   record scenarios <path>
+#   record scenarios <path> --expect <PREFIX-NNNN>
 #       Register the outcome-eval scenario file BEFORE the eval runs.
 #       Stores {path, sha256 of the file, ts}. Precondition for outcome_eval.
 #   record deep_review|cr_cli|outcome_eval|tests [--skipped R] [--na R] [--cmd C]
@@ -65,7 +72,7 @@
 #       OFF BY DEFAULT: nothing is published unless PRLAUNCH_PUBLISH_CR_STATUS=1
 #       is set (see hooks/review-gate-status.sh). Unset, the ledger write is
 #       the whole effect -- no network call, no commit status on your repo.
-#   path [--scenarios|--repo]
+#   path [--scenarios --expect <PREFIX-NNNN>|--repo]
 #       Print the resolved ledger path (or the scenarios sidecar path, or the
 #       repo key). Callers must use this instead of rebuilding the path.
 #   publish-cr-cli
@@ -145,21 +152,25 @@ is_gate() {
   esac
 }
 
-# ---- pull --repo-dir out of the args (it may appear anywhere) --------------
+# ---- pull --repo-dir / --expect out of the args (they may appear anywhere) -
 repo_dir=""
+expect=""
 rest=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo-dir)
       [[ $# -ge 2 ]] || die "--repo-dir requires a directory"
       repo_dir="$2"; shift 2 ;;
+    --expect)
+      # A bare trailing --expect stays empty and is refused below as missing.
+      expect="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
     *) rest+=("$1"); shift ;;
   esac
 done
 if [[ ${#rest[@]} -gt 0 ]]; then set -- "${rest[@]}"; else set --; fi
 
 subcmd="${1:-}"
-[[ -n "$subcmd" ]] || die "usage: prlaunch-gate.sh record <gate> [...] | publish-cr-cli | check | path [--scenarios|--repo]  (see header)"
+[[ -n "$subcmd" ]] || die "usage: prlaunch-gate.sh record <gate> [...] | publish-cr-cli | check | path [--scenarios|--repo]  (scenarios calls also need --expect <PREFIX-NNNN>; see header)"
 
 # ---- resolve repo IDENTITY / branch / HEAD --------------------------------
 # The ledger key must identify the REPOSITORY. It used to be
@@ -236,6 +247,22 @@ assert_ledger_identity() {
     || die "ledger identity mismatch -- $ledger records branch '$lbranch' but this call resolved '$branch'. Refusing to overwrite another branch's gate evidence."
 }
 
+# The checkout must be the ticket the caller says it is shipping: exact match on
+# the full id, so ENG-768 never passes for ENG-7689.
+if [[ "$subcmd ${2:-}" == "record scenarios" || "$subcmd ${2:-}" == "path --scenarios" ]]; then
+  uprefix=$(tr '[:lower:]' '[:upper:]' <<<"${LINEAR_BRANCH_PREFIX:-dev}")
+  actual="branch:$branch"
+  [[ "$(tr '[:lower:]' '[:upper:]' <<<"$branch")" =~ ${uprefix}-([0-9]+) ]] && actual="$uprefix-${BASH_REMATCH[1]}"
+  want="$expect" why=""
+  [[ "$want" == branch:* ]] || want=$(tr '[:lower:]' '[:upper:]' <<<"$want")
+  if [[ -z "$want" ]]; then why="--expect is required"
+  elif [[ ! "$want" =~ ^(${uprefix}-[0-9]+|branch:.+)$ ]]; then why="--expect '$expect' is not ${uprefix}-NNNN or branch:<exact branch name>"
+  elif [[ "$want" != "$actual" ]]; then why="this checkout is $actual, not $want"
+  fi
+  [[ -z "$why" ]] \
+    || die "$why -- refusing (repo=$repo branch=$branch dir=$repo_dir expected=${expect:-<none>} actual=$actual). Pass --repo-dir <this unit's worktree> --expect <its ${uprefix}-NNNN> (branch:<exact branch name> when the branch has no ticket)."
+fi
+
 ledger_read() { if [[ -f "$ledger" ]]; then cat "$ledger"; else printf '{}'; fi; }
 
 atomic_write() {
@@ -306,7 +333,7 @@ case "$subcmd" in
 
     if [[ "$gate" == "scenarios" ]]; then
       path="${3:-}"
-      [[ -n "$path" ]] || die "usage: prlaunch-gate.sh record scenarios <path>"
+      [[ -n "$path" ]] || die "usage: prlaunch-gate.sh record scenarios <path> --expect <PREFIX-NNNN>"
       path="${path/#\~/$HOME}"
       [[ -f "$path" ]] || die "scenarios file not found: $path"
       sha=$(file_sha256 "$path")
@@ -399,17 +426,17 @@ case "$subcmd" in
     if [[ "$gate" == "outcome_eval" && $have_na -eq 0 ]]; then
       scen_path=$(ledger_read | jq -r '.scenarios.path // ""')
       [[ -n "$scen_path" ]] \
-        || die "outcome_eval refused -- no scenarios registered. Run 'prlaunch-gate.sh record scenarios <path>' BEFORE the eval, or 'record outcome_eval --na \"<reason>\"' if there is no user-facing surface."
+        || die "outcome_eval refused -- no scenarios registered. Run 'prlaunch-gate.sh record scenarios <path> --expect <PREFIX-NNNN>' BEFORE the eval, or 'record outcome_eval --na \"<reason>\"' if there is no user-facing surface."
       [[ -f "$scen_path" ]] \
-        || die "outcome_eval refused -- the registered scenarios file no longer exists: $scen_path. Re-register the scenarios you actually evaluated ('record scenarios <path>'), then re-run the eval."
+        || die "outcome_eval refused -- the registered scenarios file no longer exists: $scen_path. Re-register the scenarios you actually evaluated ('record scenarios <path> --expect <PREFIX-NNNN>'), then re-run the eval."
       want_sha=$(ledger_read | jq -r '.scenarios.sha256 // ""')
       [[ -n "$want_sha" ]] \
-        || die "outcome_eval refused -- the scenarios entry carries no sha256 (ledger written by an older prlaunch-gate). Re-register with 'record scenarios $scen_path'."
+        || die "outcome_eval refused -- the scenarios entry carries no sha256 (ledger written by an older prlaunch-gate). Re-register with 'record scenarios $scen_path --expect <PREFIX-NNNN>'."
       scen_sha=$(file_sha256 "$scen_path")
       [[ -n "$scen_sha" ]] \
         || die "outcome_eval refused -- could not hash the registered scenarios file: $scen_path. Check that it is readable, then re-run the eval."
       [[ "$scen_sha" == "$want_sha" ]] \
-        || die "outcome_eval refused -- scenarios DRIFTED since they were registered ($scen_path: registered ${want_sha:0:12}, now ${scen_sha:0:12}). Scenarios must be written BEFORE the eval runs. Either re-run the eval against the scenarios as registered, or 'record scenarios $scen_path' again and re-run the eval on the new ones."
+        || die "outcome_eval refused -- scenarios DRIFTED since they were registered ($scen_path: registered ${want_sha:0:12}, now ${scen_sha:0:12}). Scenarios must be written BEFORE the eval runs. Either re-run the eval against the scenarios as registered, or 'record scenarios $scen_path --expect <PREFIX-NNNN>' again and re-run the eval on the new ones."
     fi
 
     ts=$(now)
@@ -596,7 +623,7 @@ case "$subcmd" in
       "")           printf '%s\n' "$ledger" ;;
       --scenarios)  printf '%s\n' "$scenarios_sidecar" ;;
       --repo)       printf '%s\n' "$repo" ;;
-      *)            die "usage: prlaunch-gate.sh path [--scenarios|--repo]" ;;
+      *)            die "usage: prlaunch-gate.sh path [--scenarios --expect <PREFIX-NNNN>|--repo]" ;;
     esac
     exit 0
     ;;

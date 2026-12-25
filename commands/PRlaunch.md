@@ -396,11 +396,14 @@ Required when the unit touches a **user-facing surface**: UI, an AI/LLM response
 1. **Write the scenarios and PASS criteria BEFORE running anything.** One scenario per user-facing behavior the PR adds or changes. Each criterion must be phrased as *what the user receives*, from their seat — not what the system did internally. Save them to the scenarios sidecar next to the ledger, then register it — this is the `pr-gate` precondition for recording `outcome_eval`:
 
    ```bash
-   SCEN=$(~/.claude/hooks/prlaunch-gate.sh path --scenarios)   # never rebuild this path by hand
+   WT=<this unit's worktree>; EXPECT=<this unit's ticket id>   # branch:<exact branch name> if the branch has no ticket
+   SCEN=$(~/.claude/hooks/prlaunch-gate.sh path --scenarios --repo-dir "$WT" --expect "$EXPECT") || exit 1   # never rebuild this path
    mkdir -p "$(dirname "$SCEN")"   # the ledger dir is only created by `record`, which may not have run yet
    # write your scenarios + PASS criteria into "$SCEN" (one per user-facing behavior), then:
-   ~/.claude/hooks/prlaunch-gate.sh record scenarios "$SCEN"
+   ~/.claude/hooks/prlaunch-gate.sh record scenarios "$SCEN" --repo-dir "$WT" --expect "$EXPECT"
    ```
+
+   If either call refuses, stop: its stderr names the checkout it resolved, which is another unit's. Fix `WT`/`EXPECT`; never drop `--expect`.
 
    Writing them first is the whole point: it removes the post-hoc rationalization that lets a failing result get graded ✅.
    - ✅ "The assistant's reply names the open chapter or its content and does NOT ask which chapter."

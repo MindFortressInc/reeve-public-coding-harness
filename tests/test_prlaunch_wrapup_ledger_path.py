@@ -205,7 +205,7 @@ class WrapupLedgerPathTest(unittest.TestCase):
         scen = os.path.join(self.sbx.dir, "scen.md")
         with open(scen, "w") as fh:
             fh.write("scenario 1: PASS if the row carries the real cr_cli value\n")
-        self.assertEqual(self.gate("record", "scenarios", scen)[0], 0)
+        self.assertEqual(self.gate("record", "scenarios", scen, "--expect", "ENG-9234")[0], 0)
         self.assertEqual(self.gate("record", "outcome_eval")[0], 0)
         rc, out, err = self.run_snippet()
         self.assertEqual(rc, 0, out + err)
