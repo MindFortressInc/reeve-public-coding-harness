@@ -524,6 +524,7 @@ class LauncherWiringTest(unittest.TestCase):
 # Each call pops the first "<rc> <time_connect>" line of $CURL_SEQ and plays
 # it; the last line repeats once the sequence runs out. No network is touched.
 STUB_CURL = """#!/bin/sh
+printf '%s\\n' "$@" >> "$CURL_SEQ.args"
 line=$(head -n 1 "$CURL_SEQ")
 if [ "$(wc -l < "$CURL_SEQ")" -gt 1 ]; then tail -n +2 "$CURL_SEQ" > "$CURL_SEQ.t" && mv "$CURL_SEQ.t" "$CURL_SEQ"; fi
 set -- $line
@@ -554,6 +555,19 @@ class PreflightTest(unittest.TestCase):
             os.unlink(self.log)
         return subprocess.run(["bash", FIRE_LOG_HOOK, "preflight"],
                               capture_output=True, text=True, env=env, timeout=30)
+
+    def test_probes_the_gateway_claude_code_uses(self):
+        """With ANTHROPIC_BASE_URL set, probing the public host instead would
+        skip every sweep on a network that only reaches the gateway."""
+        with open(self.seq, "w") as fh:
+            fh.write("0 0.010000\n")
+        env = self.sbx.env({"CURL_SEQ": self.seq, "BABYSIT_PREFLIGHT_GAP_S": "0",
+                            "ANTHROPIC_BASE_URL": "https://gateway.example.invalid/"},
+                           shim_path=True)
+        subprocess.run(["bash", FIRE_LOG_HOOK, "preflight"],
+                       capture_output=True, text=True, env=env, timeout=30)
+        with open(self.seq + ".args") as fh:
+            self.assertIn("https://gateway.example.invalid/", fh.read().split())
 
     def test_offline_only_when_two_probes_never_connect(self):
         for rc in ("6", "7", "28"):
