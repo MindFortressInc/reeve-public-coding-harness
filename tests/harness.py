@@ -15,6 +15,7 @@ Design goals:
 Works under both `python3 -m pytest` and `python3 -m unittest` (tests are plain
 unittest.TestCase subclasses, zero third-party imports).
 """
+import hashlib
 import json
 import os
 import shutil
@@ -44,6 +45,7 @@ HOOK_FILES = [
     "check-freeze.sh",
     "check-no-edit-on-main.sh",
     "ledger-append.sh",
+    "invariants_gate.py",
 ]
 
 # The Linear-facing hooks are config-via-env and no-op when unconfigured, so the
@@ -132,6 +134,20 @@ class HookSandbox:
         with open(path, "w") as fh:
             json.dump(doc, fh)
         return path
+
+    def invariants_entry(self, repo, branch, sha):
+        """Write an answered invariants checklist at its default path and return
+        the ledger entry prlaunch-gate.sh would stamp for it."""
+        os.makedirs(self.prlaunch_ok, exist_ok=True)
+        slug = branch.replace("/", "-")
+        path = os.path.join(self.prlaunch_ok, "%s--%s.invariants.md" % (repo, slug))
+        with open(path, "w") as fh:
+            fh.write("## Review Invariants checklist\n\n### 1. Fail closed\n"
+                     "N/A because fixture.\n")
+        with open(path, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        return {"sha": sha, "ts": "2026-12-04T00:00:00Z", "path": path, "sha256": digest,
+                "ratchets": "NONE"}
 
     def arm_loop_mode(self, epoch):
         """Write an expiry epoch to the loop-mode file (int seconds)."""

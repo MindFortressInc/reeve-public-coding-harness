@@ -10,6 +10,8 @@ Each optional lane in the PRlaunch stack is opt-in:
   * Codex second opinion   -- only when CODEX_REVIEW_ENABLED=1 AND a
                               codex-review.sh wrapper is installed; no model id
                               is ever defaulted.
+  * Phase 1.5 invariants   -- the checklist needs no lens file: with none
+                              configured it uses a built-in generic set.
 
 These tests run the real hooks in a sandbox HOME with every one of those knobs
 scrubbed from the environment, so an ambient export on the developer's machine
@@ -28,6 +30,7 @@ from harness import REAL_HOOKS, REPO_ROOT, HookSandbox, make_git_repo
 OPT_IN_VARS = (
     "CR_SEATS_DIR", "CR_SEAT_HOURLY_MAX", "CR_SEAT_WAIT_MAX", "CR_SEAT_WAIT_REFRESH",
     "PRLAUNCH_PUBLISH_CR_STATUS", "CODEX_REVIEW_ENABLED", "CODEX_REVIEW_MODEL",
+    "COMMONLY_MISSED_SOURCE", "RATCHET_PYTHON",
 )
 
 # A `coderabbit` stand-in: records the HOME it ran under and its argv, then
@@ -145,6 +148,44 @@ class ReviewGateStatusOffByDefaultTest(unittest.TestCase):
         calls = _lines(self.gh_log)
         self.assertEqual(len(calls), 1, calls)
         self.assertIn("repos/example-org/example-repo/statuses/", calls[0])
+
+
+class PreReviewGatesUnconfiguredTest(unittest.TestCase):
+    """A repo with no tools installed, no lens file and no ratchets."""
+
+    def setUp(self):
+        self.sbx = HookSandbox()
+        self.repo = os.path.join(self.sbx.dir, "myrepo")
+        env = self.sbx.env()
+        make_git_repo(self.repo, "main", env)
+        for args in (["checkout", "-qb", "me/eng-8-x"], ["add", "-A"]):
+            subprocess.run(["git", "-C", self.repo, *args], check=True, env=env, capture_output=True)
+        with open(os.path.join(self.repo, "app.py"), "w") as fh:
+            fh.write("x = 1\n")
+        with open(os.path.join(self.repo, "package.json"), "w") as fh:
+            fh.write("{}\n")
+        with open(os.path.join(self.repo, "web.ts"), "w") as fh:
+            fh.write("export const x = 1;\n")
+        # Only system dirs: no ruff, mypy, tsc, eslint or vitest on PATH.
+        self.env = _clean_env(self.sbx, {"PATH": "/usr/bin:/bin"})
+
+    def tearDown(self):
+        self.sbx.close()
+
+    def _run(self, *args):
+        p = subprocess.run([sys.executable, *args], capture_output=True, text=True, env=self.env,
+                           cwd=self.repo)
+        return p.returncode, p.stdout + p.stderr
+
+    def test_invariants_template_uses_the_built_in_generic_set(self):
+        dest = os.path.join(self.sbx.dir, "inv.md")
+        rc, out = self._run(self.sbx.hook_path("invariants_gate.py"), "template", "-o", dest)
+        self.assertEqual(rc, 0, out)
+        with open(dest) as fh:
+            text = fh.read()
+        self.assertIn("generic set (built-in)", text)
+        for title in ("Fail closed", "Tests must be able to fail", "No secrets in logs"):
+            self.assertIn(title, text)
 
 
 class CodexLaneOffByDefaultTest(unittest.TestCase):
