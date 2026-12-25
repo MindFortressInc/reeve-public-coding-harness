@@ -264,7 +264,7 @@ def check_mypy(top, base_tree, files):
     cmd = [mypy, "--show-error-codes", "--no-error-summary", "--no-color-output", "--no-pretty",
            "--cache-dir", os.path.join(main_clone(top), ".mypy_cache")]
     rc, out, err = run(cmd + ["--"] + files, top)
-    if rc is None or rc > 1:
+    if rc not in (0, 1):  # None = timeout, <0 = killed by a signal
         return Result("mypy", "WARN", "mypy did not run (%s)" % ("timeout" if rc is None else "exit %d" % rc),
                       tail(out + err))
     head, parsed = mypy_ids(top, out, set(files))
@@ -276,7 +276,7 @@ def check_mypy(top, base_tree, files):
     old = []
     if olds:
         rc, out, err = run(cmd + ["--"] + olds, base_tree)
-        if rc is None or rc > 1:
+        if rc not in (0, 1):  # None = timeout, <0 = killed by a signal
             return Result("mypy", "WARN", "mypy failed on the base versions", tail(out + err))
         old, parsed = mypy_ids(base_tree, out, set(olds))
         if rc == 1 and not parsed:

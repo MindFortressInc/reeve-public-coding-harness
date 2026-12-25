@@ -22,6 +22,7 @@ cannot make the default path look configured.
 import glob
 import os
 import re
+import shutil
 import subprocess
 import sys
 import unittest
@@ -170,8 +171,11 @@ class PreReviewGatesUnconfiguredTest(unittest.TestCase):
             fh.write("{}\n")
         with open(os.path.join(self.repo, "web.ts"), "w") as fh:
             fh.write("export const x = 1;\n")
-        # Only system dirs: no ruff, mypy, tsc, eslint or vitest on PATH.
-        self.env = _clean_env(self.sbx, {"PATH": "/usr/bin:/bin"})
+        # Only git on PATH: no ruff, mypy, tsc, eslint or vitest, whatever /usr/bin holds.
+        only_git = os.path.join(self.sbx.dir, "only-git")
+        os.mkdir(only_git)
+        os.symlink(shutil.which("git"), os.path.join(only_git, "git"))
+        self.env = _clean_env(self.sbx, {"PATH": only_git})
 
     def tearDown(self):
         self.sbx.close()
