@@ -262,7 +262,7 @@ case "${1:-}" in
       # A failed append must not turn the verdict into a launch.
       printf '=== %s [babysit] skip: offline\n' "$(date '+%F %T %z')" >>"$LOG" \
         || echo "WARN: skip line not written to $LOG" >&2
-      echo "skip: offline -- $url unreachable on two probes ${gap}s apart; no sweep this fire"
+      echo "skip: offline -- the API host was unreachable on two probes ${gap}s apart; no sweep this fire"
       exit 75
     fi
     exit 0
