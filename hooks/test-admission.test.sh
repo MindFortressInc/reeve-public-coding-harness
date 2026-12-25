@@ -108,9 +108,9 @@ check "6 live + 2 denied"          "$(j Bash 'pytest tests/d -n 2' s5)"         
 check "6 live + serial denied"     "$(j Bash 'pytest tests/d' s5)"                                     DENY "this run adds 1"
 reset; ps_set "${TWO[@]}" "530 1 00:10 timeout 60 $PY -m pytest tests/s" "531 530 00:10 $PY -m pytest tests/s"
 check "serial controller counts once" "$(j Bash 'pytest tests/d -n 2' s5)"                             DENY "pid 531"
-reset; ps_set "${TWO[@]}" "530 1 00:10 python3 -m pytest tests/s --api-token ghp_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+reset; ps_set "${TWO[@]}" "530 1 00:10 python3 -m pytest tests/s --header Authorization: Bearer zzOTHERzzSECRETzz"
 out=$(j Bash 'pytest tests/d -n 2' s5 | python3 "$HOOK")
-case "$out" in *ghp_BBBB*|"") fail=$((fail+1)); echo "FAIL: deny reason redacts other runs' commands";; *) pass=$((pass+1));; esac
+case "$out" in *zzOTHERzz*|"") fail=$((fail+1)); echo "FAIL: deny reason redacts other runs' commands";; *) pass=$((pass+1));; esac
 reset; ps_set "${TWO[@]}" "530 1 00:10 $PY -m pytest -n 0 tests/s"
 check "-n 0 controller counts as serial" "$(j Bash 'pytest tests/d -n 2' s5)"                          DENY "pid 530"
 reset; ps_set "${TWO[@]}"
