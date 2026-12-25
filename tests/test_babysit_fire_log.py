@@ -564,8 +564,9 @@ class PreflightTest(unittest.TestCase):
         env = self.sbx.env({"CURL_SEQ": self.seq, "BABYSIT_PREFLIGHT_GAP_S": "0",
                             "ANTHROPIC_BASE_URL": "https://gateway.example.invalid/"},
                            shim_path=True)
-        subprocess.run(["bash", FIRE_LOG_HOOK, "preflight"],
-                       capture_output=True, text=True, env=env, timeout=30)
+        r = subprocess.run(["bash", FIRE_LOG_HOOK, "preflight"],
+                           capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         with open(self.seq + ".args") as fh:
             self.assertIn("https://gateway.example.invalid/", fh.read().split())
 
