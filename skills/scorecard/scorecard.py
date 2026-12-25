@@ -15,12 +15,9 @@ prior equal window:
     every driver. Rows written before the driver field existed count as untagged.
   * escapes    — deep-review → CodeRabbit CLI escape rate for branches first
     deep-reviewed in each window, with CR coverage stated (hooks/cr-parity.py).
-  * PR size    — for PRs babysit merged in each window (`merge_deploy` rows): lines
-    review commits added as a share of build lines, and the share of review
-    commits that made the PR smaller (GitHub per-commit counts, merges excluded,
-    review commits picked by headline). Plus trims
-    run and lines cut (trim-check.sh `trim` rows), and the merged PRs of
-    SIZE_LIMIT+ lines whose branch has no trim row.
+  * PR size    — for PRs babysit merged in each window: review commits' net lines
+    as a share of build lines, the share of review commits that made the PR
+    smaller, trims run and lines cut, and merged SIZE_LIMIT+ line PRs with no trim.
   * housekeeping — cleanup-queue depth now (cleanup-sweep.py --count), the
     count of prlaunch-ok orphan ledgers/markers older than 7 days, and the count
     of open `Ops:` Linear tickets with no update in 14 days (skip with --no-gh).
@@ -257,11 +254,10 @@ def merged_prs(records, default_owner=None):
 
 def pr_size(prs, records):
     """PR-size keys for one window. `prs` maps each merged (repo, n) to its GitHub
-    {head, raw, commits: [[headline, additions, deletions, parents]]}, or None when
-    it could not be read. A merge commit (2+ parents) is neither build nor review.
-    `records` is the whole ledger. As trim-check.sh's gate does, any trim row for the
-    branch counts, skipped ones too, and size is review_round's filtered count (the
-    largest); a PR with no round row has only GitHub's raw count."""
+    {head, raw, commits: [[headline, additions, deletions, parents]]}, or None if
+    unread; `records` is the whole ledger. As trim-check.sh's gate does, any trim
+    row counts (skipped too) and size is the largest review_round filtered count,
+    else GitHub's raw count."""
     trimmed, filtered = set(), {}
     for r in records:
         # No owner: trim rows only ever carry the bare repo name (prlaunch-gate.sh path --repo).
@@ -439,10 +435,7 @@ def enrich_pr_states(shipped_prs, runner):
 
 def fetch_pr(repo, n):
     """One merged PR's head branch, raw size and per-commit counts, or None.
-
-    One PR per request: GraphQL can return 502 on a busy repo when a page asks
-    for several PRs with their commits.
-    """
+    One PR per request: GraphQL 502s on a busy repo when a page holds several."""
     owner, name = repo.split("/", 1)
     pr, after = None, None
     while True:
@@ -467,8 +460,7 @@ def fetch_pr(repo, n):
 
 def read_prs(refs, cache_path):
     """fetch_pr for each ref, through an append-only JSONL cache ({key: pr} per
-    line): a merged PR no longer changes, and each read is kept the moment it
-    lands, so a long first run that is killed resumes where it stopped."""
+    line), written per read so a killed run resumes."""
     cache = {}
     for d in parse_ledger(cache_path):
         cache.update(d)
@@ -567,8 +559,7 @@ def render(cur_agg, prev_agg, pr_states, cleanup, orphans, days, flags, now, sta
     out.append("|---|---|--:|--:|--:|")
 
     def row(area, metric, section, key, better, tracked=None):
-        """`tracked` names a count of the units that recorded this metric at all:
-        a window with none shows "—", not an observed 0, and so does a None metric."""
+        """A None metric, or a window whose `tracked` count is 0, shows "—", not 0."""
         cur, prev = cur_agg[section][key], prev_agg[section][key]
         shown = ["%s" % v if v is not None and (tracked is None or agg[section].get(tracked)) else "—"
                  for v, agg in ((cur, cur_agg), (prev, prev_agg))]

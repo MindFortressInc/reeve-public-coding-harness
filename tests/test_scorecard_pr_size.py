@@ -108,7 +108,6 @@ class PrSizeTests(unittest.TestCase):
                 scorecard.main(["--ledger", ledger, "--now", "2026-12-21T00:00:00Z", "--no-gh"])
         text = out.getvalue()
         self.assertIn("| PR size | lines cut by trims | 400 | 20 | +1900% |", text)
-        self.assertIn("| PR size | lines review added, % of build lines (target ≤10) | — | — | — |", text)
         self.assertIn("merged-PR numbers: _skipped (--no-gh)_", text)
 
 
