@@ -64,10 +64,13 @@ and flag NEEDS_HUMAN. 1 = usage/internal error.
 """
 import argparse
 import ast
+import io
 import os
 import subprocess
 import sys
 import tempfile
+import tokenize
+import warnings
 
 # Lines that may legitimately appear TWICE after a union-strip because running
 # them twice is a no-op. This is the ADD/ADD case the rule exists for, and it
@@ -253,13 +256,131 @@ def _is_reindent(base_span, side_span):
     return moved
 
 
+_STR = "<str>"   # every string literal collapses to this; it matches no marker
+_OPAQUE_START = {getattr(tokenize, n) for n in ("FSTRING_START", "TSTRING_START")
+                 if hasattr(tokenize, n)}
+_OPAQUE_END = {getattr(tokenize, n) for n in ("FSTRING_END", "TSTRING_END")
+               if hasattr(tokenize, n)}
+_SKIP = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.ENDMARKER,
+         tokenize.INDENT, tokenize.DEDENT}
+
+
+def _runs_a_call(literal):
+    """True when an f/t-string literal's replacement fields make a call. Those
+    fields execute, so `_STR` must not hide them. A literal that will not parse
+    raises SyntaxError, which `_code_tokens` reads as "not exempt"."""
+    with warnings.catch_warnings():   # an invalid escape only warns
+        warnings.simplefilter("ignore")
+        tree = ast.parse(literal, mode="eval")
+    return any(isinstance(n, ast.Call) for n in ast.walk(tree))
+
+
+def _code_tokens(s):
+    """One line's code as token strings: comments dropped, each string literal
+    (f/t-strings included, with whatever sits in their braces) one opaque
+    `_STR`. A `#` inside a string is therefore not a comment boundary.
+
+    An f/t-string whose braces make a call returns None ("not exempt"), since
+    that call runs: `__all__ = (f"{charge(1)}",)` is not an export list. Before
+    3.12 an f-string is one STRING token, so its text is parsed the same way.
+
+    A line that only OPENS a bracket -- `app.include_router(`, the first line
+    of a multi-line call -- hits EOF mid-statement; the tokens produced before
+    that are kept, unless EOF fell inside an f/t-string, whose braces were
+    never checked. Any other tokenize failure returns None, which the caller
+    reads as "not exempt", and so does a line that is not valid UTF-8 (a lone
+    surrogate), which only the 3.12+ tokenizer rejects on its own.
+    """
+    out, depth = [], 0
+    try:
+        s.encode("utf-8")
+        for tok in tokenize.generate_tokens(io.StringIO(s).readline):
+            if tok.type in _OPAQUE_START:
+                if depth == 0:
+                    out.append(_STR)
+                    start = tok.start[1]
+                depth += 1
+            elif tok.type in _OPAQUE_END:
+                depth -= 1
+                if depth == 0 and _runs_a_call(s[start:tok.end[1]]):
+                    return None
+            elif depth or tok.type in _SKIP:
+                continue
+            elif tok.type == tokenize.STRING:
+                prefix = tok.string[:tok.string.index(tok.string[-1])].lower()
+                if ("f" in prefix or "t" in prefix) and _runs_a_call(tok.string):
+                    return None
+                out.append(_STR)
+            else:
+                out.append(tok.string)
+    except tokenize.TokenError as e:
+        if "multi-line statement" not in str(e.args[0]):
+            return None
+    except (SyntaxError, ValueError):   # ValueError: a lone surrogate
+        return None
+    return None if depth else out
+
+
+_MARKER_TOKENS = [_code_tokens(m) for m in IDEMPOTENT_CALL_MARKERS]
+
+
+def _is_idempotent_registration(s):
+    """True only when an allowlisted marker is part of the line's callee.
+
+    The callee is the dotted name chain right before the line's first `(`
+    (`Base.metadata.create_all`, `app.include_router`); the marker must be a
+    whole-token run inside it plus that `(`. Nothing may follow the first call
+    group except plain tokens: no `;` anywhere, no second `(` once the group
+    closes. A marker in a trailing comment, in a string literal, as an
+    argument, in a condition or assignment target, or after another statement
+    exempts nothing: a substring match let `charge(1)  # include_router(`
+    keep two billable calls through a union-strip. One assignment shape is
+    allowed: the marker is the whole target and the only `(` is the grouping
+    paren of a literal, as in `__all__ = (` or `__all__ += ("x",)`.
+
+    The raw-text match is kept as a precondition, so this only ever narrows
+    it: tokenizing drops whitespace, and on its own would newly exempt
+    `app.include_router (charge(1))`.
+    """
+    if not any(m in s for m in IDEMPOTENT_CALL_MARKERS):
+        return False
+    toks = _code_tokens(s)
+    if toks is None or ";" in toks or "(" not in toks:
+        return False
+    i = toks.index("(")
+    depth = 0
+    for j in range(i, len(toks)):
+        t = toks[j]
+        if t in ("(", "[", "{"):
+            depth += 1
+        elif t in (")", "]", "}"):
+            depth -= 1
+            if depth == 0:
+                if "(" in toks[j + 1:]:
+                    return False
+                break
+    k = i
+    while k > 0 and toks[k - 1].isidentifier():
+        k -= 1
+        if k > 0 and toks[k - 1] == ".":
+            k -= 1
+        else:
+            break
+    callee = toks[k:i + 1]
+    if any(callee[n:n + len(m)] == m
+           for m in _MARKER_TOKENS for n in range(len(callee) - len(m) + 1)):
+        return True
+    return (i > 0 and toks[i - 1] in ("=", "+=") and toks.count("(") == 1
+            and toks[:i - 1] in _MARKER_TOKENS)
+
+
 def _offending_call(line):
     """The non-idempotent call on this line, or None.
 
     Deliberately crude: anything with a `(` that is not an import, not a
-    decorator, and not on the allowlist counts. A duplicated DECLARATION is
-    the justified case; a duplicated CALL is the failure mode, and this errs
-    toward refusing.
+    decorator, and not an allowlisted registration counts. A duplicated
+    DECLARATION is the justified case; a duplicated CALL is the failure mode,
+    and this errs toward refusing.
     """
     s = line.strip()
     if not s or s.startswith("#"):
@@ -268,7 +389,7 @@ def _offending_call(line):
         return None
     if "(" not in s:
         return None
-    if any(m in s for m in IDEMPOTENT_CALL_MARKERS):
+    if _is_idempotent_registration(s):
         return None
     return s
 

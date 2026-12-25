@@ -29,6 +29,7 @@ sys.path.insert(0, SKILL_DIR)
 import babysit_merge_guard as g  # noqa: E402
 from babysit_merge_guard import (  # noqa: E402
     _is_marker,
+    _offending_call,
     check_postconditions,
     check_preconditions,
     conflicted_paths,
@@ -969,6 +970,45 @@ class GeneratedFileTests(unittest.TestCase):
             self.assertEqual(guard_main(["--worktree", repo]), 2)
         self.assertEqual(conflicted_paths(repo), [DOC])
         self.assertIn("<<<<<<<", self._doc(repo))
+
+
+class OffendingCallPositionTests(unittest.TestCase):
+    """An idempotent marker exempts a line only when it is the call the line
+    MAKES. A substring scan let a marker in a trailing comment or a string
+    literal exempt the live call in front of it, so a union-strip kept two
+    `charge(...)` calls and exited 0."""
+
+    def test_only_a_marker_in_the_callee_exempts(self):
+        for line in ("charge(100)  # include_router(",
+                     'charge(1, note="include_router(")',
+                     'x = "# include_router("',
+                     "app.include_router(r); charge(1)",
+                     "app.include_router (charge(1))",
+                     "x = charge(1).include_router(r)",
+                     "if Base.metadata: charge(100)",
+                     "__all__ = (charge(1),)",
+                     '__all__ = (f"{charge(1)}",)',
+                     'app.include_router(r, d="\udcff")'):
+            self.assertIsNotNone(_offending_call(line), line)
+        for line in ("app.include_router(r)", "    app.include_router(r)  # billing",
+                     "app.include_router(", "Base.metadata.create_all(engine)",
+                     "await app.include_router(r)", '__all__ = ("a", "b")',
+                     '__all__ += ("x",)', "# charge(100)",
+                     'app.include_router(r, prefix=f"{settings.API}/users")'):
+            self.assertIsNone(_offending_call(line), line)
+
+    def test_a_trailing_comment_marker_on_both_sides_is_refused(self):
+        tmp = tempfile.mkdtemp(prefix="mergeguard-ocp-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        r = ConflictRepo(
+            tmp, "pay.py",
+            "def pay():\n    pass\n",
+            "def pay():\n    pass\n    charge(100)  # include_router(\n",
+            "def pay():\n    pass\n    charge(200)  # include_router(\n")
+        self.assertEqual(conflicted_paths(r.repo), ["pay.py"])
+        before = r.read()
+        self.assertEqual(guard_main(["--worktree", r.repo]), 2)
+        self.assertEqual(r.read(), before, "a refused run must write nothing")
 
 
 if __name__ == "__main__":
