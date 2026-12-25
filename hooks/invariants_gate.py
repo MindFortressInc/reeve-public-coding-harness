@@ -80,8 +80,8 @@ SECRET_RES = (
     # userinfo up to the LAST "@" before the host, so a password containing "@" is covered
     (re.compile(r"(\b[a-z][\w+.-]*://)[^\s/]*@", re.I), r"\1***@"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]+"), r"\1 ***"),
-    (re.compile(r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|dsn)(\w*\s*[=:]\s*)\S+"),
-     r"\1\2***"),
+    (re.compile(r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|dsn)(\w*[\"']?\s*[=:]\s*)"
+                r"(?:\"[^\"]*\"|'[^']*'|\S+)"), r"\1\2***"),
 )
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CREDENTIAL_VALUE_RE = re.compile(r"\b[a-z][\w+.-]*://[^\s/]*:[^\s/]*@", re.I)
@@ -164,6 +164,7 @@ def base_text(top, name):
 
 
 def redact(text):
+    text = ANSI_RE.sub("", text)  # first, so an escape code cannot split a secret past the patterns
     for pat, repl in SECRET_RES:
         text = pat.sub(repl, text)
     return text
@@ -309,7 +310,7 @@ def run_ratchets(top):
         return "NOT RUNNABLE", "%s could not start: %s" % (py, exc), ""
     if probe.returncode != 0:
         return "NOT RUNNABLE", "pytest is not importable by %s" % py, probe.stderr
-    timeout = int(os.environ.get("RATCHET_TIMEOUT", "300"))
+    timeout = max(1, int(os.environ.get("RATCHET_TIMEOUT", "300")))  # 0 would turn a FAIL into TIMED OUT
     # --continue-on-collection-errors: one ratchet that cannot import must not
     # stop the run and hide a real failure in another.
     # No -q of our own (a repo's `addopts = -q` would make it -qq and drop the
@@ -340,10 +341,10 @@ def run_ratchets(top):
             proc.wait(timeout=30)
             return "TIMED OUT", "after %ds over %d files" % (timeout, len(files)), ""
         log.seek(0)
-        out = ANSI_RE.sub("", redact(log.read()))
+        out = redact(log.read())
     summ = summary(out)
     shown = "%d files, `%s -m pytest <ratchets>` with DB URLs blanked" % (len(files), os.path.basename(py))
-    if rc == 1 and failed(out, summ):
+    if rc != 0 and failed(out, summ):  # an interrupt after a failure exits 2, the failure still counts
         return "FAIL", "%s (%s)" % (summ or "FAILED tests reported", shown), out
     if rc == 1 and not summ and not re.search(r"^ERROR ", out, re.M):
         # Fail closed: a failing exit we cannot read is treated as a failure.

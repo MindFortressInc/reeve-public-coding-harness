@@ -283,11 +283,12 @@ class InvariantsGateTest(unittest.TestCase):
     def test_failing_ratchet_blocks(self):
         self._add_ratchets()
         self.write_answers(GOOD_ANSWERS)
-        rc, out = self.run_gate("check", self.answers,
-                                env={"FAKE_PYTEST_RC": "1", "FAKE_SUMMARY": "1 failed, 2 passed in 0.2s"})
-        self.assertEqual(rc, 1)
-        self.assertIn("FAIL", self.read_answers())
-        self.assertIn("1 failed", out)
+        for prc in ("1", "2"):  # 2: interrupted after the failure was reported
+            rc, out = self.run_gate("check", self.answers,
+                                    env={"FAKE_PYTEST_RC": prc, "FAKE_SUMMARY": "1 failed, 2 passed in 0.2s"})
+            self.assertEqual(rc, 1, prc)
+            self.assertIn("FAIL", self.read_answers())
+            self.assertIn("1 failed", out)
 
     def test_ratchets_not_runnable_is_recorded_not_blocking(self):
         self._add_ratchets()
@@ -559,6 +560,9 @@ class InvariantsGateTest(unittest.TestCase):
             "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI": "wJalrXUtnFEMI",
             "dsn=admin/S3cret@db": "S3cret",
             "api_key: abc123def": "abc123def",
+            '{"password": "Hunter2FromConfig"}': "Hunter2FromConfig",
+            "{'x-api-key': 'sk_live_JSONKEY'}": "sk_live_JSONKEY",
+            "pass\x1b[0mword=ANSIhidden": "ANSIhidden",
         }
         for raw, secret in cases.items():
             self.assertNotIn(secret, g.redact(raw), raw)

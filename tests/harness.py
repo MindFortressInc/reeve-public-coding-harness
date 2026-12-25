@@ -170,6 +170,8 @@ class HookSandbox:
         e.update(_GIT_ENV)
         e.update(_LINEAR_ENV)
         e.pop("LINEAR_API_KEY", None)      # ambient keys must not leak into tests
+        for k in ("COMMONLY_MISSED_SOURCE", "RATCHET_PYTHON", "RATCHET_TIMEOUT"):
+            e.pop(k, None)                 # opt-in gate settings: a developer's own must not change results
         if self.key_file:
             e["LINEAR_KEY_FILE"] = self.key_file
         else:
