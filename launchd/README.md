@@ -66,6 +66,21 @@ The 70-minute window comfortably clears a full hourly `/loop` sweep, so a health
 interactive loop always suppresses the backup; only a genuinely stuck or closed
 terminal goes quiet long enough to let it through.
 
+## Reapers (opt-in housekeeping)
+Two example jobs run scripts that delete things, so both ship as DRY RUNS: they
+log what they would remove, and remove nothing until you add `--apply` to the
+command in the plist.
+- `examples/com.you.claude-tmp-reaper.plist` runs `hooks/tmp-reaper.py` hourly:
+  temp dirs this repo's tests leaked (allowlisted names, >= 6h old, held by no
+  live process), plus stale Chrome code-sign clones.
+- `examples/com.you.worktree-reap-merged.plist` runs `bin/worktree-reap-merged`
+  every 6h: worktrees under `WORKTREE_REAP_ROOTS` whose PR is merged. It keeps
+  any worktree with uncommitted, untracked or unpushed work, or a live process
+  in it. With the variable empty it scans nothing and says so.
+
+Both write their own log under `~/.claude/logs/` and use `$HOME`, so there is no
+path to edit.
+
 ## Caveats
 - launchd only fires while the machine is awake; missed calendar fires coalesce
   to one run on wake. Fine for weekly reports; know this for hourly loops.

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.you.worktree-reap-merged</string>
+    <!-- Every 6h: remove linked worktrees whose branch's PR is merged and that
+         hold no uncommitted, untracked or unpushed work and no live process (see
+         bin/worktree-reap-merged). Set WORKTREE_REAP_ROOTS to the folder(s) that
+         hold your clones (empty: it scans nothing and says so). As shipped this is
+         a DRY RUN: read the log, then add the apply flag after the script path
+         to let it delete. A login shell, so gh
+         finds its auth and git its config. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>-lc</string>
+        <string>exec "$HOME/.claude/bin/worktree-reap-merged" &gt;&gt; "$HOME/.claude/logs/worktree-reap-merged.log" 2&gt;&amp;1</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>WORKTREE_REAP_ROOTS</key>
+        <string></string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>21600</integer>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>Nice</key>
+    <integer>10</integer>
+</dict>
+</plist>

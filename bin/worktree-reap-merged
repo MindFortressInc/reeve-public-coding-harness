@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""worktree-reap-merged -- deterministic reaper for MERGED git worktrees.
+
+OPT-IN and a DRY RUN by default: it lists what it would remove and removes
+nothing unless you pass --apply. It scans only the folders you name, with --root
+(repeatable) or WORKTREE_REAP_ROOTS (colon-separated); with neither it says so
+and exits 0. Each root holds primary clones (<root>/<repo>/.git); their linked
+worktrees under any root are the candidates.
+
+It handles only the zero-judgment case, so it can run every few hours:
+
+  remove iff  it is a linked worktree under a root, not locked, and on a branch
+              other than main/master/develop
+         and  that branch has a MERGED PR and no OPEN one, and HEAD is the merged PR's
+              head commit or an ancestor of it (so a squash merge counts, whether or
+              not the remote branch still exists); a commit beyond it is unpushed work
+         and  the merge and the last index write are both >= MIN_IDLE_H old, and no merge,
+              rebase or the like is paused in it (those hide autostashed edits)
+         and  git status is empty (no uncommitted or untracked work), and every ignored
+              file is DISPOSABLE (a note in a repo that ignores * is not)
+         and  nothing depends on it: no other worktree or clone inside it, no process
+              with a file open in it (cwd included), and no worktree of a repo under the
+              roots with a node_modules/.venv, up to 3 folders deep, linked into it
+  then        delete the local branch.
+
+A check that fails or times out keeps the worktree and makes the run exit 1. If some
+repo's worktrees cannot be listed at all, nothing is removed. Needs git, gh and lsof.
+
+Usage: worktree-reap-merged [--apply] [--root DIR]...
+"""
+import collections
+import fnmatch
+import glob
+import json
+import os
+import re
+import subprocess as sp
+import sys
+import time
+
+MIN_IDLE_H = 6
+PROTECTED = {"main", "master", "develop"}
+DEPS = {"node_modules", ".venv"}
+GIT_LOCATION = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_CONFIG"]
+PAUSED = ["rebase-merge", "rebase-apply", "sequencer", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+          "MERGE_AUTOSTASH"]
+# Ignored files that are rebuilt or copied in: scratch. Tools own everything
+# inside TOOL_FOLDERS and .husky/_. The rest must match by its own name: some repos track a dist/.
+TOOL_FOLDERS = [*DEPS, "__pycache__", ".*_cache", ".next"]
+DISPOSABLE = [*TOOL_FOLDERS, "dist", "*.egg-info", "*.tsbuildinfo", "next-env.d.ts", "*.generated.*",
+              "test.db", "test.gw*.db", ".env", ".env.*"]
+
+
+def run(*args, cwd=None, t=300):
+    """stdout, or an exception if the command fails or hangs."""
+    return sp.run(args, cwd=cwd, capture_output=True, text=True, timeout=t, check=True).stdout.strip()
+
+
+def inside(path, parent):
+    path, parent = path.casefold(), parent.casefold()  # APFS ignores case; git and lsof may differ
+    return path == parent or path.startswith(parent + "/")
+
+
+def worktrees(roots):
+    """Every registered worktree on disk, of every repo under the roots."""
+    res = []
+    for d in sorted({os.path.realpath(x) for r in roots for x in glob.glob(glob.escape(r) + "/*")}):
+        if not os.path.isdir(d + "/.git"):
+            continue
+        try:
+            listing = run("git", "worktree", "list", "--porcelain", "-z", cwd=d)
+        except sp.SubprocessError as e:
+            sys.exit(f"ABORT, nothing removed: cannot list the worktrees of {d}: {e} {e.stderr}")
+        for block in listing.strip("\0").split("\0\0"):
+            w = dict(line.partition(" ")[::2] for line in block.split("\0"))
+            if os.path.isdir(w["worktree"]):
+                res.append({"path": w["worktree"], "repo": d, "head": w.get("HEAD"),
+                            "branch": w.get("branch", "").removeprefix("refs/heads/"),
+                            "locked": "locked" in w})
+    return res
+
+
+def active(w):
+    """Why someone may still be working in it, or None."""
+    p = w["path"]
+    gitdir = run("git", "rev-parse", "--absolute-git-dir", cwd=p)
+    if any(os.path.exists(f"{gitdir}/{x}") for x in PAUSED):
+        return "git operation in progress"
+    if os.stat(gitdir + "/index").st_mtime > time.time() - MIN_IDLE_H * 3600:
+        return "recently active"
+    if run("git", "rev-parse", "HEAD", "--symbolic-full-name", "HEAD", cwd=p).split() != [
+            w["head"], "refs/heads/" + w["branch"]]:
+        return "recently active"
+
+
+def landed_in(pr, w):
+    """HEAD is the merged PR's head commit or an ancestor of it."""
+    def rc():
+        return sp.run(["git", "merge-base", "--is-ancestor", w["head"], pr["headRefOid"]],
+                      cwd=w["path"], capture_output=True, timeout=300).returncode
+    code = rc()
+    if code > 1:  # that commit was never fetched here; GitHub keeps it under refs/pull
+        run("git", "fetch", "-q", "origin", f"refs/pull/{pr['number']}/head", cwd=w["path"])
+        code = rc()
+    if code > 1:
+        raise ValueError(f"git merge-base exited {code}")
+    return code == 0
+
+
+def not_finished(w):
+    """Why its work is not known to be over and merged, or None. Cheap checks first."""
+    if not w["branch"]:  # includes one paused in a rebase, whose autostash we would lose
+        return "detached"
+    if w["locked"] or w["branch"] in PROTECTED:
+        return "locked or protected"
+    if why := active(w):
+        return why
+    url = run("git", "config", "--default", "", "--get", "remote.origin.url", cwd=w["repo"])
+    slug = re.search(r"[@/]github\.com[:/]([\w.-]+/[\w.-]+?)(\.git)?/?$", url)
+    if not slug:
+        return "no GitHub remote"
+    prs = json.loads(run("gh", "pr", "list", "-R", slug[1], "--head", w["branch"], "--state", "all",
+                         "--limit", "100", "--json", "number,state,headRefOid,mergedAt"))
+    merged = [x for x in prs if x["state"] == "MERGED"]
+    if any(x["state"] == "OPEN" for x in prs):
+        return "open PR"
+    if not merged:
+        return "not merged"
+    cutoff = time.gmtime(time.time() - MIN_IDLE_H * 3600)
+    if max(x["mergedAt"] for x in merged) > time.strftime("%Y-%m-%dT%H:%M:%SZ", cutoff):
+        return "recently merged"
+    if not any(landed_in(x, w) for x in merged):
+        return "commits beyond the merged PR"
+
+
+def unsaved(path):
+    """What git status says removal would lose, or None."""
+    for line in run("git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal",
+                    "--ignored=matching", cwd=path).splitlines():
+        if line.startswith("?? "):
+            return "untracked files"
+        if not line.startswith("!! "):
+            return "uncommitted changes"
+        rel = line[3:].strip('"').rstrip("/")
+        *folders, name = rel.split("/")
+        if not (any(fnmatch.fnmatch(name, x) for x in DISPOSABLE) or "/.husky/_/" in f"/{rel}/"
+                or any(fnmatch.fnmatch(folder, x) for folder in folders for x in TOOL_FOLDERS)):
+            return f"ignored files: {line[3:]}"
+
+
+def walk(path):
+    """os.walk, but a folder it cannot read is an error instead of being skipped."""
+    def fail(e):
+        if not isinstance(e, FileNotFoundError):  # deleted meanwhile
+            raise e
+    return os.walk(path, onerror=fail)
+
+
+def holds_a_repo(path):
+    """Another worktree, clone or bare repo lives inside. git status may show only the folder it is in, or nothing."""
+    for d, dirs, files in walk(path):
+        if d != path and (".git" in dirs + files or {"HEAD", "objects", "refs"} <= {*dirs, *files}):
+            return True
+        dirs[:] = [x for x in dirs if x != ".git"]
+    return False
+
+
+def borrowed_paths(paths):
+    """(worktree, path) for each place a worktree's dependency symlinks lead."""
+    res = []
+    for wt in paths:
+        for d, dirs, files in walk(wt):
+            for name in DEPS.intersection(dirs + files):
+                link = os.path.join(d, name)
+                hop = link
+                while os.path.islink(hop) and os.path.exists(link):  # exists(): the chain ends, no loop
+                    hop = os.path.normpath(os.path.join(os.path.dirname(hop), os.readlink(hop)))
+                    res += [(wt, hop), (wt, os.path.realpath(hop))]
+            deep = d[len(wt):].count("/") >= 3
+            dirs[:] = [] if deep else [x for x in dirs if x not in DEPS and x != ".git"]
+    return res
+
+
+def open_paths():
+    """Every path any process has open, its cwd included. Raises unless the list is complete."""
+    lines = run("lsof", "-nP", "-w", "-Fpn").split("\n")
+    if f"p{os.getpid()}" not in lines:
+        raise ValueError("lsof did not list this process")
+    return [ln[1:] for ln in lines if ln.startswith("n")]
+
+
+def still_needed(w, borrowed):
+    """Why removing it now would lose or break something, or None. Run right before removal."""
+    p = w["path"]
+    if any(wt != p and inside(target, p) for wt, target in borrowed):
+        return "lends its dependencies"
+    if any(inside(x, p) for x in open_paths()):
+        return "in use"
+    if holds_a_repo(p):
+        return "holds another repo"
+    # Last, and for active() a second time: everything above and before took a while.
+    return unsaved(p) or active(w)
+
+
+def main(dry, roots):
+    stats, kept = collections.Counter(removed=0, branches=0, errors=0), collections.Counter()
+    known = worktrees(roots)
+
+    def each(todo, step):
+        """Run step on each worktree; return those it gave no reason to keep."""
+        passed = []
+        for w in todo:
+            try:
+                why = step(w)
+            except (sp.SubprocessError, OSError, ValueError) as e:
+                stats["errors"] += 1
+                print(f"ERROR {w['path']}: {e} {(getattr(e, 'stderr', '') or '').strip()}")
+                continue
+            if why:
+                kept[why.partition(":")[0]] += 1
+                print(f"KEEP {w['path']}: {why}")
+            else:
+                passed.append(w)
+        return passed
+
+    def remove(w):
+        why = still_needed(w, borrowed)
+        if why:
+            return why
+        print(f"{'WOULD REMOVE' if dry else 'REMOVE'} {w['path']} [{w['branch']}]")
+        if not dry:
+            # No --force: git checks for uncommitted changes once more and refuses.
+            run("git", "worktree", "remove", w["path"], cwd=w["repo"], t=1800)
+        stats["removed"] += 1
+        # A commit made during the removal is now only on the branch, so check before deleting it.
+        if not dry and run("git", "rev-parse", "refs/heads/" + w["branch"], cwd=w["repo"]) == w["head"]:
+            run("git", "branch", "-D", w["branch"], cwd=w["repo"])
+            stats["branches"] += 1
+
+    linked = [w for w in known if any(inside(w["path"], r) for r in roots)
+              and os.path.isfile(w["path"] + "/.git")]
+    finished = each(linked, not_finished)
+    borrowed = borrowed_paths([w["path"] for w in known]) if finished else []
+    each(finished, remove)
+    print(f"=== {time.strftime('%F %T')} {'dry-run ' if dry else ''}{dict(stats)} "
+          f"kept={sum(kept.values())} {dict(kept.most_common())}")
+    return 1 if stats["errors"] else 0
+
+
+def parse(argv):
+    """(apply, roots), or exit 2 on anything unexpected."""
+    usage = "usage: worktree-reap-merged [--apply] [--root DIR]..."
+    apply, roots, args = False, [], list(argv)
+    while args:
+        a = args.pop(0)
+        if a == "--apply":
+            apply = True
+        elif a == "--root" and args:
+            roots.append(args.pop(0))
+        else:
+            print(usage, file=sys.stderr)
+            sys.exit(2)
+    roots += [r for r in os.environ.get("WORKTREE_REAP_ROOTS", "").split(":") if r]
+    return apply, [os.path.realpath(os.path.expanduser(r)) for r in roots]
+
+
+if __name__ == "__main__":
+    apply, roots = parse(sys.argv[1:])
+    if not roots:
+        print("worktree-reap-merged: no --root and WORKTREE_REAP_ROOTS unset -- nothing scanned, skipped")
+        sys.exit(0)
+    for name in GIT_LOCATION:  # exported by a git hook, they would override the cwd of every git call
+        os.environ.pop(name, None)
+    sys.stdout.reconfigure(line_buffering=True)  # a killed run must still show what it removed
+    sys.exit(main(not apply, roots))

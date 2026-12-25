@@ -20,6 +20,8 @@
 # and stops parallel workers from colliding. Only do this if your CodeRabbit
 # plan and terms allow it for your team.
 #
+# A run the CLI answers from an old checkpoint is retried once with --fresh.
+#
 # (No --plain: CodeRabbit REMOVED that flag, plain text is now the default review
 # mode, and passing it is an argument-parse failure -> exit 71 below.)
 #
@@ -260,6 +262,23 @@ run_cli() { # run_cli <home|""> <out> <err> [cli args...]
   CLI_PID=""
 }
 
+# run_cli, never accepting a REUSED checkpoint as a review: some CLI versions
+# exit 0 with no findings having reviewed nothing. Matches the --agent envelope
+# or the plain-text line; both are anchored so a finding quoting one (escaped in
+# JSON, indented in plain text) stays a finding.
+REUSED_RE='^[[:space:]]*\{.*"reused"[[:space:]]*:[[:space:]]*true|^No fresh detailed file review was performed'
+reused() { (( CLI_RC == 0 )) && grep -qE "$REUSED_RE" "$1" 2>/dev/null; } # reused <stdout-file>
+run_review() { # run_review <home|""> <out> <err> [cli args...]
+  local h="$1" out="$2" err="$3"; shift 3
+  run_cli "$h" "$out" "$err" "$@"
+  reused "$out" || return 0
+  log "the CLI reused an earlier checkpoint and reviewed nothing -- retrying with --fresh"
+  run_cli "$h" "$out" "$err" --fresh "$@"
+  reused "$out" || return 0
+  log "--fresh was reused too -- no review ran, reporting 1"
+  CLI_RC=1
+}
+
 # The monthly spend cap. Distinct from the hourly seat limit: once a shared
 # CodeRabbit subscription reaches its review cap, EVERY seat fails with
 # "Review failed: Failed to start review. Please try again." and exit 1 -- no
@@ -383,7 +402,7 @@ if (( ${#SEATS[@]} == 0 )); then
   # conflates misconfiguration with a review verdict. Buffer-and-replay matches
   # the seat path below; the streams stay separate, so --agent JSON is unaffected.
   out=$(mktemp "${TMPDIR:-/tmp}/cr-review-out.XXXXXX"); err=$(mktemp "${TMPDIR:-/tmp}/cr-review-err.XXXXXX")
-  run_cli "" "$out" "$err" "$@"
+  run_review "" "$out" "$err" "$@"
   rc=$CLI_RC
   cat "$out"; cat "$err" >&2
   if argparse_failed "$err" "$rc"; then
@@ -644,7 +663,7 @@ while :; do
     # Buffer the two streams separately: `--agent` mode emits JSON lines on stdout and
     # callers parse them, so CLI stderr must never be folded in. Replayed verbatim below.
     out=$(mktemp "${TMPDIR:-/tmp}/cr-review-out.XXXXXX"); err=$(mktemp "${TMPDIR:-/tmp}/cr-review-err.XXXXXX")
-    run_cli "$seat" "$out" "$err" "$@"
+    run_review "$seat" "$out" "$err" "$@"
     rc=$CLI_RC
 
     # Checked BEFORE the limit test and before any rotation. A parse
