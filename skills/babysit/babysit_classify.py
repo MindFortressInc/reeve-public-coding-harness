@@ -2494,6 +2494,17 @@ def sweep(repos_filter, state_path, gh_bin, owner=OWNER_DEFAULT):
 
     prev = load_state(state_path)
     decision, streak, pending_count = decide(entries, prev, bumped, fingerprint, now)
+    # Discovery answered but not one PR could be read (GitHub refusing the
+    # per-PR REST lists while search still works). Every list is then empty
+    # for want of data, not of work: carry an `error` like a failed discovery,
+    # and never stall on it -- a frozen all-FETCH_FAIL fingerprint is an
+    # outage, not a stuck queue. A few FETCH_FAIL rows among readable ones
+    # stay a normal sweep.
+    unread = sum(1 for e in entries if e["state"] == "FETCH_FAIL")
+    error = ("per_pr_fetch_fail: %d/%d" % (unread, unread)
+             if unread and unread == len(entries) else None)
+    if error:
+        decision, streak = "PROGRESSING", 0
 
     # TELEMETRY DEDUP for `ruled_via_pr_comment`. It is recomputed from the
     # FULL comment history every sweep, so every historical ruling was
@@ -2535,7 +2546,7 @@ def sweep(repos_filter, state_path, gh_bin, owner=OWNER_DEFAULT):
             "last": fa.get("last", ""), "guard_exit": fa.get("guard_exit", ""),
         })
 
-    return {
+    report = {
         "prs": entries,
         "greens": greens,
         "actions": actions,
@@ -2569,6 +2580,9 @@ def sweep(repos_filter, state_path, gh_bin, owner=OWNER_DEFAULT):
         "fingerprint": fingerprint,
         "streak": streak,
     }
+    if error:
+        report["error"] = error
+    return report
 
 
 def main(argv=None):

@@ -116,7 +116,7 @@ If the output is too large to hold in context, redirect it to a file **and still
 - `quiet` — `yes:...` / `no:reason` (gates the CR-CLI step).
 - `decision` (PROGRESSING|DRAINED|STALLED), `pending`, `fingerprint`, `streak` — the loop verdict. **Use as-is in Step 4.**
 
-If the JSON has an `error` key (e.g. `search_fetch_fail`), report it and treat as PROGRESSING (do NOT auto-stop) — the next sweep retries. An EMPTY search lands here too unless GraphQL `viewer.pullRequests` (the PR store, not the search index) confirms you have no open PR under the swept owner: a GitHub search outage returns `[]`, not an error, and an unverified `[]` would otherwise read as DRAINED.
+If the JSON has an `error` key (`search_fetch_fail`, or `per_pr_fetch_fail: N/N` when discovery worked but no PR could be read), report it and treat as PROGRESSING (do NOT auto-stop) — the next sweep retries. Its empty lists mean UNKNOWN, not all-clear: write `unknown` wherever the report would state a zero count or a "nothing to do" line. An EMPTY search lands here too unless GraphQL `viewer.pullRequests` (the PR store, not the search index) confirms you have no open PR under the swept owner: a GitHub search outage returns `[]`, not an error, and an unverified `[]` would otherwise read as DRAINED.
 
 Reconcile merged tickets (idempotent, conservative — advances only when EVERY linked PR is merged; over-including is a safe no-op, never sets Done):
 ```bash

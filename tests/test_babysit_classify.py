@@ -377,6 +377,23 @@ class BabysitClassifyTests(SweepCase):
         for key in ("cli_findings_open", "ruled_via_pr_comment", "green_via", "head_oid"):
             self.assertIn(key, pr)
 
+    def test_a_sweep_that_reads_no_pr_is_unknown_and_never_stalls(self):
+        """Discovery worked but every per-PR read failed: the empty lists are
+        "not looked at", so the sweep says so and a frozen all-FETCH_FAIL
+        fingerprint must not count toward STALLED."""
+        f = Fixtures(self.fx)
+        f.add_pr("acme-api", 105, write_view=False)
+        f.add_pr("acme-api", 106, write_view=False)
+        f.finalize()
+        out = run_sweep(self.fx, self.state)
+        _w(self.state, dict(json.load(open(self.state)), no_progress_streak=bc.STALL_LIMIT))
+        out = run_sweep(self.fx, self.state)
+        self.assertEqual((out.get("error"), out["decision"]),
+                         ("per_pr_fetch_fail: 2/2", "PROGRESSING"))
+        f.add_pr("acme-api", 107)          # one readable PR: a normal sweep
+        f.finalize()
+        self.assertNotIn("error", run_sweep(self.fx, self.state))
+
     def test_d_hyphenated_repos_parse(self):
         f = Fixtures(self.fx)
         for repo, num in (("acme-api", 8), ("acme-web-app", 7), ("acme-other", 9)):
