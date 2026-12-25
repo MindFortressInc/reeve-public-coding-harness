@@ -47,6 +47,7 @@ from worktree_lease import (  # noqa: E402
     WorktreeLease,
     is_leased,
     filter_leased,
+    list_leases,
     reap_stale,
 )
 
@@ -290,6 +291,20 @@ class StaleReapRaceTests(unittest.TestCase):
         self.assertTrue(taker.acquire())
         self.assertEqual(self._owner_on_disk(), "taker")
 
+    def test_a_non_object_lease_file_reads_as_unleased_and_is_reclaimable(self):
+        """Valid JSON that is not an object used to reach record.get() and
+        raise AttributeError in every caller."""
+        for payload in ("text", 3, [1], [], None):
+            with self.subTest(payload=payload):
+                with open(self.path, "w") as f:
+                    json.dump(payload, f)
+                self.assertEqual(is_leased(self.key, lease_dir=self.tmp, ttl=300), (False, None))
+                self.assertEqual(list_leases(lease_dir=self.tmp, ttl=300), [])
+                taker = WorktreeLease(self.key, lease_dir=self.tmp, owner="taker", ttl=300)
+                self.assertTrue(taker.acquire())
+                self.assertEqual(self._owner_on_disk(), "taker")
+                os.unlink(self.path)
+
 
 class HeartbeatDaemonReleaseTests(unittest.TestCase):
     """A CLI `release` that lands between the heartbeat daemon's _read and its
@@ -475,6 +490,23 @@ class CliReleaseOwnerDerivationTests(unittest.TestCase):
 
         self.assertEqual(rc, 0, out)
         self.assertFalse(os.path.exists(self._lease_file(key)), out)
+
+    def test_options_work_after_the_subcommand_and_fail_before_it(self):
+        """A top-level copy of these options let `--ttl 5 is-leased` parse,
+        then the subparser's default None silently replaced the 5."""
+        key = "acme-47"
+        now = time.time()
+        rec = {"owner": "w", "host": socket.gethostname(), "pid": os.getpid(),
+               "key": key, "started": now - 100, "heartbeat": now - 100}
+        for opts, want in ((["--ttl", "300", "--max-age", "0"], 0),
+                           (["--ttl", "50", "--max-age", "0"], 1)):
+            with self.subTest(opts=opts):
+                with open(self._lease_file(key), "w") as f:
+                    json.dump(rec, f)
+                rc, out = self._cli("is-leased", key, "--lease-dir", self.tmp, *opts)
+                self.assertEqual(rc, want, out)
+        rc, _ = self._cli("--ttl", "5", "is-leased", key, "--lease-dir", self.tmp)
+        self.assertEqual(rc, 2)
 
     def test_release_of_an_absent_lease_is_still_a_clean_success(self):
         rc, out = self._cli("release", "never-leased", "--lease-dir", self.tmp)

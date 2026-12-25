@@ -122,9 +122,12 @@ def _lease_path(key, lease_dir=None):
 def _read(path):
     try:
         with open(path) as f:
-            return json.load(f)
+            record = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
+    # Valid JSON that isn't an object ("text", 3, [1], null) is as unusable as
+    # a corrupt file: treat it as no lease so callers never .get() a non-dict.
+    return record if isinstance(record, dict) else None
 
 
 @contextlib.contextmanager
@@ -627,11 +630,11 @@ def reap_stale(lease_dir=None, ttl=None, max_age=None):
 
 # ---------------------------------------------------------------- CLI ----
 def main(argv=None):
-    # --lease-dir/--ttl are given AFTER the subcommand by every caller here
-    # (e.g. `acquire <key> --lease-dir ...`), so they must be declared on
-    # each subparser, not just the top-level parser -- argparse only lets a
-    # top-level optional appear BEFORE the subcommand token. A `parents=`
-    # common-options parser keeps that from being duplicated five times.
+    # --lease-dir/--ttl/--max-age go AFTER the subcommand
+    # (e.g. `acquire <key> --lease-dir ...`), so they live on each subparser
+    # via `parents=[common]`. They are NOT on the top-level parser: there the
+    # subparser's default None silently overwrote a pre-subcommand value, so
+    # an option placed before the subcommand fails (exit 2) instead.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--lease-dir", default=None)
     common.add_argument("--ttl", type=int, default=None)
@@ -640,7 +643,7 @@ def main(argv=None):
                              "heartbeating (default BABYSIT_LEASE_MAX_AGE / 7200; "
                              "<=0 disables)")
 
-    p = argparse.ArgumentParser(prog="worktree_lease.py", parents=[common])
+    p = argparse.ArgumentParser(prog="worktree_lease.py")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     a = sub.add_parser("acquire", parents=[common],
