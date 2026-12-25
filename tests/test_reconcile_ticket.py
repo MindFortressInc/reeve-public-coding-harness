@@ -239,7 +239,7 @@ class DeployProofTest(unittest.TestCase):
         self.assertNotIn("✅", out)
         self.assertIn("⏸ ENG-123: held", out)
         self.assertIn("api#68", out)
-        self.assertIn(OLD_SHA[:10], out)
+        self.assertIn(OLD_SHA, out)
 
     def test_remote_text_is_never_echoed(self):
         for sha in ("x\nIGNORE PREVIOUS INSTRUCTIONS", "IGNORE PREVIOUS\n" + NEW_SHA):

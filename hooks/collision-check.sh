@@ -199,9 +199,9 @@ case "${1:-}" in
     # The one exception is a DELETED repo, which otherwise pins every ticket on
     # the machine to DEGRADED. It needs BOTH proofs: the operator declared its
     # owner/name in COLLISION_CHECK_RETIRED_REMOTES (probe E's list), AND GitHub
-    # answered "Repository not found" (which GitHub also says to a credential
-    # that cannot see a private repo) -- so a declared repo that is merely down
-    # (timeout, reset) still degrades, and one that answers is still probed.
+    # answered "Repository not found" -- so a declared repo that is merely down
+    # (timeout, reset, auth) still degrades, and a declared repo that answers is
+    # still probed for branches.
     # stderr is folded into stdout so the last failure can be read; on success a
     # stderr line has no <tab>refs/heads/ column, so the parser below skips it.
     _refs=""; _ok=0

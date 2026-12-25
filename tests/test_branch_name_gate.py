@@ -338,8 +338,8 @@ class BranchNameGateTest(unittest.TestCase):
         self.assertIsNone(decision(out))
 
     def test_gone_upstream_fails_open(self):
-        # Upstream configured but its tracking ref pruned: nothing to compare
-        # against, so no deny.
+        # Upstream configured but its tracking ref pruned: git errors (rc 128),
+        # which must not be read as "not an ancestor".
         self.sbx = HookSandbox()
         clone = self._repo(diverge=True)
         subprocess.run(["git", "-C", clone, "update-ref", "-d", "refs/remotes/origin/main"],
