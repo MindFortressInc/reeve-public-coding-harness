@@ -1371,7 +1371,7 @@ def timeout_disabled(args):
             vals.append(tok.split("timeout=", 1)[1])
     for v in vals:
         try:
-            if not float(v) > 0:  # nan too
+            if not float(v or 0) > 0:  # nan, and an empty `-o timeout=`, too
                 return True
         except ValueError:
             pass
@@ -1781,7 +1781,7 @@ def decide(payload):
                 f"{corrected(seg)}")
         if timeout_disabled(args):
             reasons.append(
-                f"{at}`--timeout=0` switches off pytest-timeout, the one brake on a runaway test "
+                f"{at}`--timeout=0` (or -p no:timeout) switches off pytest-timeout, the one brake on a runaway test "
                 f"(an unbounded run once grew to ~108 GB and panicked the machine). "
                 f"Set a real bound, e.g. --timeout=900.")
     for where, seg, env, args in vruns:
