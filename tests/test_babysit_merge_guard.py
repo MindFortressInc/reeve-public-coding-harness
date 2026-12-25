@@ -29,6 +29,8 @@ sys.path.insert(0, SKILL_DIR)
 import babysit_merge_guard as g  # noqa: E402
 from babysit_merge_guard import (  # noqa: E402
     _is_marker,
+    _offending_call,
+    check_open_calls,
     check_postconditions,
     check_preconditions,
     conflicted_paths,
@@ -969,6 +971,67 @@ class GeneratedFileTests(unittest.TestCase):
             self.assertEqual(guard_main(["--worktree", repo]), 2)
         self.assertEqual(conflicted_paths(repo), [DOC])
         self.assertIn("<<<<<<<", self._doc(repo))
+
+
+class OffendingCallPositionTests(unittest.TestCase):
+    """An idempotent marker exempts a line only when it is the call the line
+    MAKES. A substring scan let a marker in a trailing comment or a string
+    literal exempt the live call in front of it, so a union-strip kept two
+    `charge(...)` calls and exited 0."""
+
+    def test_only_a_marker_in_the_callee_exempts(self):
+        for line in ("charge(100)  # include_router(",
+                     'charge(1, note="include_router(")',
+                     'x = "# include_router("',
+                     "app.include_router(r); charge(1)",
+                     "app.include_router (charge(1))",
+                     "x = charge(1).include_router(r)",
+                     "if Base.metadata: charge(100)",
+                     "__all__ = (charge(1),)",
+                     '__all__ = (f"{charge(1)}",)',
+                     'app.include_router(r, d="\udcff")'):
+            self.assertIsNotNone(_offending_call(line), line)
+        for line in ("app.include_router(r)", "    app.include_router(r)  # billing",
+                     "app.include_router(", "Base.metadata.create_all(engine)",
+                     "await app.include_router(r)", '__all__ = ("a", "b")',
+                     '__all__ += ("x",)', "# charge(100)",
+                     'app.include_router(r, prefix=f"{settings.API}/users")'):
+            self.assertIsNone(_offending_call(line), line)
+
+
+class OpenCallTests(unittest.TestCase):
+    """Under the default `merge` style git factors the shared
+    `app.include_router(` and `)` lines out of the on-disk hunk, leaving only
+    argument lines. Union-strip then emitted ONE call with both routers as
+    positional arguments, and it parses."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mergeguard-open-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_a_hunk_inside_an_open_call_is_refused(self):
+        r = ConflictRepo(
+            self.tmp, "main.py",
+            "app = FastAPI()\n",
+            "app = FastAPI()\napp.include_router(\n    billing,\n)\n",
+            "app = FastAPI()\napp.include_router(\n    reports,\n)\n")
+        before = r.read()
+        self.assertIn("app.include_router(\n<<<<<<<", before,
+                      "fixture premise: git factored the shared opener out")
+        self.assertEqual(guard_main(["--worktree", r.repo]), 2)
+        self.assertEqual(r.read(), before, "a refusal must not touch the file")
+
+    def test_open_call_shapes(self):
+        hunk = "<<<<<<< a\n    b,\n=======\n    c,\n>>>>>>> b\n"
+        for prefix in ("f(\n", "a.b.c(\n", "d[\n", "def f(\n",
+                       "g(\n    h(1),\n", "v = values[\n    (\n"):
+            self.assertEqual(len(check_open_calls("m.py", prefix + hunk)), 1, prefix)
+        for prefix in ("from x import (\n", "x = (\n", "f(a)\n", "d = {\n",
+                       "y = [g(1),\n", 's = """f(\n'):
+            self.assertEqual(check_open_calls("m.py", prefix + hunk), [], prefix)
+        self.assertEqual(check_open_calls("notes.txt", "f(\n" + hunk), [])
+        why = check_open_calls("m.py", "if x:\n        a\n    b\n" + hunk)
+        self.assertIn("does not tokenize", why[0])
 
 
 if __name__ == "__main__":

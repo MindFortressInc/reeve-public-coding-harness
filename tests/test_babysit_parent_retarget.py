@@ -262,7 +262,7 @@ NOW = datetime(2026, 1, 2, 12, 0, 0, tzinfo=timezone.utc)
 
 
 def entry(num, *, base="main", branch=None, title="", mss="DIRTY", lane="owner",
-          parent_state=None, parent_pr=None, head_oid="a" * 40):
+          parent_state=None, parent_pr=None, head_oid="a" * 40, retarget_to=None):
     return {
         "repo": "acme-api", "number": num, "branch": branch or f"feat/pr-{num}",
         "base": base, "blurb": title, "state": "CLEAN", "mss": mss,
@@ -270,6 +270,7 @@ def entry(num, *, base="main", branch=None, title="", mss="DIRTY", lane="owner",
         "failing_checks": [], "red_failing": [], "last_cr_activity": "",
         "created_at": "", "cr_inline_count": 0, "head_oid": head_oid,
         "parent_state": parent_state, "parent_pr": parent_pr,
+        "retarget_to": retarget_to,
     }
 
 
@@ -332,18 +333,54 @@ class RetargetPlanningTests(unittest.TestCase):
 
     def test_a_merged_parent_relabels_rebase_as_retarget(self):
         got = self._actions([entry(11, base="feat/parent", parent_state="MERGED",
-                                   parent_pr=10)])
+                                   parent_pr=10, retarget_to="main")])
         self.assertIn(("retarget", 11), got)
         self.assertNotIn(("rebase", 11), got)
 
-    def test_a_child_already_on_the_default_branch_gets_a_plain_rebase(self):
-        """GitHub (or a stack-guard workflow) already moved the base; the
-        title still names the merged parent, but a retarget would be a no-op
-        that loops every sweep without reaching the guarded merge."""
-        got = self._actions([entry(11, base="main", title="x (stacked on #10)",
-                                   parent_state="MERGED", parent_pr=10)])
-        self.assertIn(("rebase", 11), got)
-        self.assertNotIn(("retarget", 11), got)
+    def test_a_child_already_on_its_target_gets_a_plain_rebase(self):
+        """The base is already where the walk ends -- the default branch
+        (GitHub or a stack-guard workflow moved it) or a still-open
+        grandparent's branch -- so a retarget would be a no-op that loops
+        every sweep. An unresolved walk (None) never moves the base either."""
+        got = self._actions([
+            entry(11, base="main", title="x (stacked on #10)",
+                  parent_state="MERGED", parent_pr=10, retarget_to="main"),
+            entry(12, base="feat/grand", parent_state="MERGED", parent_pr=10,
+                  retarget_to="feat/grand"),
+            entry(13, base="feat/parent", parent_state="MERGED", parent_pr=10,
+                  retarget_to=None)])
+        self.assertEqual(got, {("rebase", 11), ("rebase", 12), ("rebase", 13)})
+
+    def test_retarget_goes_to_the_nearest_open_ancestor(self):
+        """A parent that merged into a still-open grandparent's branch: the
+        child moves there, never to main."""
+        rows = {"open feat/parent": [], "open feat/grand": [
+                    {"number": 9, "isCrossRepository": False}],
+                "merged feat/parent": [{"number": 10, "baseRefName": "feat/grand",
+                                        "isCrossRepository": False}]}
+
+        def fake(gh_bin, args, attempts=None):
+            if args[:1] == ["api"]:
+                return {"default_branch": "main"}
+            return rows.get("%s %s" % (args[args.index("--state") + 1],
+                                       args[args.index("--head") + 1]))
+
+        with mock.patch.object(bc, "gh_json", side_effect=fake):
+            self.assertEqual(bc.resolve_retarget_to("gh", "o", "r", "feat/parent", {}),
+                             "feat/grand")
+            # a fork's same-named branch is not this repo's open ancestor
+            rows["open feat/grand"] = [{"number": 9, "isCrossRepository": True}]
+            rows["merged feat/grand"] = [{"number": 9, "baseRefName": "main",
+                                          "isCrossRepository": False}]
+            self.assertEqual(bc.resolve_retarget_to("gh", "o", "r", "feat/parent", {}),
+                             "main")
+            rows["merged feat/grand"] = None            # unreadable -> stay put
+            self.assertIsNone(bc.resolve_retarget_to("gh", "o", "r", "feat/parent", {}))
+        acts, _ = bc.build_actions([entry(11, base="feat/parent", parent_state="MERGED",
+                                          parent_pr=10, retarget_to="feat/grand")],
+                                   NOW, "no:test")
+        self.assertEqual([(a["type"], a.get("retarget_to")) for a in acts],
+                         [("retarget", "feat/grand")])
 
     def test_an_open_or_unknown_parent_keeps_the_plain_rebase(self):
         got = self._actions([entry(11, parent_state="OPEN", parent_pr=10),
@@ -360,7 +397,7 @@ class RetargetPlanningTests(unittest.TestCase):
             json.dump({"fix_attempts": {"acme-api#11": {
                 "count": 2, "last": "semantic conflict", "head": "a" * 40}}}, fh)
         got = self._actions([entry(11, base="feat/parent", parent_state="MERGED",
-                                   parent_pr=10)])
+                                   parent_pr=10, retarget_to="main")])
         self.assertFalse(got)
 
 
@@ -407,10 +444,10 @@ class RetargetRungDocContractTests(unittest.TestCase):
         text = self._ladder_text()
         self.assertIn("babysit_classify.py retarget-plan", text)
         self.assertIn("merge-base --is-ancestor", text)
-        self.assertIn("origin/<default>...HEAD", text)
+        self.assertIn("origin/<retarget_to>...HEAD", text)
         self.assertIn("never two-dot", text)
         self.assertIn("No cleverness on overlap", text)
-        self.assertIn("gh -R <owner>/<repo> pr edit <pr> --base <default>", text)
+        self.assertIn("gh -R <owner>/<repo> pr edit <pr> --base <retarget_to>", text)
         self.assertIn("No merge, no push, no conflict resolution", text)
         self.assertIn("couldn't find remote ref", text)
 

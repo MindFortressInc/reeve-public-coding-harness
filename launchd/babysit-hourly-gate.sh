@@ -54,10 +54,18 @@ if [ -f "$HEARTBEAT" ]; then
     echo "$(date '+%F %T %z') [babysit] SKIP: interactive babysit alive (heartbeat age ${age}s < ${STALE_S}s)" >>"$LOG"
     exit 0
   fi
-  echo "$(date '+%F %T %z') [babysit] heartbeat stale (age ${age}s >= ${STALE_S}s) -> running backup" >>"$LOG"
+  run_reason="heartbeat stale (age ${age}s >= ${STALE_S}s) -> running backup"
 else
-  echo "$(date '+%F %T %z') [babysit] no heartbeat -> running backup" >>"$LOG"
+  run_reason="no heartbeat -> running backup"
 fi
+
+# The backup would run: first check the API is reachable at all. Exactly 75
+# means offline, and the hook has already logged `skip: offline`: no `running
+# backup` line, no sweep, no reap trap, no heartbeat stamp. An older hook (2)
+# or a missing one (127) runs the backup as before.
+"$HOME/.claude/hooks/babysit-fire-log.sh" preflight
+[ $? -eq 75 ] && exit 0
+echo "$(date '+%F %T %z') [babysit] $run_reason" >>"$LOG"
 
 export HEADLESS_BABYSIT=1
 

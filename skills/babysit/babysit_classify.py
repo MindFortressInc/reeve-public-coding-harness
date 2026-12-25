@@ -133,11 +133,71 @@ REVIEW_DONE_ACKS = ["review finished", "does not re-review already reviewed comm
 # no inline comment exists for them -- they sit in the body's "Outside diff
 # range" / "Duplicate comments" sections. Ignoring the body read such a PR as
 # reviewed-and-clean and shipped it as a merge-ready green with unaddressed
-# findings in it.
-BODY_ACTIONABLE_RE = re.compile(r"actionable comments posted:\s*(\d+)")
+# findings in it. CodeRabbit spells the count three ways: "Actionable comments
+# posted: N", "**Actionable comments posted (N)**" and "**N actionable comments
+# inline**". The newer two are anchored to a line start so a finding quoting
+# one is not read as one. Read it through body_actionable_count.
+BODY_ACTIONABLE_RE = re.compile(
+    r"actionable comments posted:\s*(\d+)"
+    r"|^\*\*actionable comments posted \((\d+)\)"
+    r"|^\*\*(\d+) actionable comments? inline\b", re.M)
 # Review-body sections whose findings live ONLY in the body -- never as an
-# inline comment -- so no inline root can account for them.
-BODY_ONLY_SECTION_RE = re.compile(r"(?:outside diff range|duplicate) comments \((\d+)\)")
+# inline comment -- so no inline root can account for them. The colon and
+# "###" forms are CodeRabbit's newer spellings.
+BODY_ONLY_SECTION_RE = re.compile(
+    r"(?:outside diff range|duplicate) comments(?: \((\d+)\)|: (\d+)</summary>)"
+    r"|^### (?:outside the diff|additional findings) \((\d+)\)", re.M)
+# The layout with no count: a bare "## Actionable comments" over one list per
+# severity, each titled by a badge image and a number. A listed finding that
+# was placed inline carries an `actionable-inline:` marker; one with no marker
+# is written out in the body and exists nowhere else.
+SEVERITY_LISTS_RE = re.compile(r"^## actionable comments\s*$", re.M)
+SEVERITY_LIST_COUNT_RE = re.compile(
+    r'alt="([^"]*)"[^<]*></picture></sub>\s*(\d+)\s*</summary>')
+SEVERITY_LIST_TITLE = "<summary><sub>"
+INLINE_FINDING_MARKER = "<!-- actionable-inline:"
+
+
+def _severity_list_counts(body_lower):
+    """(placed inline, body only) for the severity-list layout, else (0, 0).
+
+    Each list is counted on its own, so a marked nitpick never cancels an
+    unmarked finding in another list. Nitpick lists add no body-only
+    findings, as "Nitpick comments (N)" never did. If any list is unreadable,
+    or holds more markers than its count, that counts as one body-only
+    finding: only a push may clear it, never a resolved thread."""
+    if not SEVERITY_LISTS_RE.search(body_lower):
+        return 0, 0
+    inline = body_lower.count(INLINE_FINDING_MARKER)
+    body_only = 0
+    sections = body_lower.split(SEVERITY_LIST_TITLE)[1:]
+    for section in sections:
+        m = SEVERITY_LIST_COUNT_RE.search(section)
+        marked = section.count(INLINE_FINDING_MARKER)
+        if not m or int(m.group(2)) < marked:
+            return inline, 1
+        if m.group(1) != "nitpick":
+            body_only += int(m.group(2)) - marked
+    return inline, (body_only if sections else 1)
+
+
+def body_actionable_count(body_lower):
+    """How many findings a review body says it posted INLINE; 0 when it says
+    none or carries no count. Body-only findings are body_only_findings'."""
+    m = BODY_ACTIONABLE_RE.search(body_lower)
+    if m:
+        return int(m.group(m.lastindex))
+    return _severity_list_counts(body_lower)[0]
+
+
+def body_only_findings(body_lower):
+    """How many findings a review body carries in its body-only sections
+    (outside-diff, duplicate, additional), with or without an actionable
+    header: CodeRabbit omits the header when these are all it found."""
+    return (sum(int(n) for groups in BODY_ONLY_SECTION_RE.findall(body_lower)
+                for n in groups if n)
+            + _severity_list_counts(body_lower)[1])
+
 # A root inline CR comment must carry the structural markers of a genuine
 # finding to count as actionable. Counting a root purely by PRESENCE + TIMING
 # (never reading its body) flagged HAS_ACTIONABLE on CodeRabbit's own
@@ -150,7 +210,11 @@ GENUINE_FINDING_RE = re.compile(
     r"_(?:🔴\s*critical|🟠\s*major|🟡\s*minor|🔵\s*trivial|"
     r"🛠️?\s*refactor suggestion|⚠️?\s*potential issue|"
     r"💡\s*verification agent|🧹\s*nitpick)_"          # CR's severity/category tags
-    r"|prompt for (?:all review comments with )?ai agents?",  # the AI-prompt block
+    r"|prompt for (?:all review comments with )?ai agents?"   # the AI-prompt block
+    # The newer inline layout: a badge image plus a bold severity word, and
+    # the prompt block inside its own marker.
+    r"|>\s*(?:critical|major|minor|trivial|nitpick)\*\*\s*·"
+    r"|<!-- ai-agent-prompt:start -->",
     re.I)
 # CodeRabbit's in-thread SELF-WITHDRAWAL of one of its own findings. Two text
 # detectors, because the marker alone has already failed in the field: CR
@@ -176,13 +240,12 @@ def _is_genuine_cr_finding(body):
     body = body or ""
     if GENUINE_FINDING_RE.search(body):
         return True
-    m = BODY_ACTIONABLE_RE.search(body.lower())
-    return bool(m and int(m.group(1)) > 0)
+    return body_actionable_count(body.lower()) > 0
 
 
 def _body_has_unplaced_findings(review, body_lower, n, cr_inline):
-    """True when a review body's "Actionable comments posted: N" covers a
-    finding that no inline root comment attached to that review accounts for.
+    """True when a review body's inline count N (body_actionable_count) covers
+    a finding that no inline root comment attached to that review accounts for.
 
     Measured over ~250 CodeRabbit reviews: N equals the review's inline ROOT
     comments (`pull_request_review_id`) in the large majority, N exceeds them
@@ -195,17 +258,25 @@ def _body_has_unplaced_findings(review, body_lower, n, cr_inline):
     Every uncertain direction keeps the body actionable: a review with no id,
     roots missing from the first-page inline fetch (N > placed), a root without
     the genuine-finding markers (not counted as placed), or any body-only
-    section."""
+    section.
+
+    A nitpick root is placed only where N is the severity lists' marker
+    count, which includes nitpicks; a header's N leaves them out, so a
+    nitpick root there must not stand in for an unplaced finding. A root's
+    first tag is its own; a tag later in its prose is quoted."""
     rid = review.get("id")
+    header = BODY_ACTIONABLE_RE.search(body_lower)
     placed = 0
     if rid is not None:
         placed = sum(1 for c in cr_inline
                      if not c.get("in_reply_to_id")
                      and c.get("pull_request_review_id") == rid
-                     and _is_genuine_cr_finding(c.get("body")))
+                     and _is_genuine_cr_finding(c.get("body"))
+                     and not (header and "nitpick" in (GENUINE_FINDING_RE.search(
+                         c.get("body") or "") or [""])[0].lower()))
     if n > placed:
         return True
-    return any(int(k) > 0 for k in BODY_ONLY_SECTION_RE.findall(body_lower))
+    return body_only_findings(body_lower) > 0
 
 # ---- CR-CLI harvest comments (the local-review channel) --------------------
 # The header babysit writes when it posts a CR-CLI harvest. Authored by the
@@ -685,6 +756,19 @@ def gh_json(gh_bin, args, attempts=GH_ATTEMPTS):
         return None
 
 
+def gh_json_all(gh_bin, endpoint, attempts=GH_ATTEMPTS):
+    """Every item of a paged list endpoint, in the order GitHub serves it.
+
+    `issues/{n}/comments` ignores `sort`/`direction` and serves the oldest 100
+    first, so the newest comments are on the last page. `--paginate --slurp`
+    prints one array per page; flatten them. None (FETCH_FAIL) if any page
+    fails or the shape is not a list of lists."""
+    data = gh_json(gh_bin, ["api", endpoint, "--paginate", "--slurp"], attempts)
+    if isinstance(data, list) and all(isinstance(page, list) for page in data):
+        return [item for page in data for item in page]
+    return None
+
+
 def is_cr(obj):
     """Exact-login match against CR_BOT_LOGINS -- see there for why a
     substring match let any account manufacture review state."""
@@ -947,9 +1031,9 @@ def classify_pr(gh_bin, pr, now, review_recs=None, waived_findings=None):
     mss = view.get("mergeStateStatus")
     scr = view.get("statusCheckRollup") or []
 
-    reviews = gh_json(gh_bin, ["api", f"repos/{owner}/{repo}/pulls/{num}/reviews?per_page=100"])
-    inline = gh_json(gh_bin, ["api", f"repos/{owner}/{repo}/pulls/{num}/comments?per_page=100&sort=created&direction=desc"])
-    issues = gh_json(gh_bin, ["api", f"repos/{owner}/{repo}/issues/{num}/comments?per_page=100&sort=created&direction=desc"])
+    reviews = gh_json_all(gh_bin, f"repos/{owner}/{repo}/pulls/{num}/reviews?per_page=100")
+    inline = gh_json_all(gh_bin, f"repos/{owner}/{repo}/pulls/{num}/comments?per_page=100")
+    issues = gh_json_all(gh_bin, f"repos/{owner}/{repo}/issues/{num}/comments?per_page=100")
     # empty-after-retries on ANY CR-data fetch -> FETCH_FAIL, never NO_CR/green.
     if reviews is None or inline is None or issues is None:
         e = _fetch_fail(repo, pr)
@@ -1028,10 +1112,11 @@ def classify_pr(gh_bin, pr, now, review_recs=None, waived_findings=None):
             actionable = [c for c in actionable
                           if c.get("id") not in resolved_roots]
 
-    # Findings CR could not place inline still count (BODY_ACTIONABLE_RE). Aged
-    # the same way as inline ones: a review OLDER than the last push was
+    # Findings CR could not place inline still count (body_actionable_count).
+    # Aged the same way as inline ones: a review OLDER than the last push was
     # already addressed by that push. And only the findings no inline root
-    # accounts for -- see _body_has_unplaced_findings.
+    # accounts for -- see _body_has_unplaced_findings. A body-only section
+    # counts on its own, header or not.
     body_actionable = []
     if last_push:
         for r in cr_reviews:
@@ -1039,9 +1124,9 @@ def classify_pr(gh_bin, pr, now, review_recs=None, waived_findings=None):
             if not (t and t > last_push):
                 continue
             rbody = (r.get("body") or "").lower()
-            m = BODY_ACTIONABLE_RE.search(rbody)
-            if m and int(m.group(1)) > 0 and _body_has_unplaced_findings(
-                    r, rbody, int(m.group(1)), cr_inline):
+            n = body_actionable_count(rbody)
+            if (n > 0 and _body_has_unplaced_findings(r, rbody, n, cr_inline)) \
+                    or body_only_findings(rbody) > 0:
                 body_actionable.append(r)
 
     # last CR activity timestamp (bump rotation + fingerprint).
@@ -1933,24 +2018,21 @@ def build_actions(entries, now, quiet):
     for e in rebase:
         # A parent CONFIRMED merged gets the RETARGET rung instead: same list,
         # same cap, same attempt gate -- only the label changes, so the skill
-        # first proves (retarget-plan) that pointing the child at the default
-        # branch is safe before touching any conflict, and a retarget is never
+        # first proves (retarget-plan) that pointing the child at `retarget_to`
+        # is safe before touching any conflict, and a retarget is never
         # reported as a resolved rebase.
-        # Only while the child still TARGETS something other than a default
-        # branch: once GitHub (or a stack-guard workflow) has already moved
-        # its base, the title marker still names the merged parent, but a
-        # retarget is a no-op and its conflict is an ordinary one -- planning
-        # `retarget` there would loop every sweep without ever reaching the
-        # guarded merge or the attempt cap.
-        if (e.get("parent_state") == "MERGED"
-                and (e.get("base") or "") not in DEFAULT_BRANCHES):
+        # The base moves only to `retarget_to` (resolve_retarget_to), and
+        # only when that differs from it: a child already there would loop
+        # every sweep without reaching the guarded merge or the attempt cap.
+        base, retarget_to = e.get("base") or "", e.get("retarget_to")
+        if e.get("parent_state") == "MERGED" and retarget_to and retarget_to != base:
             actions.append({
                 "type": "retarget", "repo": e["repo"], "pr": e["number"],
                 "owner": e.get("owner"),
-                "why": f"parent PR #{e.get('parent_pr')} merged — retarget to the "
-                       f"default branch if the files do not overlap",
+                "why": f"parent PR #{e.get('parent_pr')} merged — retarget "
+                       f"{base or 'base'} → {retarget_to} if the files do not overlap",
                 "verify_open": True, "mode": "retarget",
-                "parent_pr": e.get("parent_pr"),
+                "parent_pr": e.get("parent_pr"), "retarget_to": retarget_to,
             })
             continue
         actions.append({
@@ -2151,6 +2233,61 @@ def resolve_parent_state(gh_bin, owner, repo, parent_pr, entries_by_number):
     if v is None:
         return None, None
     return v.get("state"), v.get("mergedAt")
+
+
+def _same_repo_prs(rows):
+    """The `gh pr list` rows whose head branch is this repo's own, or None when
+    the read failed or a row lacks the fork bit. `--head` matches the branch
+    NAME only, so a fork PR sharing the name comes back too, and counting one
+    would let anyone who can fork stop the walk on a branch of their choosing."""
+    if not isinstance(rows, list) or not all(
+            isinstance(r, dict) and isinstance(r.get("isCrossRepository"), bool)
+            for r in rows):
+        return None
+    return [r for r in rows if not r["isCrossRepository"]]
+
+
+def resolve_retarget_to(gh_bin, owner, repo, base, default_cache):
+    """The branch a parent-merged child's base should move to, else None.
+
+    Walks up from the child's current base, following a branch whose PR merged
+    to that PR's base. It stops at the repo's real default branch (read once
+    per repo per sweep into `default_cache`), or at the head branch of an OPEN
+    same-repo PR: the nearest ancestor still in flight, so a still-open
+    grandparent's work never lands in the child's diff.
+
+    None means "do not move the base": a read failed, no PR ever had the
+    branch as its head, merged PRs disagree on where it went, or the walk
+    loops or passes 6 branches. Read-only."""
+    nwo = f"{owner}/{repo}"
+    if (owner, repo) not in default_cache:
+        default_cache[(owner, repo)] = (gh_json(gh_bin, ["api", f"repos/{nwo}"])
+                                        or {}).get("default_branch") or None
+    default = default_cache[(owner, repo)]
+    b, seen = base or "", set()
+    for _ in range(6):
+        if not b or b in seen:
+            return None
+        if b == default:
+            return b
+        seen.add(b)
+        opened = _same_repo_prs(gh_json(gh_bin, [
+            "-R", nwo, "pr", "list", "--head", b, "--state", "open",
+            "--json", "number,isCrossRepository"]))
+        if opened is None:
+            return None
+        if opened:
+            return b
+        merged = _same_repo_prs(gh_json(gh_bin, [
+            "-R", nwo, "pr", "list", "--head", b, "--state", "merged",
+            "--json", "number,baseRefName,isCrossRepository"]))
+        if merged is None:
+            return None
+        bases = {r.get("baseRefName") for r in merged}
+        if len(bases) != 1 or not all(isinstance(x, str) and x for x in bases):
+            return None
+        b = bases.pop()
+    return None
 
 
 # ============================================================================
@@ -2391,6 +2528,7 @@ def sweep(repos_filter, state_path, gh_bin, owner=OWNER_DEFAULT):
             entries_by_branch[(e["repo"], e["branch"])] = e["number"]
         entries_by_number.setdefault(e["repo"], set()).add(e["number"])
     owner_by_repo = {p["_repo"]: p["_owner"] for p in survivors}
+    default_branches = {}  # resolve_retarget_to's per-sweep cache
     for e in entries:
         parent_pr = resolve_parent_pr(e, entries_by_branch)
         e["parent_pr"] = parent_pr
@@ -2399,6 +2537,11 @@ def sweep(repos_filter, state_path, gh_bin, owner=OWNER_DEFAULT):
             e["parent_state"], _merged_at = resolve_parent_state(
                 gh_bin, owner_by_repo.get(e["repo"], owner), e["repo"],
                 parent_pr, entries_by_number)
+        # Where a parent-merged child's base belongs; build_actions moves the
+        # base only when this is set and differs from it.
+        e["retarget_to"] = (resolve_retarget_to(
+            gh_bin, owner_by_repo.get(e["repo"], owner), e["repo"], e.get("base"),
+            default_branches) if e["parent_state"] == "MERGED" else None)
 
     quiet = is_owner_quiet(now)
     actions, bumped = build_actions(entries, now, quiet)
@@ -2410,6 +2553,14 @@ def sweep(repos_filter, state_path, gh_bin, owner=OWNER_DEFAULT):
 
     prev = load_state(state_path)
     decision, streak, pending_count = decide(entries, prev, bumped, fingerprint, now)
+    # Discovery answered but not one PR could be read: every list is empty
+    # for want of data, not of work. Carry an `error` like a failed discovery
+    # and never stall on it -- an all-FETCH_FAIL fingerprint is an outage.
+    unread = sum(1 for e in entries if e["state"] == "FETCH_FAIL")
+    error = ("per_pr_fetch_fail: %d/%d" % (unread, unread)
+             if unread and unread == len(entries) else None)
+    if error:
+        decision, streak = "PROGRESSING", 0
 
     # TELEMETRY DEDUP for `ruled_via_pr_comment`. It is recomputed from the
     # FULL comment history every sweep, so every historical ruling was
@@ -2451,7 +2602,7 @@ def sweep(repos_filter, state_path, gh_bin, owner=OWNER_DEFAULT):
             "last": fa.get("last", ""), "guard_exit": fa.get("guard_exit", ""),
         })
 
-    return {
+    report = {
         "prs": entries,
         "greens": greens,
         "actions": actions,
@@ -2485,6 +2636,9 @@ def sweep(repos_filter, state_path, gh_bin, owner=OWNER_DEFAULT):
         "fingerprint": fingerprint,
         "streak": streak,
     }
+    if error:
+        report["error"] = error
+    return report
 
 
 def main(argv=None):

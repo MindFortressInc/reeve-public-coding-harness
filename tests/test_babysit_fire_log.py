@@ -27,7 +27,7 @@ import unittest
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import HookSandbox, REAL_HOOKS
+from harness import HookSandbox, REAL_HOOKS, REPO_ROOT
 
 FIRE_LOG_HOOK = os.path.join(REAL_HOOKS, "babysit-fire-log.sh")
 
@@ -519,6 +519,111 @@ class LauncherWiringTest(unittest.TestCase):
         self.assertIn("trap 'on_signal; exit 143' TERM", body)
         self.assertIn("trap 'on_signal; exit 130' INT", body)
         self.assertIn("lock NOT reaped", body)
+
+
+# Each call pops the first "<rc> <time_connect>" line of $CURL_SEQ and plays
+# it; the last line repeats once the sequence runs out. No network is touched.
+STUB_CURL = """#!/bin/sh
+printf '%s\\n' "$@" >> "$CURL_SEQ.args"
+line=$(head -n 1 "$CURL_SEQ")
+if [ "$(wc -l < "$CURL_SEQ")" -gt 1 ]; then tail -n +2 "$CURL_SEQ" > "$CURL_SEQ.t" && mv "$CURL_SEQ.t" "$CURL_SEQ"; fi
+set -- $line
+printf '%s' "$2"
+exit "$1"
+"""
+OFFLINE = 75
+
+
+class PreflightTest(unittest.TestCase):
+    """`preflight` exits 75 only when the API host never connected on two
+    probes; anything else -- including doubt -- launches the sweep."""
+
+    def setUp(self):
+        self.sbx = HookSandbox()
+        self.addCleanup(self.sbx.close)
+        self.log = os.path.join(self.sbx.claude, "logs", "headless-babysit.log")
+        self.seq = os.path.join(self.sbx.dir, "curl-seq")
+        self.sbx.add_shim("curl", STUB_CURL)
+
+    def preflight(self, *results):
+        with open(self.seq, "w") as fh:
+            fh.write("\n".join(results) + "\n")
+        env = self.sbx.env({"CURL_SEQ": self.seq, "BABYSIT_PREFLIGHT_GAP_S": "0"},
+                           shim_path=True)
+        env.pop("BABYSIT_LOG", None)
+        if os.path.exists(self.log):
+            os.unlink(self.log)
+        return subprocess.run(["bash", FIRE_LOG_HOOK, "preflight"],
+                              capture_output=True, text=True, env=env, timeout=30)
+
+    def test_probes_the_gateway_claude_code_uses(self):
+        """With ANTHROPIC_BASE_URL set, probing the public host instead would
+        skip every sweep on a network that only reaches the gateway."""
+        with open(self.seq, "w") as fh:
+            fh.write("0 0.010000\n")
+        env = self.sbx.env({"CURL_SEQ": self.seq, "BABYSIT_PREFLIGHT_GAP_S": "0",
+                            "ANTHROPIC_BASE_URL": "https://gateway.example.invalid/"},
+                           shim_path=True)
+        r = subprocess.run(["bash", FIRE_LOG_HOOK, "preflight"],
+                           capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(self.seq + ".args") as fh:
+            self.assertIn("https://gateway.example.invalid/", fh.read().split())
+
+    def test_offline_only_when_two_probes_never_connect(self):
+        for rc in ("6", "7", "28"):
+            r = self.preflight("%s 0.000000" % rc)
+            self.assertEqual(r.returncode, OFFLINE, r.stdout + r.stderr)
+            with open(self.log) as fh:
+                self.assertRegex(fh.read(), r"^=== .* \[babysit\] skip: offline\n$")
+        for seq in (("0 0.042",), ("28 0.731",), ("35 0.000000",),
+                    ("6 0.000000", "0 0.050")):
+            r = self.preflight(*seq)
+            self.assertEqual(r.returncode, 0, (seq, r.stdout + r.stderr))
+            self.assertFalse(os.path.exists(self.log), seq)
+
+
+@unittest.skipUnless(os.path.exists("/bin/zsh"), "zsh not installed")
+class GatePreflightTest(unittest.TestCase):
+    """The hourly gate probes only once the backup would run, and an offline
+    probe skips the backup without a `running backup` line."""
+
+    def setUp(self):
+        self.sbx = HookSandbox()
+        self.addCleanup(self.sbx.close)
+        self.ran = os.path.join(self.sbx.dir, "backstop-ran")
+        launchd = os.path.join(self.sbx.claude, "launchd")
+        os.makedirs(launchd)
+        with open(os.path.join(launchd, "headless-skill.sh"), "w") as fh:
+            fh.write('#!/bin/zsh\necho ran > "%s"\n' % self.ran)
+        for name, body in (("babysit-lock.sh", "echo UNLOCKED\n"),
+                           ("babysit-fire-log.sh", None)):
+            path = os.path.join(self.sbx.hooks, name)
+            if os.path.lexists(path):
+                os.unlink(path)   # never write through a symlink to the real hook
+            with open(path, "w") as fh:
+                fh.write("#!/bin/sh\n" + (body or
+                         '[ "$1" = preflight ] && exit "$PREFLIGHT_RC"\n'
+                         '[ "$1" = verdict ] && echo OK\nexit 0\n'))
+            os.chmod(path, 0o755)
+
+    def test_offline_skips_the_backup_and_any_other_exit_runs_it(self):
+        log = os.path.join(self.sbx.claude, "logs", "headless-babysit.log")
+        for rc, runs in ((OFFLINE, False), (0, True), (2, True)):
+            for f in (self.ran, log):
+                if os.path.exists(f):
+                    os.unlink(f)
+            env = self.sbx.env({"PREFLIGHT_RC": str(rc)})
+            for k in ("BABYSIT_LOG", "BABYSIT_LAUNCH_ID", "HEADLESS_BABYSIT"):
+                env.pop(k, None)
+            r = subprocess.run(["/bin/zsh", os.path.join(REPO_ROOT, "launchd",
+                                                         "babysit-hourly-gate.sh"),
+                                "babysit", "60", "/babysit-prs no-loop"],
+                               capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(os.path.exists(self.ran), runs, rc)
+            text = open(log).read() if os.path.exists(log) else ""
+            self.assertEqual("running backup" in text, runs, text)
 
 
 if __name__ == "__main__":

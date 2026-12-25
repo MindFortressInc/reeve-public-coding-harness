@@ -24,6 +24,8 @@ test_dead_holder_is_reaped_and_pr_becomes_selectable
     (holder confirmed dead) without waiting out the TTL, and the PR must
     become selectable again in the SAME call that discovers it.
 """
+import contextlib
+import io
 import json
 import os
 import shlex
@@ -47,6 +49,7 @@ from worktree_lease import (  # noqa: E402
     WorktreeLease,
     is_leased,
     filter_leased,
+    list_leases,
     reap_stale,
 )
 
@@ -213,6 +216,25 @@ class WorktreeLeaseInterleavingTests(unittest.TestCase):
         finally:
             lease.release()
 
+    def test_status_reports_held_for_alongside_heartbeat_age(self):
+        # A keepalive keeps heartbeat_age tiny while the hold ages for hours;
+        # status must show both from one clock reading.
+        now = 1_000_000.0
+        base = {"host": socket.gethostname(), "pid": os.getpid(), "owner": "w1",
+                "heartbeat": now - 7}
+        for key, extra in (("held", {"started": now - 5000}), ("nostart", {})):
+            with open(os.path.join(self.tmp, "babysit-worktree-lease.%s.json" % key), "w") as f:
+                json.dump(dict(base, key=key, **extra), f)
+        out = io.StringIO()
+        with mock.patch.object(worktree_lease, "_now", return_value=now), \
+                contextlib.redirect_stdout(out):
+            rc = worktree_lease.main(["status", "--lease-dir", self.tmp,
+                                      "--ttl", "300", "--max-age", "7200"])
+        self.assertEqual(rc, 0)
+        lines = {ln.split()[0]: ln for ln in out.getvalue().splitlines()}
+        self.assertIn("heartbeat_age=7s held_for=5000s", lines["held"])
+        self.assertIn("heartbeat_age=7s held_for=-", lines["nostart"])
+
 
 class StaleReapRaceTests(unittest.TestCase):
     """Two reapers can read the SAME stale record. The first unlinks it and
@@ -290,6 +312,20 @@ class StaleReapRaceTests(unittest.TestCase):
         self.assertTrue(taker.acquire())
         self.assertEqual(self._owner_on_disk(), "taker")
 
+    def test_a_non_object_lease_file_reads_as_unleased_and_is_reclaimable(self):
+        """Valid JSON that is not an object used to reach record.get() and
+        raise AttributeError in every caller."""
+        for payload in ("text", 3, [1], [], None):
+            with self.subTest(payload=payload):
+                with open(self.path, "w") as f:
+                    json.dump(payload, f)
+                self.assertEqual(is_leased(self.key, lease_dir=self.tmp, ttl=300), (False, None))
+                self.assertEqual(list_leases(lease_dir=self.tmp, ttl=300), [])
+                taker = WorktreeLease(self.key, lease_dir=self.tmp, owner="taker", ttl=300)
+                self.assertTrue(taker.acquire())
+                self.assertEqual(self._owner_on_disk(), "taker")
+                os.unlink(self.path)
+
 
 class HeartbeatDaemonReleaseTests(unittest.TestCase):
     """A CLI `release` that lands between the heartbeat daemon's _read and its
@@ -330,6 +366,29 @@ class HeartbeatDaemonReleaseTests(unittest.TestCase):
                          "heartbeat daemon still running after release")
         time.sleep(1.5)  # > one heartbeat interval
         self.assertFalse(os.path.exists(path), "lease resurrected after release")
+
+    def test_a_reaped_lease_is_not_written_back_over_the_next_holder(self):
+        """MAX_AGE reaps a lease whose watched pid is alive, so its daemon is
+        still heartbeating. A daemon that read the record before the reap
+        used to os.replace it straight back over the next holder's lease."""
+        clobbered = []
+        for i in range(20):
+            key = "acme-api-reap-%d" % i
+            old = WorktreeLease(key, lease_dir=self.tmp, owner="old", heartbeat_interval=0)
+            self.assertTrue(old.acquire(watch_pid=self.watch.pid))
+            self.addCleanup(_kill_if_heartbeat_daemon, old._daemon_pid, key)
+            time.sleep(0.06)
+            self.assertEqual(is_leased(key, lease_dir=self.tmp, max_age=0.05), (False, None))
+            new = WorktreeLease(key, lease_dir=self.tmp, owner="new", max_age=0,
+                                heartbeat_interval=60)
+            self.assertTrue(new.acquire(watch_pid=self.watch.pid))
+            self.addCleanup(_kill_if_heartbeat_daemon, new._daemon_pid, key)
+            time.sleep(0.05)
+            if (worktree_lease._read(new.path) or {}).get("owner") != "new":
+                clobbered.append(i)
+            new.release()
+            _kill_if_heartbeat_daemon(old._daemon_pid, key)
+        self.assertEqual(clobbered, [], "old daemon wrote a reaped lease back")
 
     def test_release_never_signals_a_pid_that_is_not_a_heartbeat_daemon(self):
         key = "acme-api-8081"
@@ -393,6 +452,27 @@ class CliReleaseOwnerDerivationTests(unittest.TestCase):
         )
         return proc.returncode, proc.stdout.strip()
 
+    def test_release_leaves_a_lease_taken_over_meanwhile(self):
+        """The owner is checked before the daemon is stopped: a lease reaped
+        and re-acquired in that window is someone else's, never unlinked."""
+        key = "acme-api-9"
+        path = worktree_lease._lease_path(key, self.tmp)
+        now = time.time()
+        old = {"key": key, "owner": "old", "host": socket.gethostname(), "pid": 1,
+               "started": now, "heartbeat": now, "daemon_pid": None}
+        worktree_lease._write_atomic(path, old)
+
+        def take_over(pid, k):
+            worktree_lease._write_atomic(path, dict(old, owner="new"))
+
+        with mock.patch.object(worktree_lease, "_stop_heartbeat_daemon",
+                               side_effect=take_over), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = worktree_lease.main(["release", key, "--owner", "old",
+                                      "--lease-dir", self.tmp])
+        self.assertEqual(rc, 3)
+        self.assertEqual(worktree_lease._read(path)["owner"], "new")
+
     def _acquire(self, key, owner=None):
         argv = ["acquire", key, "--lease-dir", self.tmp]
         if owner:
@@ -452,6 +532,23 @@ class CliReleaseOwnerDerivationTests(unittest.TestCase):
 
         self.assertEqual(rc, 0, out)
         self.assertFalse(os.path.exists(self._lease_file(key)), out)
+
+    def test_options_work_after_the_subcommand_and_fail_before_it(self):
+        """A top-level copy of these options let `--ttl 5 is-leased` parse,
+        then the subparser's default None silently replaced the 5."""
+        key = "acme-47"
+        now = time.time()
+        rec = {"owner": "w", "host": socket.gethostname(), "pid": os.getpid(),
+               "key": key, "started": now - 100, "heartbeat": now - 100}
+        for opts, want in ((["--ttl", "300", "--max-age", "0"], 0),
+                           (["--ttl", "50", "--max-age", "0"], 1)):
+            with self.subTest(opts=opts):
+                with open(self._lease_file(key), "w") as f:
+                    json.dump(rec, f)
+                rc, out = self._cli("is-leased", key, "--lease-dir", self.tmp, *opts)
+                self.assertEqual(rc, want, out)
+        rc, _ = self._cli("--ttl", "5", "is-leased", key, "--lease-dir", self.tmp)
+        self.assertEqual(rc, 2)
 
     def test_release_of_an_absent_lease_is_still_a_clean_success(self):
         rc, out = self._cli("release", "never-leased", "--lease-dir", self.tmp)
@@ -549,6 +646,17 @@ class CliDefaultWatchPidTests(unittest.TestCase):
         time.sleep(0.3)
         leased, _ = is_leased(key, lease_dir=self.tmp, ttl=300)
         self.assertFalse(leased, "lease not reapable after its agent died")
+
+
+class LeaseCheckFailsClosedDocTests(unittest.TestCase):
+    def test_the_cli_launch_lease_check_reads_only_unleased_as_free(self):
+        """A helper crash also exits 1, so a check on the exit code alone read
+        a broken lease guard as "unleased" and launched a review into a
+        worktree a fixer held."""
+        with open(os.path.join(REPO_ROOT, "commands", "babysit-prs.md")) as fh:
+            text = fh.read()
+        self.assertIn("FREE only on exit 1 with an `UNLEASED` line", text)
+        self.assertIn("means the lease is UNKNOWN: skip the PR this sweep", text)
 
 
 if __name__ == "__main__":
