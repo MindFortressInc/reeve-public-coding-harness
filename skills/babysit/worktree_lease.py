@@ -125,25 +125,18 @@ def _read(path):
             record = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
-    # Valid JSON that isn't an object ("text", 3, [1], null) is as unusable as
-    # a corrupt file: treat it as no lease so callers never .get() a non-dict.
+    # Valid JSON that isn't an object is as unusable as a corrupt file.
     return record if isinstance(record, dict) else None
 
 
 @contextlib.contextmanager
 def _record_lock(path):
-    """Serialize every check-then-mutate of an EXISTING lease file.
+    """Serialize every check-then-mutate of an EXISTING lease file, so a
+    heartbeat daemon cannot write back a lease a reap or release just removed.
 
-    The heartbeat daemon reads the record, checks the owner, then os.replace()s
-    it. Without a shared lock, a reap (or a release) that removes the file
-    between that check and that replace is undone: the daemon writes the old
-    lease straight back, over whatever a new acquirer has just created. The
-    daemon, refresh, both release paths and the reaper all take this lock.
-
-    It is a sidecar (`<lease>.json.lock`) rather than the lease itself,
-    because the lease's inode changes on every os.replace. It is never
-    unlinked: unlinking a flock file lets two processes lock two different
-    inodes. A missing lease dir holds no lease, so the caller runs unlocked."""
+    A sidecar (`<lease>.json.lock`), because the lease's inode changes on
+    every os.replace; never unlinked, or two processes could lock two inodes.
+    A missing lease dir holds no lease, so the caller runs unlocked."""
     try:
         fd = os.open(path + ".lock", os.O_RDONLY | os.O_CREAT, 0o666)
     except FileNotFoundError:
@@ -227,14 +220,10 @@ def _reap_stale_record(path, seen, ttl=None, max_age=None):
     exclusive, so it never clobbers) and reported "live".
 
     The rename-to-link-back runs under _record_lock, so the owner's heartbeat
-    daemon never observes the gap or writes into it. Residual window: an
-    unlocked reader or acquirer can still find the path absent. A reader
-    there sees "not leased", and a THIRD party that create-exclusives a lease
-    in exactly that window displaces the moved live lease -- the link-back
-    then finds the path taken and leaves the newcomer in place rather than
-    clobbering it. That needs a stale read, a fresh acquire, and a second
-    acquire on one key within microseconds; closing it fully needs
-    _create_exclusive to take the lock too."""
+    daemon never sees the gap. Residual window: an unlocked acquirer that
+    create-exclusives a lease in that gap displaces the moved live lease (the
+    link-back leaves the newcomer in place rather than clobbering it). That
+    needs a stale read and two acquires on one key within microseconds."""
     d = os.path.dirname(path) or "."
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".lease-reap-")
     os.close(fd)
@@ -353,11 +342,8 @@ def _default_watch_pid(max_depth=12):
 def _heartbeat_daemon_loop(key, owner, lease_dir, ttl, heartbeat_interval, watch_pid):
     path = _lease_path(key, lease_dir)
     while _pid_alive(watch_pid):
-        # The owner check and the write share one _record_lock hold. Checked
-        # first and written after, a reap that removed the file in between
-        # had the old lease written straight back over a new acquirer's. The
-        # lock also hides a reaper's move-aside-and-link-back gap
-        # (_reap_stale_record), so an absent file here is a real release.
+        # The owner check and the write share one _record_lock hold, which
+        # also hides a reaper's move-aside gap: an absent file is a release.
         with _record_lock(path):
             record = _read(path)
             if not record or record.get("owner") != owner:
@@ -632,11 +618,9 @@ def reap_stale(lease_dir=None, ttl=None, max_age=None):
 
 # ---------------------------------------------------------------- CLI ----
 def main(argv=None):
-    # --lease-dir/--ttl/--max-age go AFTER the subcommand
-    # (e.g. `acquire <key> --lease-dir ...`), so they live on each subparser
-    # via `parents=[common]`. They are NOT on the top-level parser: there the
-    # subparser's default None silently overwrote a pre-subcommand value, so
-    # an option placed before the subcommand fails (exit 2) instead.
+    # --lease-dir/--ttl/--max-age go AFTER the subcommand, so they live on
+    # each subparser only. On the top-level parser the subparser's default
+    # None would silently overwrite a value given before the subcommand.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--lease-dir", default=None)
     common.add_argument("--ttl", type=int, default=None)
@@ -742,8 +726,7 @@ def main(argv=None):
         # first (verified by command line, never a bare pid), then unlink.
         if record.get("host") == socket.gethostname():
             _stop_heartbeat_daemon(record.get("daemon_pid"), args.key)
-        # Same lock as the daemon, so one that was not stopped (another host,
-        # a pid the record did not name) cannot write back what this deletes.
+        # Same lock as the daemon, so one not stopped cannot write it back.
         with _record_lock(path):
             try:
                 os.unlink(path)

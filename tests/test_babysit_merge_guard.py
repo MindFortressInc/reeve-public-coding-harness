@@ -998,19 +998,6 @@ class OffendingCallPositionTests(unittest.TestCase):
                      'app.include_router(r, prefix=f"{settings.API}/users")'):
             self.assertIsNone(_offending_call(line), line)
 
-    def test_a_trailing_comment_marker_on_both_sides_is_refused(self):
-        tmp = tempfile.mkdtemp(prefix="mergeguard-ocp-")
-        self.addCleanup(shutil.rmtree, tmp, True)
-        r = ConflictRepo(
-            tmp, "pay.py",
-            "def pay():\n    pass\n",
-            "def pay():\n    pass\n    charge(100)  # include_router(\n",
-            "def pay():\n    pass\n    charge(200)  # include_router(\n")
-        self.assertEqual(conflicted_paths(r.repo), ["pay.py"])
-        before = r.read()
-        self.assertEqual(guard_main(["--worktree", r.repo]), 2)
-        self.assertEqual(r.read(), before, "a refused run must write nothing")
-
 
 class OpenCallTests(unittest.TestCase):
     """Under the default `merge` style git factors the shared

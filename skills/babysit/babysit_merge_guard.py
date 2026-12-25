@@ -54,13 +54,11 @@ TWO INDEPENDENT LAYERS, because either alone has a known hole:
   parents and flag only what is new in the merge, so a pattern already present
   in either parent is never blamed on the strip.
 
-OPEN CALLS are judged on the ON-DISK file, because that is what
-`union_strip` rewrites and its hunks are not the re-derivation's: under the
-default `merge` style git factors lines both sides share out of a hunk, so two
-multi-line `app.include_router(` calls leave a hunk holding only `billing,` vs
-`reports,` -- arguments, inside a call opened by the shared prefix. Stripping
-that emits ONE call with both routers positional. `check_open_calls` refuses
-any hunk whose preceding code leaves a call or subscript open.
+OPEN CALLS are judged on the ON-DISK file, which is what `union_strip`
+rewrites: git factors lines both sides share out of a hunk, so two multi-line
+`app.include_router(` calls can leave a hunk of bare arguments, and stripping
+it emits ONE call with both. `check_open_calls` refuses any hunk whose
+preceding code leaves a call or subscript open.
 
 GENERATED FILES bypass both layers: a path in GENERATED_FILES is
 resolved by rerunning its generator over the merged tree, after every other
@@ -286,19 +284,12 @@ def _runs_a_call(literal):
 
 def _code_tokens(s):
     """One line's code as token strings: comments dropped, each string literal
-    (f/t-strings included, with whatever sits in their braces) one opaque
-    `_STR`. A `#` inside a string is therefore not a comment boundary.
+    (f/t-strings included) one opaque `_STR`.
 
-    An f/t-string whose braces make a call returns None ("not exempt"), since
-    that call runs: `__all__ = (f"{charge(1)}",)` is not an export list. Before
-    3.12 an f-string is one STRING token, so its text is parsed the same way.
-
-    A line that only OPENS a bracket -- `app.include_router(`, the first line
-    of a multi-line call -- hits EOF mid-statement; the tokens produced before
-    that are kept, unless EOF fell inside an f/t-string, whose braces were
-    never checked. Any other tokenize failure returns None, which the caller
-    reads as "not exempt", and so does a line that is not valid UTF-8 (a lone
-    surrogate), which only the 3.12+ tokenizer rejects on its own.
+    None means "not exempt": an f/t-string whose braces make a call (that call
+    runs), a tokenize failure, or a line that is not valid UTF-8. A line that
+    only opens a bracket (`app.include_router(`) hits EOF mid-statement and
+    keeps the tokens before it, unless EOF fell inside an f/t-string.
     """
     out, depth = [], 0
     try:
@@ -336,20 +327,15 @@ _MARKER_TOKENS = [_code_tokens(m) for m in IDEMPOTENT_CALL_MARKERS]
 def _is_idempotent_registration(s):
     """True only when an allowlisted marker is part of the line's callee.
 
-    The callee is the dotted name chain right before the line's first `(`
-    (`Base.metadata.create_all`, `app.include_router`); the marker must be a
-    whole-token run inside it plus that `(`. Nothing may follow the first call
-    group except plain tokens: no `;` anywhere, no second `(` once the group
-    closes. A marker in a trailing comment, in a string literal, as an
-    argument, in a condition or assignment target, or after another statement
-    exempts nothing: a substring match let `charge(1)  # include_router(`
-    keep two billable calls through a union-strip. One assignment shape is
-    allowed: the marker is the whole target and the only `(` is the grouping
-    paren of a literal, as in `__all__ = (` or `__all__ += ("x",)`.
+    The callee is the dotted name chain right before the line's first `(`; the
+    marker must be a whole-token run inside it plus that `(`. No `;` anywhere,
+    no second `(` once that call closes. A marker in a comment, a string, an
+    argument or after another statement exempts nothing. One assignment shape
+    is allowed: the marker is the whole target and the only `(` groups a
+    literal, as in `__all__ = (` or `__all__ += ("x",)`.
 
-    The raw-text match is kept as a precondition, so this only ever narrows
-    it: tokenizing drops whitespace, and on its own would newly exempt
-    `app.include_router (charge(1))`.
+    The raw-text match stays a precondition, so this only ever narrows it
+    (tokens drop whitespace: `app.include_router (charge(1))`).
     """
     if not any(m in s for m in IDEMPOTENT_CALL_MARKERS):
         return False
@@ -559,11 +545,9 @@ def _open_call(prefix):
     inside, or None when it sits inside a container of independent entries.
 
     A `(`/`[` right after an operand (a non-keyword name, a string, or a
-    closing bracket) is a trailer: the lines inside it are arguments of ONE
+    closing bracket) is a call or subscript: its lines belong to ONE
     expression. A list/set/dict display or `import (` holds independent
-    entries, which is the ADD/ADD case union-strip exists for. Any other `(`
-    may only GROUP one expression, so it decides nothing: the walk goes on
-    outward, and `values[(` is still inside the subscript. Raises
+    entries. Any other `(` only groups, so the walk goes on outward. Raises
     TokenError/SyntaxError/ValueError when `prefix` will not tokenize.
     """
     stack, prev = [], None   # (kind, opener line), kind: call|entries|group
@@ -591,8 +575,7 @@ def _open_call(prefix):
                 prev = tok
     except tokenize.TokenError as e:
         # A prefix ending mid-statement or mid-string is the expected case;
-        # the stack built so far is the answer. Anything else is not. 3.12+
-        # words an open triple-quoted f-string differently from a plain one.
+        # the stack built so far is the answer.
         msg = str(e.args[0])
         if "multi-line" not in msg and "triple-quoted" not in msg:
             raise

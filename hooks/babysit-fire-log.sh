@@ -82,16 +82,12 @@
 # ---------------------------------------------------------------------------
 # `preflight` -- is the API reachable at all?
 #
-# A launcher used to start `claude -p` unconditionally, so a dead network made
-# every fire fail on a DNS error while writing a structurally clean fire/exit
-# pair. OFFLINE is curl exit 6 (no DNS), 7 (refused / unreachable) or 28
-# (timeout) with `time_connect` 0 -- no TCP connection was ever made -- on two
-# probes a few seconds apart. Then: one `=== <date> [babysit] skip: offline`
-# line in $LOG and exit 75. Every other outcome exits 0: an HTTP error, a TLS
-# failure, a slow server that did connect, a missing curl -- any doubt
-# launches the sweep. Callers skip ONLY on exactly 75, so an older copy of
-# this hook (2, usage) or a missing one (127) still launches. The skip never
-# stamps ~/.claude/babysit-heartbeat: that file promises a sweep is running.
+# OFFLINE is curl exit 6 (no DNS), 7 (refused / unreachable) or 28 (timeout)
+# with `time_connect` 0 -- no TCP connection was ever made -- on two probes a
+# few seconds apart. Then: one `=== <date> [babysit] skip: offline` line in
+# $LOG and exit 75. Any other outcome, any doubt, exits 0 and launches.
+# Callers skip ONLY on exactly 75, so an older hook (2) or a missing one (127)
+# still launches. The skip never stamps ~/.claude/babysit-heartbeat.
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -250,9 +246,8 @@ case "${1:-}" in
     esac
     ;;
   preflight)
-    url="${BABYSIT_PREFLIGHT_URL:-https://api.anthropic.com/}"
+    url="https://api.anthropic.com/"
     gap="${BABYSIT_PREFLIGHT_GAP_S:-3}"
-    case "$gap" in ''|*[!0-9]*) gap=3 ;; esac
     # `|| crc=$?` keeps `set -e` from killing the hook on curl's non-zero
     # exit, which is the very signal being read.
     unreachable() {

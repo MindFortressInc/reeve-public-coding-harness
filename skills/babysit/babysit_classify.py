@@ -133,11 +133,10 @@ REVIEW_DONE_ACKS = ["review finished", "does not re-review already reviewed comm
 # no inline comment exists for them -- they sit in the body's "Outside diff
 # range" / "Duplicate comments" sections. Ignoring the body read such a PR as
 # reviewed-and-clean and shipped it as a merge-ready green with unaddressed
-# findings in it. CodeRabbit has spelled the count three ways, all still live
-# on open PRs: "Actionable comments posted: N", "**Actionable comments posted
-# (N)**" and "**N actionable comments inline**". Each newer shape is anchored
-# to its own line so a finding that quotes one is not read as one. Read it
-# through body_actionable_count, which also handles the layout with no N.
+# findings in it. CodeRabbit spells the count three ways: "Actionable comments
+# posted: N", "**Actionable comments posted (N)**" and "**N actionable comments
+# inline**". The newer two are anchored to a line start so a finding quoting
+# one is not read as one. Read it through body_actionable_count.
 BODY_ACTIONABLE_RE = re.compile(
     r"actionable comments posted:\s*(\d+)"
     r"|^\*\*actionable comments posted \((\d+)\)"
@@ -188,9 +187,8 @@ def body_actionable_count(body_lower):
 
 def body_only_findings(body_lower):
     """How many findings a review body carries in its body-only sections
-    (outside-diff, duplicate, additional) -- findings with no inline comment
-    anywhere. CodeRabbit omits the actionable header when these are ALL it
-    found, so this is read with or without one."""
+    (outside-diff, duplicate, additional), with or without an actionable
+    header: CodeRabbit omits the header when these are all it found."""
     return (sum(int(n) for groups in BODY_ONLY_SECTION_RE.findall(body_lower)
                 for n in groups if n)
             + _severity_list_counts(body_lower)[1])
@@ -756,11 +754,10 @@ def gh_json(gh_bin, args, attempts=GH_ATTEMPTS):
 def gh_json_all(gh_bin, endpoint, attempts=GH_ATTEMPTS):
     """Every item of a paged list endpoint, in the order GitHub serves it.
 
-    `issues/{n}/comments` ignores `sort`/`direction` and serves the OLDEST 100
-    ascending, so one page hid a PR's newest comments -- a "Review limit
-    reached" refusal after 100 bump comments read as an old clean summary.
-    `--paginate --slurp` prints one array per page; flatten them. None
-    (FETCH_FAIL) if any page fails or the shape is not a list of lists."""
+    `issues/{n}/comments` ignores `sort`/`direction` and serves the oldest 100
+    first, so the newest comments are on the last page. `--paginate --slurp`
+    prints one array per page; flatten them. None (FETCH_FAIL) if any page
+    fails or the shape is not a list of lists."""
     data = gh_json(gh_bin, ["api", endpoint, "--paginate", "--slurp"], attempts)
     if isinstance(data, list) and all(isinstance(page, list) for page in data):
         return [item for page in data for item in page]
@@ -1113,9 +1110,8 @@ def classify_pr(gh_bin, pr, now, review_recs=None, waived_findings=None):
     # Findings CR could not place inline still count (body_actionable_count).
     # Aged the same way as inline ones: a review OLDER than the last push was
     # already addressed by that push. And only the findings no inline root
-    # accounts for -- see _body_has_unplaced_findings. A body whose ONLY
-    # findings sit outside the diff carries no actionable header at all, so a
-    # body-only section counts on its own, header or not.
+    # accounts for -- see _body_has_unplaced_findings. A body-only section
+    # counts on its own, header or not.
     body_actionable = []
     if last_push:
         for r in cr_reviews:
@@ -2020,14 +2016,9 @@ def build_actions(entries, now, quiet):
         # first proves (retarget-plan) that pointing the child at `retarget_to`
         # is safe before touching any conflict, and a retarget is never
         # reported as a resolved rebase.
-        # The base moves only to `retarget_to` (sweep()'s walk up to the
-        # nearest open ancestor's branch, else the default branch), and only
-        # when that differs from the current base. A child already there has
-        # nothing to move -- planning `retarget` would loop every sweep without
-        # reaching the guarded merge or the attempt cap -- and a child whose
-        # grandparent is still open must never go to the default branch, which
-        # would put the grandparent's unmerged work in its diff. None (the walk
-        # could not read a step) never moves the base.
+        # The base moves only to `retarget_to` (resolve_retarget_to), and
+        # only when that differs from it: a child already there would loop
+        # every sweep without reaching the guarded merge or the attempt cap.
         base, retarget_to = e.get("base") or "", e.get("retarget_to")
         if e.get("parent_state") == "MERGED" and retarget_to and retarget_to != base:
             actions.append({
@@ -2239,18 +2230,6 @@ def resolve_parent_state(gh_bin, owner, repo, parent_pr, entries_by_number):
     return v.get("state"), v.get("mergedAt")
 
 
-RETARGET_WALK_MAX_DEPTH = 6
-
-
-def fetch_default_branch(gh_bin, owner, repo, cache):
-    """The repo's REAL default branch (not the DEFAULT_BRANCHES name guess),
-    read once per repo per sweep through `cache`; None on any failure."""
-    if (owner, repo) not in cache:
-        cache[(owner, repo)] = (gh_json(gh_bin, ["api", f"repos/{owner}/{repo}"])
-                                or {}).get("default_branch") or None
-    return cache[(owner, repo)]
-
-
 def _same_repo_prs(rows):
     """The `gh pr list` rows whose head branch is this repo's own, or None when
     the read failed or a row lacks the fork bit. `--head` matches the branch
@@ -2263,27 +2242,28 @@ def _same_repo_prs(rows):
     return [r for r in rows if not r["isCrossRepository"]]
 
 
-def resolve_retarget_to(gh_bin, owner, repo, base, default_cache,
-                        max_depth=RETARGET_WALK_MAX_DEPTH):
+def resolve_retarget_to(gh_bin, owner, repo, base, default_cache):
     """The branch a parent-merged child's base should move to, else None.
 
-    Walks up from the child's current base. It stops at the repo's real
-    default branch, or at a branch that is the head of an OPEN same-repo PR:
-    that is the nearest ancestor still in flight, and the child's diff must
-    stay against it. A branch whose PR merged is followed to that PR's base.
-    Moving the child of a parent that merged into a still-open grandparent's
-    branch straight to the default branch put all of the grandparent's
-    unmerged work in the child's diff.
+    Walks up from the child's current base, following a branch whose PR merged
+    to that PR's base. It stops at the repo's real default branch (read once
+    per repo per sweep into `default_cache`), or at the head branch of an OPEN
+    same-repo PR: the nearest ancestor still in flight, so a still-open
+    grandparent's work never lands in the child's diff.
 
     None means "do not move the base": a read failed, no PR ever had the
-    branch as its head, merged PRs disagree on where it went, the walk loops,
-    or it passes `max_depth` branches. Read-only."""
+    branch as its head, merged PRs disagree on where it went, or the walk
+    loops or passes 6 branches. Read-only."""
     nwo = f"{owner}/{repo}"
+    if (owner, repo) not in default_cache:
+        default_cache[(owner, repo)] = (gh_json(gh_bin, ["api", f"repos/{nwo}"])
+                                        or {}).get("default_branch") or None
+    default = default_cache[(owner, repo)]
     b, seen = base or "", set()
-    for _ in range(max_depth):
+    for _ in range(6):
         if not b or b in seen:
             return None
-        if b == fetch_default_branch(gh_bin, owner, repo, default_cache):
+        if b == default:
             return b
         seen.add(b)
         opened = _same_repo_prs(gh_json(gh_bin, [
@@ -2543,7 +2523,7 @@ def sweep(repos_filter, state_path, gh_bin, owner=OWNER_DEFAULT):
             entries_by_branch[(e["repo"], e["branch"])] = e["number"]
         entries_by_number.setdefault(e["repo"], set()).add(e["number"])
     owner_by_repo = {p["_repo"]: p["_owner"] for p in survivors}
-    default_branches = {}  # fetch_default_branch's per-sweep cache
+    default_branches = {}  # resolve_retarget_to's per-sweep cache
     for e in entries:
         parent_pr = resolve_parent_pr(e, entries_by_branch)
         e["parent_pr"] = parent_pr
@@ -2568,12 +2548,9 @@ def sweep(repos_filter, state_path, gh_bin, owner=OWNER_DEFAULT):
 
     prev = load_state(state_path)
     decision, streak, pending_count = decide(entries, prev, bumped, fingerprint, now)
-    # Discovery answered but not one PR could be read (GitHub refusing the
-    # per-PR REST lists while search still works). Every list is then empty
-    # for want of data, not of work: carry an `error` like a failed discovery,
-    # and never stall on it -- a frozen all-FETCH_FAIL fingerprint is an
-    # outage, not a stuck queue. A few FETCH_FAIL rows among readable ones
-    # stay a normal sweep.
+    # Discovery answered but not one PR could be read: every list is empty
+    # for want of data, not of work. Carry an `error` like a failed discovery
+    # and never stall on it -- an all-FETCH_FAIL fingerprint is an outage.
     unread = sum(1 for e in entries if e["state"] == "FETCH_FAIL")
     error = ("per_pr_fetch_fail: %d/%d" % (unread, unread)
              if unread and unread == len(entries) else None)
