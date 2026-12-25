@@ -77,7 +77,21 @@
 # This check sits ABOVE the duration gate deliberately: ownership is decisive
 # on its own, so a skip is never a forfeit at ANY duration.
 #
-# Exit codes: 0 = OK (healthy, or not the forfeit shape), 1 = FORFEIT, 2 = usage.
+# Exit codes: 0 = OK (healthy, or not the forfeit shape), 1 = FORFEIT, 2 = usage;
+# `preflight` alone exits 75 = offline.
+# ---------------------------------------------------------------------------
+# `preflight` -- is the API reachable at all?
+#
+# A launcher used to start `claude -p` unconditionally, so a dead network made
+# every fire fail on a DNS error while writing a structurally clean fire/exit
+# pair. OFFLINE is curl exit 6 (no DNS), 7 (refused / unreachable) or 28
+# (timeout) with `time_connect` 0 -- no TCP connection was ever made -- on two
+# probes a few seconds apart. Then: one `=== <date> [babysit] skip: offline`
+# line in $LOG and exit 75. Every other outcome exits 0: an HTTP error, a TLS
+# failure, a slow server that did connect, a missing curl -- any doubt
+# launches the sweep. Callers skip ONLY on exactly 75, so an older copy of
+# this hook (2, usage) or a missing one (127) still launches. The skip never
+# stamps ~/.claude/babysit-heartbeat: that file promises a sweep is running.
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -235,8 +249,30 @@ case "${1:-}" in
         exit 1 ;;
     esac
     ;;
+  preflight)
+    url="${BABYSIT_PREFLIGHT_URL:-https://api.anthropic.com/}"
+    gap="${BABYSIT_PREFLIGHT_GAP_S:-3}"
+    case "$gap" in ''|*[!0-9]*) gap=3 ;; esac
+    # `|| crc=$?` keeps `set -e` from killing the hook on curl's non-zero
+    # exit, which is the very signal being read.
+    unreachable() {
+      local t crc=0
+      t="$(curl -q -s -o /dev/null --connect-timeout 5 --max-time 10 -w '%{time_connect}' "$url" 2>/dev/null)" || crc=$?
+      case "$crc" in 6|7|28) ;; *) return 1 ;; esac
+      case "$t" in *[1-9]*) return 1 ;; esac
+      return 0
+    }
+    if unreachable && sleep "$gap" && unreachable; then
+      # A failed append must not turn the verdict into a launch.
+      printf '=== %s [babysit] skip: offline\n' "$(date '+%F %T %z')" >>"$LOG" \
+        || echo "WARN: skip line not written to $LOG" >&2
+      echo "skip: offline -- $url unreachable on two probes ${gap}s apart; no sweep this fire"
+      exit 75
+    fi
+    exit 0
+    ;;
   *)
-    echo "usage: babysit-fire-log.sh {fire <prompt>|exit <rc>|verdict <sweep_start_epoch> <rc> <duration_s>}" >&2
+    echo "usage: babysit-fire-log.sh {fire <prompt>|exit <rc>|verdict <sweep_start_epoch> <rc> <duration_s>|preflight}" >&2
     exit 2
     ;;
 esac
