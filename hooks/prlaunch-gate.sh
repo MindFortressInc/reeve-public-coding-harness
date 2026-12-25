@@ -46,6 +46,8 @@
 #         * --skipped is only valid for cr_cli and requires a reason.
 #         * --na is only valid for outcome_eval and requires a reason.
 #         * --cmd records the verify command (used for tests).
+#         * deep_review and cr_cli are REFUSED when `trim-check.sh gate` says
+#           a trim is due.
 #         * --findings (deep_review / cr_cli only) records the gate's WHOLE
 #           finding set -- a JSON array, or @path to a file holding one; every
 #           element needs a `severity`. Stored with a per-severity histogram,
@@ -496,6 +498,12 @@ case "$subcmd" in
         || die "outcome_eval refused -- scenarios DRIFTED since they were registered ($scen_path: registered ${want_sha:0:12}, now ${scen_sha:0:12}). Scenarios must be written BEFORE the eval runs. Either re-run the eval against the scenarios as registered, or 'record scenarios $scen_path --expect <PREFIX-NNNN>' again and re-run the eval on the new ones."
     fi
 
+    # trim-check.sh refuses with exit 10 only, so a crash never blocks.
+    if [[ "$gate" == deep_review || "$gate" == cr_cli ]]; then
+      bash "$_pg_hooks_dir/trim-check.sh" -C "$toplevel" gate "$gate"
+      [[ $? -ne 10 ]] || die "$gate refused by trim-check.sh (reason above)"
+    fi
+
     ts=$(now)
     updated=$(ledger_read | jq \
       --arg repo "$repo" --arg branch "$branch" --arg gate "$gate" \
@@ -550,12 +558,37 @@ case "$subcmd" in
     # Mirror the finding set into the automation ledger so a scorecard or an
     # escape audit can query it without walking every per-branch gate file.
     if [[ $have_findings -eq 1 ]]; then
+      # The reviewed diff's size, so an escape audit can bucket escapes by size
+      # offline. REVIEW_BASE (the full commit id of the base the completed
+      # review diffed against) pins the range to <base>...<head>: resolving the
+      # target again here would move the merge base if a stacked parent moved
+      # since the review. No pinned base, or one not present here, leaves the
+      # size out: an unmeasured review is unknown, never a guess.
+      # GIT_NO_LAZY_FETCH: a partial clone must not fetch from its promisor
+      # remote here. A pinned base is also stamped on the row as review_base.
+      size='{}'
+      review_base=""
+      if [[ "${REVIEW_BASE:-}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
+         && GIT_NO_LAZY_FETCH=1 git -C "$toplevel" cat-file -e "${REVIEW_BASE}^{commit}" 2>/dev/null; then
+        review_base="$REVIEW_BASE"
+      fi
+      if [[ -n "$review_base" && -x "$HOME/.claude/hooks/review-size.sh" ]]; then
+        size=$(GIT_NO_LAZY_FETCH=1 "$HOME/.claude/hooks/review-size.sh" -C "$toplevel" --json "$review_base...$head" 2>/dev/null \
+          | jq -cs 'if length == 1 and (.[0] | type) == "object"
+                    then .[0] | {lines_raw: .raw, lines_filtered: .filtered} else {} end' 2>/dev/null) \
+          || size='{}'
+        [[ -n "$size" ]] || size='{}'
+      fi
       event=$(jq -cn \
         --arg repo "$repo" --arg branch "$branch" --arg gate "$gate" \
         --arg sha "$head" --argjson fnd "$findings" --argjson bysev "$by_severity" \
+        --argjson size "$size" --arg rb "$review_base" \
+        --arg hs "$have_skipped" --arg skipped "$skipped" \
         '{event:"gate_findings", skill:"prlaunch", repo:$repo, branch:$branch,
           gate:$gate, sha:$sha, findings_count:($fnd|length),
-          by_severity:$bysev, findings:$fnd}') \
+          by_severity:$bysev, findings:$fnd} + $size
+         + (if $rb == "" then {} else {review_base:$rb} end)
+         + (if $hs == "1" then {skipped:$skipped} else {} end)') \
         || die "jq failed building the gate_findings event"
       # The gate file is the source of truth and is already written; the ledger
       # row is the queryable mirror. Warn LOUDLY but do not fail the gate -- a

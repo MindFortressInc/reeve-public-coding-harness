@@ -41,7 +41,7 @@ A codified ledger of rulings on cases already dispositioned once — so Step 3.5
 
 **Rebuttable, not a blanket exclusion.** Every precedent below can be overridden by a finding backed by an *executed* check demonstrating the failure — this mirrors the existing rule that LT judgment may move severity down but never up without evidence (Step 4 § Severity decision table, "LT judgment may move severities DOWN, never UP without evidence"). A precedent narrows *where the burden of proof sits*; it never removes the burden. Cases 1 and 15 below are examples of a precedent doing real, evidenced work — not a rubber stamp.
 
-**These are OUR rulings — replace them with yours.** 1–15 are seeded from our own corpus: each is traceable to a real disposition on a real PR in our services, written up here generically. They illustrate the *shape* of a good precedent (a narrow fact pattern, the reason it isn't a defect, the evidence that settled it); the specific facts are about our codebase, not yours. Start your own ledger from your own dispositioned false positives. 16–20 are curated adoptions from `anthropics/claude-code-security-review`'s precedent list, reviewed against our stack and corpus before inclusion. Rejected candidates are recorded separately below the numbered list, unnumbered, so they are never mistaken for active precedents.
+**These are OUR rulings — replace them with yours.** 1–15 are seeded from our own corpus: each is traceable to a real disposition on a real PR in our services, written up here generically. They illustrate the *shape* of a good precedent (a narrow fact pattern, the reason it isn't a defect, the evidence that settled it); the specific facts are about our codebase, not yours. Start your own ledger from your own dispositioned false positives. 16–20 are curated adoptions from `anthropics/claude-code-security-review`'s precedent list, reviewed against our stack and corpus before inclusion. 21 onward are later dispositions, appended so existing numbers never move. Rejected candidates are recorded separately below the numbered list, unnumbered, so they are never mistaken for active precedents.
 
 ### Corpus-derived (our own dispositions)
 
@@ -120,6 +120,12 @@ A finding whose only content is a prose/documentation change in a `.md` file (no
 **20. Test-only files get a relaxed severity cap, never a waiver.**
 A finding whose only impact is inside a `test_*`/`*.test.ts`/`conftest.py` file (never shipped to production) is capped at MEDIUM even when the equivalent finding in production code would be HIGH. **This caps severity — it does not exclude the finding.** A test that doesn't actually exercise its own claim is exactly the TEST-VACUITY class Step 5f exists to catch (14 of the 246 escapes in our corpus were TEST-VACUITY). **Step 5f takes precedence over this cap:** a cited test still green against the reverted implementation stays HIGH, because the impact is production behavior left untested.
 *Case:* adopted from `anthropics/claude-code-security-review`'s test-only-file exclusion, deliberately narrowed against our own test-vacuity lesson before inclusion — do not read this precedent as license to skip test files.
+
+### Later dispositions, appended
+
+**21. A silent degraded state in a UI is fixed with a state token and the card's InfoTip, never a sentence.**
+Principle 14 still makes an unexplained degraded or unknown state a real finding. In a UI, making it loud means a state token ('—', 'Not connected', ⚠, ✗) with the reason in an InfoTip (the card's Sources & notes, or one on the row). A recommended fix that adds a visible sentence without saying where it goes, or "add a line explaining X", is itself the defect, so rewrite the fix. Errors that need user action, broken connections, permission requirements and validation messages stay visible.
+*Case:* a dashboard revenue card. All three MEDIUMs on it (degraded figure not flagged, reporting period not shown, …) were fixed by adding visible sentences. The card shipped about 160 words of footnotes, and a follow-up moved them into one Sources & notes InfoTip.
 
 ### Rejected — do not re-add
 

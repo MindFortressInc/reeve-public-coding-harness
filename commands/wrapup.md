@@ -6,8 +6,6 @@ description: Wrap up the session — sync tracker, sync GitHub, clean dirty bran
 
 End-of-session checklist. Work through each step in order, then deliver one consolidated report at the end. Do NOT skip steps. If a step has nothing to do, say so explicitly in the report ("Tracker: nothing to update").
 
-Use TodoWrite to track the 7 steps. Mark each done as you go.
-
 ---
 
 ## 1. Tracker tickets
