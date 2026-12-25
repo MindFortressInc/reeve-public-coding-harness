@@ -7,8 +7,9 @@
 # DOES rather than what its text mentions:
 #   hooks/branch-name-gate.sh   (is a branch really being created?)
 #   hooks/linear-startwork.sh   (same detection, PostToolUse side)
+#   hooks/pr-gate.sh            (is a PR really being opened?)
 #
-# WHY: both hooks used to strip heredocs with
+# WHY: the two branch gates used to strip heredocs with
 #
 #     scan="${cmd%%<<*}"
 #
@@ -32,16 +33,33 @@
 # opened inside a double-quoted command substitution IS real
 # (`-m "$(cat <<'EOF' … EOF)"`). Quote state therefore has to be tracked across
 # lines, and `$(` / `` ` `` / `(` re-enter code context from inside a string.
+#
+# Ported from the stripper first written inline in hooks/pr-gate.sh; pr-gate.sh
+# kept its own copy until it was collapsed onto this library. The copies had
+# already drifted by then (the escape handling below landed only in pr-gate's),
+# which is the reason there is now exactly one.
 
-# shell_code_only <command-text>
+# shell_code_only <command-text> [exact]
 #   Prints the code-only projection of the command on stdout, one line per input
 #   line. Never fails: unparseable input degrades toward printing MORE, not less
 #   (see the END clause), so a caller scanning the output cannot lose a real
 #   invocation to a parse quirk.
+#
+#   `exact`: an escaped syntax char is projected to `\037` + two hex digits
+#   instead of `_`. That token is just as syntax-free, so a scan over the output
+#   reads the same, but it is reversible: shell_decode_escapes() turns an operand
+#   pulled out of the projection back into the word bash actually sees. Callers
+#   that compare an operand's IDENTITY (a branch name against Linear's) need
+#   this; `_` made `x\#y` and `x_y` the same name. (Not `\001`: bash 3.2 uses
+#   that byte internally and its `=~` cannot match it.) A LITERAL `\037` in the
+#   input is encoded too (`\0371f`), so every `\037` in the output starts a
+#   token and a literal `\03700` cannot decode into a NUL bash never saw.
 shell_code_only() {
-  awk -v SQ="'" '
+  LC_ALL=C awk -v SQ="'" -v exact="${2:+1}" '
     function pop(  v) { v = stack[sp]; sp--; return v }
-    BEGIN { qh = 1; qt = 0; sp = 0; bt = 0; q = 0; nb = 0 }
+    BEGIN { qh = 1; qt = 0; sp = 0; bt = 0; q = 0; nb = 0; cont = 0
+            US = sprintf("%c", 31)
+            if (exact) for (k = 1; k < 128; k++) ord[sprintf("%c", k)] = k }
     {
       line = $0
       if (qt >= qh) {                          # inside a heredoc body
@@ -51,14 +69,32 @@ shell_code_only() {
         else buf[++nb] = line
         next
       }
-      out = ""; n = length(line); i = 1
+      out = ""; n = length(line); i = 1; le = 0
+      # pc: the previous line ended in a code-context `\<newline>` mid-word.
+      # Bash deletes that pair before tokenizing, so this line CONTINUES the
+      # word and a `#` at its start is part of it, not a comment.
+      pc = cont; cont = 0
       while (i <= n) {
         c = substr(line, i, 1); d = substr(line, i + 1, 1)
         if (q == 1) {                          # single quotes: all literal
           if (c == SQ) q = 0
           i++; continue
         }
-        if (c == "\\") { i += 2; continue }    # escaped char is never syntax
+        # An escaped char is never syntax, but in CODE it is still part of its
+        # word: `\gh`, `/opt/homebrew/bin\/gh` and `gh \-R o/r` run the real
+        # thing, and dropping the char made them project to `h`, `bingh` and
+        # `R` and slip past the anchor. Keep it; a syntax char
+        # (quote, separator, space, ...) becomes `_`, so the projection gains no
+        # quote or separator bash never saw. In double quotes it is data, as
+        # before. (State is tracked on `c`, never on `out`, so this cannot
+        # change what the walk treats as quoted.)
+        if (c == "\\") {
+          if (q == 0 && d != "") out = out (d ~ /[A-Za-z0-9_.\/+:@%,=~^-]/ ? d : \
+            !exact ? "_" : (d in ord) ? sprintf("\037%02x", ord[d]) : d)
+          if (q == 0 && d == "")               # line continuation
+            cont = (i == 1) ? pc : (le == i - 1 || substr(line, i - 1, 1) !~ /[ \t]/)
+          le = i + 1; i += 2; continue   # le: last escaped index
+        }
         if (c == "$" && d == "(") { stack[++sp] = q; q = 0; out = out "("; i += 2; continue }
         if (c == "`") {                        # legacy command substitution
           if (bt) { q = pop(); bt = 0; out = out ")" }
@@ -74,7 +110,9 @@ shell_code_only() {
         if (c == SQ)   { q = 1; i++; continue }
         if (c == "\"") { q = 2; i++; continue }
         if (c == "(")  { stack[++sp] = q; out = out "("; i++; continue }
-        if (c == "#" && (out == "" || substr(line, i - 1, 1) ~ /[ \t]/)) break   # comment
+        # `#` starts a comment only after an UNESCAPED blank: in `a\ #; gh pr create`
+        # the space is part of the word, so bash runs the gh and it must stay visible.
+        if (c == "#" && ((out == "" && !pc) || (le != i - 1 && substr(line, i - 1, 1) ~ /[ \t]/))) break   # comment
         if (c == "<" && d == "<") {
           if (substr(line, i + 2, 1) == "<") { i += 3; continue }   # here-string
           i += 2
@@ -91,7 +129,7 @@ shell_code_only() {
           if (w != "") { qt++; delim[qt] = w; dash[qt] = isdash }
           continue
         }
-        out = out c; i++
+        out = out (exact && c == US ? US "1f" : c); i++
       }
       print out
     }
@@ -100,9 +138,23 @@ shell_code_only() {
       # that outright, so re-emitting the lines we skipped costs nothing real
       # and keeps a swallowed invocation visible — fail CLOSED rather than
       # silently eating the rest of the command.
-      for (i = 1; i <= nb; i++) print buf[i]
+      for (i = 1; i <= nb; i++) { if (exact) gsub(US, US "1f", buf[i]); print buf[i] }
     }
   ' <<<"$1"
+}
+
+# shell_decode_escapes <operand>
+#   Reverses shell_code_only's `exact` encoding on an operand taken from its
+#   output. Only the `\037HH` tokens are decoded; nothing else is interpreted,
+#   so a backslash the END clause re-emitted raw stays exactly as it was.
+shell_decode_escapes() {
+  local s=$1 out="" c re=$'\037''([0-9a-f]{2})'
+  while [[ $s =~ $re ]]; do
+    printf -v c '%b' "\\x${BASH_REMATCH[1]}"
+    out+="${s%%"${BASH_REMATCH[0]}"*}$c"
+    s=${s#*"${BASH_REMATCH[0]}"}
+  done
+  printf '%s\n' "$out$s"
 }
 
 # unquote_plain_operands <command-text>
@@ -151,8 +203,18 @@ shell_code_only() {
 # character turns up (quoted or not) before an unquoted word boundary, or a
 # quote is left open at the boundary, the walk aborts and the text is left
 # exactly as it was — same fail-safe as the original.
+#
+# WHY LC_ALL=C and the exit check: under a UTF-8 locale macOS awk
+# (20200816) dies with `towc: multibyte conversion failure` on a 4-byte char
+# such as an emoji, printing only the lines before it. Callers then scanned
+# that cut-short text: `echo "<emoji>"; git checkout -b nodev` was allowed, and
+# a PR body heredoc with the emoji lost its closing delimiter and was denied
+# as code. Both walks here are ASCII-only, so byte-wise is exact. If awk still
+# fails, the partial output is discarded and the input is returned unchanged —
+# the same identity the callers use when this helper is absent.
 unquote_plain_operands() {
-  awk -v SQ="'" '
+  local out
+  out=$(LC_ALL=C awk -v SQ="'" '
     function is_safe(c) { return c ~ /^[A-Za-z0-9._\/@:+=-]$/ }
     {
       line = $0
@@ -194,5 +256,6 @@ unquote_plain_operands() {
       }
       print out
     }
-  ' <<<"$1"
+  ' <<<"$1" && printf x) || { printf '%s\n' "$1"; return 0; }
+  printf '%s' "${out%x}"
 }

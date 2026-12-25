@@ -14,9 +14,10 @@
 # $HOME/.claude/automation-ledger.jsonl.
 #
 # This is a VALIDATOR, not a fail-open safety hook. A bad payload (missing arg,
-# non-JSON, non-object) fails LOUDLY: it exits 1 with a one-line stderr message
-# and writes NOTHING. It never partial-writes. Do NOT change this to exit 0 on
-# bad input — a silently-swallowed record defeats the measurement loop.
+# non-JSON, non-object, a stream of several JSON values) fails LOUDLY: it exits
+# 1 with a one-line stderr message and writes NOTHING. It never partial-writes.
+# Do NOT change this to exit 0 on bad input — a silently-swallowed record
+# defeats the measurement loop.
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
@@ -26,11 +27,32 @@ fi
 
 payload="$1"
 
+# Must be exactly ONE JSON value. jq runs its filter once per value
+# of a concatenated stream, so '{"a":1}{"b":2}' -- with or without whitespace
+# or a newline between them -- passed the object test twice and the formatter
+# below wrote two rows from one call. `-n` + `[inputs]` counts the values; a
+# parse error fails the substitution and leaves n empty.
+n="$(printf '%s' "$payload" | jq -n '[inputs] | length' 2>/dev/null)" || n=""
+if [ -n "$n" ] && [ "$n" -gt 1 ]; then
+  echo "ledger-append: argument is a stream of $n JSON values, expected exactly one object" >&2
+  exit 1
+fi
+
 # Must parse AND be a JSON object. `jq -e` exits nonzero on a false/null result
-# or a parse error, so this one gate covers non-JSON, arrays, scalars, and null.
-if ! printf '%s' "$payload" | jq -e 'type == "object"' >/dev/null 2>&1; then
+# or a parse error, so with n == 1 this covers non-JSON, arrays, scalars, null.
+if [ "$n" != 1 ] || ! printf '%s' "$payload" | jq -e 'type == "object"' >/dev/null 2>&1; then
   echo "ledger-append: argument is not a JSON object" >&2
   exit 1
+fi
+
+# A unit over 2,000 filtered lines that shipped whole (rename, codegen, vendored)
+# says why in split_waived, which an XL-unit metric reads. A blank, non-string or
+# multi-line value warns and is DROPPED: rejecting the row would lose the whole
+# unit from a scorecard.
+if ! printf '%s' "$payload" | jq -e '(has("split_waived") | not) or (.split_waived
+     | type == "string" and (test("\\S")) and (test("[\\r\\n]") | not) and length <= 200)' >/dev/null 2>&1; then
+  echo "ledger-append: dropping split_waived: it must be a one-line reason of 1-200 chars" >&2
+  payload="$(printf '%s' "$payload" | jq -c 'del(.split_waived)')"
 fi
 
 # Add ts / launch_id / skill only if ABSENT; emit one compact line. Computed

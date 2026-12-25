@@ -47,7 +47,7 @@ class PrlaunchGateTest(unittest.TestCase):
         """Register scenarios + record all four gates at the current HEAD."""
         self.assertEqual(self.gate("record", "deep_review")[0], 0)
         self.assertEqual(self.gate("record", "cr_cli")[0], 0)
-        self.assertEqual(self.gate("record", "scenarios", self._scenarios_file())[0], 0)
+        self.assertEqual(self.gate("record", "scenarios", self._scenarios_file(), "--expect", "ENG-42")[0], 0)
         self.assertEqual(self.gate("record", "outcome_eval")[0], 0)
         self.assertEqual(self.gate("record", "tests", "--cmd", "pytest -q")[0], 0)
 
@@ -121,7 +121,7 @@ class PrlaunchGateTest(unittest.TestCase):
     # re-hash and refuse, or the stored hash is decorative.
     def test_outcome_eval_refused_when_scenarios_drifted(self):
         scen = self._scenarios_file()
-        self.assertEqual(self.gate("record", "scenarios", scen)[0], 0)
+        self.assertEqual(self.gate("record", "scenarios", scen, "--expect", "ENG-42")[0], 0)
         with open(scen, "w") as fh:
             fh.write("scenario 1: rewritten AFTER the eval to match what shipped\n")
         rc, out, err = self.gate("record", "outcome_eval")
@@ -131,7 +131,7 @@ class PrlaunchGateTest(unittest.TestCase):
 
     def test_outcome_eval_refused_when_scenarios_file_missing(self):
         scen = self._scenarios_file()
-        self.assertEqual(self.gate("record", "scenarios", scen)[0], 0)
+        self.assertEqual(self.gate("record", "scenarios", scen, "--expect", "ENG-42")[0], 0)
         os.remove(scen)
         rc, out, err = self.gate("record", "outcome_eval")
         self.assertEqual(rc, 1)
@@ -140,7 +140,7 @@ class PrlaunchGateTest(unittest.TestCase):
 
     def test_outcome_eval_records_the_verified_scenarios_sha(self):
         scen = self._scenarios_file()
-        self.assertEqual(self.gate("record", "scenarios", scen)[0], 0)
+        self.assertEqual(self.gate("record", "scenarios", scen, "--expect", "ENG-42")[0], 0)
         self.assertEqual(self.gate("record", "outcome_eval")[0], 0)
         led = self._ledger()
         self.assertEqual(
@@ -153,7 +153,7 @@ class PrlaunchGateTest(unittest.TestCase):
         # --na means "no user-facing surface", so there are no scenarios to
         # drift from; the check must not fire on that path.
         scen = self._scenarios_file()
-        self.assertEqual(self.gate("record", "scenarios", scen)[0], 0)
+        self.assertEqual(self.gate("record", "scenarios", scen, "--expect", "ENG-42")[0], 0)
         os.remove(scen)
         rc, out, err = self.gate("record", "outcome_eval", "--na", "no user-facing surface")
         self.assertEqual(rc, 0, out + err)
@@ -364,6 +364,19 @@ class PublishReviewGateStatusTest(unittest.TestCase):
         self.assertEqual(calls[0]["fields"]["state"], "success")
         self.assertEqual(calls[0]["fields"]["context"], "review-gate/cr-cli")
 
+    def test_status_goes_to_the_branch_upstream_not_a_fork_origin(self):
+        # Fork clone: origin is the fork, the branch tracks the PR's repo.
+        add_remote(self.repo, self.sbx.env(), "https://github.com/a-fork/example-repo.git")
+        git = ["git", "-C", self.repo]
+        for args in (["remote", "add", "upstream", "https://github.com/example-org/example-repo.git"],
+                     ["config", "branch.%s.remote" % self.branch, "upstream"]):
+            subprocess.run(git + args, check=True, env=self.sbx.env(), capture_output=True)
+        capture, extra_env = self._install_gh_stub()
+        rc, out, err = self.gate("record", "cr_cli", extra_env=extra_env)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(parse_gh_calls(capture)[0]["endpoint"],
+                         "repos/example-org/example-repo/statuses/" + self.head)
+
     # -- (2) a --skipped record publishes pending, never success ---------
     def test_cr_cli_skipped_publishes_pending_never_success(self):
         add_remote(self.repo, self.sbx.env())
@@ -402,7 +415,7 @@ class PublishReviewGateStatusTest(unittest.TestCase):
         scen = os.path.join(self.sbx.dir, "s.md")
         with open(scen, "w") as fh:
             fh.write("scenario\n")
-        self.assertEqual(run("record", "scenarios", scen).returncode, 0)
+        self.assertEqual(run("record", "scenarios", scen, "--expect", "ENG-42").returncode, 0)
         self.assertEqual(run("record", "outcome_eval").returncode, 0)
         self.assertEqual(run("record", "tests", "--cmd", "pytest").returncode, 0)
         proc = run("check")
@@ -614,7 +627,7 @@ class LedgerKeyIdentityTest(unittest.TestCase):
     def record_all(self, wt, scen):
         self.assertEqual(self.gate(wt, "record", "deep_review")[0], 0)
         self.assertEqual(self.gate(wt, "record", "cr_cli")[0], 0)
-        self.assertEqual(self.gate(wt, "record", "scenarios", scen)[0], 0)
+        self.assertEqual(self.gate(wt, "record", "scenarios", scen, "--expect", "ENG-9254")[0], 0)
         self.assertEqual(self.gate(wt, "record", "outcome_eval")[0], 0)
         self.assertEqual(self.gate(wt, "record", "tests", "--cmd", "x")[0], 0)
 
@@ -641,7 +654,8 @@ class LedgerKeyIdentityTest(unittest.TestCase):
         evidence, with no sha anywhere in the decision.
         """
         self.assertEqual(
-            self.gate(self.svc_wt, "record", "scenarios", self.scen_file("svc.md"))[0], 0)
+            self.gate(self.svc_wt, "record", "scenarios", self.scen_file("svc.md"),
+                      "--expect", "ENG-9254")[0], 0)
         rc, out, err = self.gate(self.fe_wt, "record", "outcome_eval")
         self.assertEqual(rc, 1, "frontend must NOT inherit the backend's scenarios")
         self.assertIn("no scenarios registered", out + err)
@@ -669,7 +683,7 @@ class LedgerKeyIdentityTest(unittest.TestCase):
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(out.strip(),
                          self.sbx.ledger_path("api-svc", self.BRANCH))
-        rc, out, err = self.gate(self.svc_wt, "path", "--scenarios")
+        rc, out, err = self.gate(self.svc_wt, "path", "--scenarios", "--expect", "ENG-9254")
         self.assertEqual(rc, 0, out + err)
         self.assertTrue(out.strip().endswith(
             "api-svc--me-eng-9254-x.scenarios.md"), out)
@@ -750,6 +764,78 @@ class LedgerKeyIdentityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScenariosExpectIdentityTest(unittest.TestCase):
+    """A worker run from a sibling's worktree read or overwrote that sibling's
+    scenarios sidecar. Scenario calls name their ticket with --expect, and a
+    checkout that is not that ticket is refused before any path is printed or
+    ledger written."""
+
+    def setUp(self):
+        self.sbx = HookSandbox()
+        e = self.sbx.env()
+        repo = os.path.join(self.sbx.dir, "myrepo")
+        make_git_repo(repo, "main", e)
+        self.wt68 = os.path.join(self.sbx.dir, "myrepo.eng-7668")
+        self.wt89 = os.path.join(self.sbx.dir, "myrepo.eng-7689")
+        self.wt_none = os.path.join(self.sbx.dir, "myrepo.chore")
+        for wt, br in ((self.wt68, "me/eng-7668-facts"), (self.wt89, "me/eng-7689-poll"),
+                       (self.wt_none, "me/chore-x")):
+            subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", br, wt],
+                           check=True, env=e, capture_output=True)
+        self.scen = os.path.join(self.sbx.dir, "s.md")
+        with open(self.scen, "w") as fh:
+            fh.write("scenario\n")
+
+    def tearDown(self):
+        self.sbx.close()
+
+    def gate(self, wt, *args):
+        return run_hook_args(self.sbx, "prlaunch-gate.sh", ["--repo-dir", wt, *args])
+
+    def okdir(self):
+        d = self.sbx.prlaunch_ok
+        if not os.path.isdir(d):
+            return {}
+        out = {}
+        for f in sorted(os.listdir(d)):
+            with open(os.path.join(d, f), "rb") as fh:
+                out[f] = fh.read()
+        return out
+
+    def test_own_checkout_gets_its_sidecar_and_registers(self):
+        rc, out, err = self.gate(self.wt68, "path", "--scenarios", "--expect", "eng-7668")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.strip(), os.path.join(
+            self.sbx.prlaunch_ok, "myrepo--me-eng-7668-facts.scenarios.md"))
+        rc, out, err = self.gate(self.wt68, "record", "scenarios", self.scen, "--expect", "ENG-7668")
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.gate(self.wt_none, "path", "--scenarios", "--expect", "branch:me/chore-x")
+        self.assertEqual(rc, 0, err)
+
+    def test_sibling_missing_or_malformed_expect_is_refused_and_writes_nothing(self):
+        self.assertEqual(self.gate(self.wt68, "record", "scenarios", self.scen,
+                                   "--expect", "ENG-7668")[0], 0)
+        before = self.okdir()
+        cases = (
+            (self.wt68, "ENG-7689", "this checkout is ENG-7668, not ENG-7689"),
+            (self.wt89, "ENG-768", "this checkout is ENG-7689, not ENG-768"),
+            (self.wt68, None, "--expect is required"),
+            (self.wt68, "", "--expect is required"),
+            (self.wt68, "7668", "is not ENG-NNNN"),
+            (self.wt_none, "ENG-1", "this checkout is branch:me/chore-x, not ENG-1"),
+            (self.wt68, "branch:me/eng-7668-facts", "this checkout is ENG-7668"),
+        )
+        for wt, expect, msg in cases:
+            tail = [] if expect is None else ["--expect", expect]
+            for call in (["path", "--scenarios"], ["record", "scenarios", self.scen]):
+                rc, out, err = self.gate(wt, *call, *tail)
+                self.assertEqual(rc, 1, (call, expect, out))
+                self.assertEqual(out, "", (call, expect))
+                self.assertIn(msg, err)
+                self.assertIn("expected=", err)
+        self.assertEqual(self.okdir(), before)
 
 
 class PublishCrCliSubcommandTest(unittest.TestCase):

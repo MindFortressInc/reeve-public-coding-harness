@@ -1,8 +1,8 @@
 """Tests for hooks/pr-gate.sh — the PR gate + Linear link gate.
 
-pr-gate.sh validates a per-gate JSON ledger and only falls back
-to the LEGACY plain-sha marker (with a migration warning) when no ledger exists.
-These tests cover both paths plus the Linear link gate and escape hatches.
+pr-gate.sh validates a per-gate JSON ledger; a LEGACY plain-sha marker alone
+no longer satisfies it. These tests cover the ledger, the retired legacy path,
+the Linear link gate and escape hatches.
 """
 import os
 import sys
@@ -84,21 +84,14 @@ class PrGateTest(unittest.TestCase):
         self.assertEqual(decision(out), "deny")
         self.assertIn("cr_cli", self._reason(out))
 
-    # -- LEGACY plain-sha marker (back-compat) ---------------------------
-    def test_legacy_marker_matches_head_warns_and_allows(self):
-        # No JSON ledger, only a legacy plain-sha marker at HEAD → allowed with
-        # a migration warning (the systemMessage back-compat notice).
+    # -- LEGACY plain-sha marker (retired) --------------------------------
+    def test_legacy_marker_at_head_alone_denies(self):
+        # No JSON ledger, only a legacy plain-sha marker at HEAD: it records no
+        # per-gate evidence, so it must not open a PR.
         self.sbx.write_marker(self.repo_name, self.branch, self.head)
         rc, out, _ = self._run(GHPR + " --fill")
-        self.assertEqual(rc, 0)
-        self.assertIsNone(decision(out))  # a bare notice, not a deny/allow decision
-        self.assertIn("legacy PRlaunch marker accepted", load_json(out)["systemMessage"])
-
-    def test_legacy_marker_mismatch_denies(self):
-        self.sbx.write_marker(self.repo_name, self.branch, "deadbeefdeadbeef")
-        rc, out, _ = self._run(GHPR + " --fill")
         self.assertEqual(decision(out), "deny")
-        self.assertIn("changed since PRlaunch", self._reason(out))
+        self.assertIn("no PRlaunch gate record", self._reason(out))
 
     def test_ledger_beats_legacy_marker(self):
         # Both present: a VALID ledger wins over a stale legacy marker → allow.
@@ -394,10 +387,18 @@ class PrGateTest(unittest.TestCase):
         self.assertEqual(decision(out), "deny")
         self.assertIn("no PRlaunch gate record", self._reason(out))
 
+    def test_escaped_blank_before_hash_is_not_a_comment(self):
+        # `a\ #`: the space is escaped, so `#` is part of the word and bash runs
+        # what follows; the walk used to read it as a comment and drop the gh.
+        rc, out, _ = self._run("cd %s && echo a\\ #; %s --fill" % (self.repo, GHPR))
+        self.assertEqual(decision(out), "deny")
+        # An escaped BACKSLASH then a real blank still starts a comment.
+        rc, out, _ = self._run("echo a\\\\ # %s" % GHPR)
+        self.assertIsNone(decision(out), out)
+
     def test_missing_shell_lib_fails_closed(self):
         # pr-gate.sh sources shell-code-only.sh for the code-only projection.
-        # Without the library it must scan the WHOLE command: a quoted mention
-        # may then over-trigger, but a real invocation can never slip through.
+        # Without the library a real invocation is DENIED, naming the file.
         import shutil
         import subprocess
         lone = os.path.join(self.sbx.dir, "lone-hooks")
@@ -411,6 +412,7 @@ class PrGateTest(unittest.TestCase):
                               input=payload, capture_output=True, text=True,
                               env=self.sbx.env())
         self.assertEqual(decision(proc.stdout), "deny", proc.stdout + proc.stderr)
+        self.assertIn("shell-code-only.sh is missing", self._reason(proc.stdout))
 
 
 class PrGateWorktreeIdentityTest(unittest.TestCase):
@@ -456,7 +458,7 @@ class PrGateWorktreeIdentityTest(unittest.TestCase):
         scen = os.path.join(self.sbx.dir, "scen.md")
         with open(scen, "w") as fh:
             fh.write("scenario 1: user sees X, PASS if Y\n")
-        for args in (("deep_review",), ("cr_cli",), ("scenarios", scen),
+        for args in (("deep_review",), ("cr_cli",), ("scenarios", scen, "--expect", "ENG-9254"),
                      ("outcome_eval",), ("tests", "--cmd", "x")):
             rc, out, err = self._gate(wt, "record", *args)
             self.assertEqual(rc, 0, out + err)

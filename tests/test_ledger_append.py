@@ -80,6 +80,26 @@ class LedgerAppendHookTest(unittest.TestCase):
             p = self._run(arg)
             self.assertNotEqual(p.returncode, 0, "arg %r should be rejected" % arg)
 
+    # jq evaluates its filter once per value of a concatenated stream, so
+    # '{"a":1}{"b":2}' passed the object gate twice and wrote two rows.
+    def test_multi_value_stream_rejected_and_writes_nothing(self):
+        for arg in ('{"a":1}{"b":2}', '{"a":1} {"b":2}', '{"a":1}\n{"b":2}', 'null {"a":1}'):
+            with self.subTest(arg=arg):
+                p = self._run(arg)
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertEqual(self._lines(), [], "a stream must write zero rows")
+                self.assertIn("2 JSON values", p.stderr)
+        p = self._run(' \n{"a":1}\n ')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self._lines()), 1)
+
+    def test_bad_split_waived_is_dropped_row_kept(self):
+        for bad in ('""', '"two\\nlines"', '"%s"' % ("x" * 201), "3"):
+            self._run('{"a":1,"split_waived":%s}' % bad)
+        self._run('{"a":2,"split_waived":"vendored tree"}')
+        rows = [json.loads(x) for x in self._lines()]
+        self.assertEqual([r.get("split_waived") for r in rows], [None] * 4 + ["vendored tree"])
+
     def test_missing_arg_exits_nonzero(self):
         self.assertNotEqual(self._run().returncode, 0)
 
