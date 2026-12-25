@@ -22,6 +22,7 @@ sys.dont_write_bytecode = True
 
 _loader = importlib.machinery.SourceFileLoader("tmp_reaper", SCRIPT)
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
+assert _spec is not None
 R = importlib.util.module_from_spec(_spec)
 _loader.exec_module(R)
 
