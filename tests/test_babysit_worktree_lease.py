@@ -627,5 +627,16 @@ class CliDefaultWatchPidTests(unittest.TestCase):
         self.assertFalse(leased, "lease not reapable after its agent died")
 
 
+class LeaseCheckFailsClosedDocTests(unittest.TestCase):
+    def test_the_cli_launch_lease_check_reads_only_unleased_as_free(self):
+        """A helper crash also exits 1, so a check on the exit code alone read
+        a broken lease guard as "unleased" and launched a review into a
+        worktree a fixer held."""
+        with open(os.path.join(REPO_ROOT, "commands", "babysit-prs.md")) as fh:
+            text = fh.read()
+        self.assertIn("FREE only on exit 1 with an `UNLEASED` line", text)
+        self.assertIn("means the lease is UNKNOWN: skip the PR this sweep", text)
+
+
 if __name__ == "__main__":
     unittest.main()
