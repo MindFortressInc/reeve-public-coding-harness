@@ -24,6 +24,8 @@ test_dead_holder_is_reaped_and_pr_becomes_selectable
     (holder confirmed dead) without waiting out the TTL, and the PR must
     become selectable again in the SAME call that discovers it.
 """
+import contextlib
+import io
 import json
 import os
 import shlex
@@ -213,6 +215,25 @@ class WorktreeLeaseInterleavingTests(unittest.TestCase):
             self.assertTrue(leased)
         finally:
             lease.release()
+
+    def test_status_reports_held_for_alongside_heartbeat_age(self):
+        # A keepalive keeps heartbeat_age tiny while the hold ages for hours;
+        # status must show both from one clock reading.
+        now = 1_000_000.0
+        base = {"host": socket.gethostname(), "pid": os.getpid(), "owner": "w1",
+                "heartbeat": now - 7}
+        for key, extra in (("held", {"started": now - 5000}), ("nostart", {})):
+            with open(os.path.join(self.tmp, "babysit-worktree-lease.%s.json" % key), "w") as f:
+                json.dump(dict(base, key=key, **extra), f)
+        out = io.StringIO()
+        with mock.patch.object(worktree_lease, "_now", return_value=now), \
+                contextlib.redirect_stdout(out):
+            rc = worktree_lease.main(["status", "--lease-dir", self.tmp,
+                                      "--ttl", "300", "--max-age", "7200"])
+        self.assertEqual(rc, 0)
+        lines = {ln.split()[0]: ln for ln in out.getvalue().splitlines()}
+        self.assertIn("heartbeat_age=7s held_for=5000s", lines["held"])
+        self.assertIn("heartbeat_age=7s held_for=-", lines["nostart"])
 
 
 class StaleReapRaceTests(unittest.TestCase):

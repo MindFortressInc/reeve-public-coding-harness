@@ -448,7 +448,9 @@ class WorktreeLease:
             reentrant = bool(existing) and existing.get("owner") == self.owner
             if reentrant:
                 # re-entrant acquire by the same owner -- not a race target,
-                # a plain overwrite is fine.
+                # a plain overwrite is fine. held_since keeps status's
+                # held_for continuous; `started` (MAX_AGE) still resets.
+                record["held_since"] = existing.get("held_since") or existing.get("started")
                 _write_atomic(self.path, record)
         if reentrant:
             return self._finish_acquire(watch_pid)
@@ -768,9 +770,14 @@ def main(argv=None):
             print("UNLEASED (no active leases)")
             return 0
         for r in leases:
-            age = int(_now() - (r.get("heartbeat") or 0))
-            print("%s owner=%s pid=%s worktree=%s heartbeat_age=%ds"
-                  % (r.get("key"), r.get("owner"), r.get("pid"), r.get("worktree") or "-", age))
+            now = _now()
+            age = int(now - (r.get("heartbeat") or 0))
+            # held_for exposes a keepalive-pinned strand: its heartbeat stays
+            # fresh while the hold keeps ageing.
+            since = r.get("held_since") or r.get("started")
+            held = "%ds" % int(now - since) if since else "-"
+            print("%s owner=%s pid=%s worktree=%s heartbeat_age=%ds held_for=%s"
+                  % (r.get("key"), r.get("owner"), r.get("pid"), r.get("worktree") or "-", age, held))
         return 0
 
     if args.cmd == "reap":
