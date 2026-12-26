@@ -32,8 +32,10 @@ FIND_EXEC = {'-exec', '-execdir', '-ok', '-okdir'}
 # a heredoc line that starts with one of these is read as a command, wherever the body goes
 LINE_CMDS = {'rm', 'sudo', 'doas', 'env', 'nohup', 'time', 'command', 'exec', 'xargs', 'find',
              'nice', 'timeout', 'for', 'if', 'while', 'until'}
-# rm in their arguments is text, or another tool's delete (git rm, aws s3 rm, a remote host's rm)
-NOT_LOCAL_RM = {'git', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'man', 'aws', 'gsutil', 'gcloud', 'ssh'}
+# rm in their arguments is text, or another tool's delete (git rm, aws s3 rm, pnpm rm), or
+# runs somewhere else (a remote host's rm, a container's)
+NOT_LOCAL_RM = {'git', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'man', 'aws', 'gsutil', 'gcloud', 'ssh',
+                'docker', 'podman', 'kubectl', 'npm', 'pnpm', 'yarn'}
 
 
 def segments(s, q=None):
