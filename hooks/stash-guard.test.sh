@@ -837,6 +837,11 @@ check "rebase -x runs an unhooked commit"   "git rebase -x 'git commit --amend -
 check "rebase --exec= runs an unhooked commit" "git rebase --exec='git commit --amend -n --no-edit' main" "$SOLO" DENY "\`-n\`"
 check "rebase -x runs a stash"              "git rebase -x 'git stash pop' main" "$WT" DENY "linked worktree"
 check "rebase -x running the tests"         "git rebase -x 'make test' main"  "$SOLO" ALLOW
+check "rebase -ix cluster"                  "git rebase -ix 'git commit --amend --no-edit --no-verify' main" "$SOLO" DENY "skips the repo's hooks"
+check "rebase -ix with the command attached" "git rebase -ix'git commit --amend --no-edit -n' main" "$SOLO" DENY "\`-n\`"
+check "rebase --ex abbreviation"            "git rebase --ex 'git commit --amend --no-edit --no-verify' main" "$SOLO" DENY "skips the repo's hooks"
+check "rebase -x body from a set variable"  "X='git commit --amend --no-edit -n'; git rebase -x \"\$X\" main" "$SOLO" DENY "\`-n\`"
+check "rebase -s value is not a cluster's x" "git rebase -s ort -Xours main"   "$SOLO" ALLOW
 check "huge GIT_CONFIG_COUNT counts every key" "GIT_CONFIG_COUNT=$(printf '0%.0s' {1..5000})1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x" "$SOLO" DENY "core.hooksPath"
 
 echo "pass=$pass fail=$fail"

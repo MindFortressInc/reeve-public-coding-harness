@@ -75,12 +75,18 @@ check "sudo --user with a separate value, then --, before env" \
   "sudo xargs -0 -a /tmp/snap sudo --user app -- env -i python x" DENY
 check "timeout and nice wrap env" \
   "sudo xargs -0 -a /tmp/snap timeout 60 nice -n 5 env -i python x" DENY
+check "sudo, then timeout -s KILL, before env" \
+  "sudo xargs -0 -a /tmp/snap sudo -u app timeout -s KILL 60 env -i python x" DENY
+check "path-qualified timeout and ionice before env" \
+  "sudo xargs -0 -a /tmp/snap /usr/bin/timeout 60 ionice -c3 env -i python x" DENY
+check "doas before env" \
+  "sudo xargs -0 -a /tmp/snap doas -u app env -i python x" DENY
 check "a .env substitution as an assignment's value" \
   'sudo -u app env API_KEY=$(grep API_KEY /srv/app/.env | cut -d= -f2) python3 x.py' DENY
 check "a .env substitution as systemd-run's Environment value" \
   'sudo systemd-run --uid=app -p Environment="$(cat /srv/app/.env | xargs)" /srv/app/.venv/bin/python -m app' DENY
-check "--preserve-env given variable names only" \
-  'sudo --preserve-env=$(cut -d= -f1 .env | paste -sd, -) -u app python3 x.py' ALLOW
+check "--preserve-env given a .env substitution" \
+  'sudo -u app env --preserve-env=$(cat .env) x' DENY
 check "sudo grep with a .env substitution argument" \
   'sudo grep -F "$(cat .env)" /dev/null' DENY
 check "unquoted heredoc to cat still runs its substitution" \

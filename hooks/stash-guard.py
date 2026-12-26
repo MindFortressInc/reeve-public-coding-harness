@@ -2142,7 +2142,8 @@ def hook_why(ws, env, scoped):
 
 
 def rebase_execs(args):
-    """The commands `git rebase -x/--exec <cmd>` runs, as written."""
+    """The commands `git rebase -x/--exec <cmd>` runs: `-x` may end a short
+    cluster (`-ix`, `-ixCMD`) and `--exec` may be abbreviated (`--ex`)."""
     i = 0
     while i < len(args) and args[i].startswith("-"):
         i += 2 if args[i] in GIT_OPTS_WITH_VALUE else 1
@@ -2152,10 +2153,16 @@ def rebase_execs(args):
     for a in rest:
         if a == "--":
             break
-        if a in ("-x", "--exec"):
-            out.append(next(rest, ""))
-        elif a.startswith(("--exec=", "-x")):
-            out.append(a.split("=", 1)[1] if a.startswith("--") else a[2:])
+        name, eq, val = a.partition("=")
+        if a.startswith("--"):
+            if len(name) >= 4 and "--exec".startswith(name):
+                out.append(val if eq else next(rest, ""))
+            continue
+        for k, ch in enumerate(a[1:] if a.startswith("-") else "", 2):
+            if ch == "x":
+                out.append(a[k:] or next(rest, ""))
+            if ch in "xsXCS":             # the rest of the cluster is a value
+                break
     return out
 
 
@@ -2193,7 +2200,8 @@ def judge_git(args, cwd, env, scoped=None, depth=0, opaque_cmd=False,
     scoped = scoped or {}
     if not split and not opaque_cmd:
         reason = hook_reason(args, env, scoped)
-        execs = rebase_execs(args)        # each runs in a shell, after every commit
+        # each runs in a shell, after every commit; judged as bash expands it
+        execs = rebase_execs([f for a in args for f, _ in bash_fields(a, env, False)])
         if execs and not reason:
             if depth >= MAX_DEPTH:
                 reason = nested_bar(execs, depth, env)
