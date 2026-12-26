@@ -15,6 +15,9 @@ prior equal window:
     every driver. Rows written before the driver field existed count as untagged.
   * escapes    — deep-review → CodeRabbit CLI escape rate for branches first
     deep-reviewed in each window, with CR coverage stated (hooks/cr-parity.py).
+  * PR size    — for PRs babysit merged in each window: review commits' net lines
+    as a share of build lines, the share of review commits that made the PR
+    smaller, trims run and lines cut, and merged SIZE_LIMIT+ line PRs with no trim.
   * housekeeping — cleanup-queue depth now (cleanup-sweep.py --count), the
     count of prlaunch-ok orphan ledgers/markers older than 7 days, and the count
     of open `Ops:` Linear tickets with no update in 14 days (skip with --no-gh).
@@ -32,6 +35,8 @@ import argparse
 import importlib.util
 import json
 import os
+import re
+import statistics
 import subprocess
 import sys
 import time
@@ -44,6 +49,24 @@ CLEANUP_SWEEP = os.path.join(HOME, ".claude", "hooks", "cleanup-sweep.py")
 CR_PARITY = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "hooks", "cr-parity.py")
 LINEAR_CLIENT = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "done-without-evidence",
                              "done_without_evidence.py")
+PR_CACHE = os.path.join(HOME, ".claude", "scorecard-pr-commits.jsonl")
+SIZE_LIMIT = 300  # trim-check.sh's LIMIT: a PR this big is trimmed before review
+# Bare "review" would also match build commits for a feature that is named Review.
+# A trim commit is never a review commit, even when its headline names the review it trims.
+REVIEW_COMMIT = re.compile(r"(?i)^(?!.*\btrim)(?=.*(?:(?-i:\bCR\b)|coderabbit|\b(deep|codex|re)[- ]review"
+                           r"|review( fix| round| pass| r\d|\)| findings)|fix\(review))")
+PR_REF = re.compile(r"(?:([\w.-]+)/)?([\w.-]+)#(\d+)")
+PR_COMMITS_QUERY = """
+query($o: String!, $r: String!, $n: Int!, $after: String) {
+  repository(owner: $o, name: $r) { pullRequest(number: $n) {
+    headRefName additions deletions
+    commits(first: 100, after: $after) {
+      nodes { commit { messageHeadline additions deletions parents { totalCount } } }
+      pageInfo { hasNextPage endCursor }
+    }
+  } }
+}
+"""
 DRIVERS = ("execute", "orchestrate", "bulldozer", "manual")
 STALE_OPS_DAYS = 14
 STALE_OPS_MAX_PAGES = 20
@@ -156,13 +179,18 @@ def aggregate(records):
     agg = {
         "bulldozer": {"shipped": 0, "resolved": 0, "failed": 0, "shipped_prs": []},
         "babysit": {"sweeps": 0, "bumps": 0, "fixes": 0, "red_ci": 0},
-        "prlaunch": {"units": 0, "cr_cli_skipped": 0, "outcome_na": 0, "prlaunch_skip": 0},
+        "prlaunch": {"units": 0, "cr_cli_skipped": 0, "outcome_na": 0, "prlaunch_skip": 0, "ratchets_unrun": 0,
+                     "ratchets_tracked": 0},
         "drivers": dict.fromkeys(DRIVERS + ("untagged",), 0),
         "wrapup": {"events": 0, "cleanup_depths": []},
         # Filled by escape_windows(): escapes bucket by a branch's FIRST
         # deep-review, which needs the whole ledger, not one window's records.
         "escapes": empty_escapes(),
+        # The PR keys are filled by pr_size() in main(): they need GitHub.
+        "size": {"trims": 0, "lines_cut": 0, "median_cut": 0, "merged": 0, "read": 0, "growth_pct": 0,
+                 "shrank_pct": 0, "untrimmed": 0, "untrimmed_refs": []},
     }
+    cuts = []
     for r in records:
         kind = classify(r)
         if kind == "bulldozer":
@@ -197,11 +225,69 @@ def aggregate(records):
                     agg["prlaunch"]["outcome_na"] += 1
                 if gates.get("prlaunch_skip") is True:
                     agg["prlaunch"]["prlaunch_skip"] += 1
+                # PRlaunch's invariants gate records these without blocking.
+                # A unit from before the gate (or with no status) is untracked, not a 0.
+                iv = gates.get("invariants_ratchets")
+                if isinstance(iv, str) and iv not in ("", "missing"):
+                    agg["prlaunch"]["ratchets_tracked"] += 1
+                if iv in ("NOT RUNNABLE", "TIMED OUT"):
+                    agg["prlaunch"]["ratchets_unrun"] += 1
+            elif r.get("event") == "trim" and not r.get("skipped"):
+                cuts.append(_int(r.get("filtered_before")) - _int(r.get("filtered_after")))
         elif kind == "wrapup":
             if r.get("event") == "cleanup_depth":
                 agg["wrapup"]["events"] += 1
                 agg["wrapup"]["cleanup_depths"].append(_int(r.get("count")))
+    if cuts:
+        agg["size"].update(trims=len(cuts), lines_cut=sum(cuts), median_cut=round(statistics.median(cuts)))
     return agg
+
+
+def merged_prs(records, default_owner=None):
+    """The (owner/name, n) PRs babysit's `merge_deploy` rows in this window say it
+    merged, lowercased. An entry can hold several refs ("a#1,b#2"). A bare repo
+    name resolves against `default_owner`; with none it is left out, never guessed."""
+    return sorted({(("%s/%s" % (owner or default_owner, name)).lower(), int(n))
+                   for r in records if classify(r) == "babysit" and r.get("event") == "merge_deploy"
+                   for p in r.get("prs") or [] for owner, name, n in PR_REF.findall(str(p))
+                   if owner or default_owner})
+
+
+def pr_size(prs, records):
+    """PR-size keys for one window. `prs` maps each merged (repo, n) to its GitHub
+    {head, raw, commits: [[headline, additions, deletions, parents]]}, or None if
+    unread; `records` is the whole ledger. As trim-check.sh's gate does, any trim
+    row counts (skipped too) and size is the largest review_round filtered count,
+    else GitHub's raw count."""
+    trimmed, filtered = set(), {}
+    for r in records:
+        # No owner: trim rows only ever carry the bare repo name (prlaunch-gate.sh path --repo).
+        key = (str(r.get("repo")).split("/")[-1].lower(), r.get("branch"))
+        if classify(r) == "prlaunch" and r.get("event") == "trim":
+            trimmed.add(key)
+        elif classify(r) == "prlaunch" and r.get("event") == "review_round" and "lines_filtered" in r:
+            filtered[key] = max(filtered.get(key, 0), _int(r.get("lines_filtered")))
+    build = review = fixes = shrank = 0
+    untrimmed = []
+    for (repo, n), pr in prs.items():
+        if pr is None:
+            continue
+        for headline, add, dele, parents in pr["commits"]:
+            if parents > 1:
+                continue
+            if REVIEW_COMMIT.search(headline):
+                review += add - dele
+                fixes += 1
+                shrank += dele > add
+            else:
+                build += add - dele
+        key = (repo.split("/")[-1], pr["head"])
+        if filtered.get(key, pr["raw"]) >= SIZE_LIMIT and key not in trimmed:
+            untrimmed.append("%s#%d" % (repo.split("/")[-1], n))
+    return {"merged": len(prs), "read": sum(p is not None for p in prs.values()), "untrimmed": len(untrimmed),
+            "untrimmed_refs": untrimmed,
+            "growth_pct": round(100.0 * review / build, 1) if build > 0 else None,
+            "shrank_pct": round(100.0 * shrank / fixes, 1) if fixes else None}
 
 
 ESCAPE_KEYS = ("deep_reviewed", "covered", "coverage_pct", "escape_branch_pct", "major_per_100",
@@ -266,6 +352,7 @@ REGRESSION_CHECKS = [
     ("babysit red_ci", ("babysit", "red_ci"), "down"),
     ("prlaunch cr_cli skips", ("prlaunch", "cr_cli_skipped"), "down"),
     ("prlaunch PRLAUNCH_SKIP", ("prlaunch", "prlaunch_skip"), "down"),
+    ("prlaunch ratchets not run", ("prlaunch", "ratchets_unrun"), "down"),
     ("CR coverage of deep-reviewed branches %", ("escapes", "coverage_pct"), "up"),
     ("deep-review branches w/ escape %", ("escapes", "escape_branch_pct"), "down"),
     ("deep-review major+ escapes per 100 branches", ("escapes", "major_per_100"), "down"),
@@ -347,6 +434,52 @@ def enrich_pr_states(shipped_prs, runner):
     return counts
 
 
+def fetch_pr(repo, n):
+    """One merged PR's head branch, raw size and per-commit counts, or None.
+    One PR per request: GraphQL 502s on a busy repo when a page holds several."""
+    owner, name = repo.split("/", 1)
+    pr, after = None, None
+    while True:
+        cmd = ["gh", "api", "graphql", "-f", "query=" + PR_COMMITS_QUERY, "-f", "o=" + owner,
+               "-f", "r=" + name, "-F", "n=%d" % n] + (["-f", "after=" + after] if after else [])
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            page = json.loads(out.stdout)["data"]["repository"]["pullRequest"]
+            if page is None:
+                return None
+            commits = [[c["commit"]["messageHeadline"], c["commit"]["additions"], c["commit"]["deletions"],
+                        c["commit"]["parents"]["totalCount"]] for c in page["commits"]["nodes"]]
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
+            print("scorecard: %s#%d unread: %r" % (repo, n, e), file=sys.stderr)
+            return None
+        pr = pr or {"head": page["headRefName"], "raw": page["additions"] + page["deletions"], "commits": []}
+        pr["commits"] += commits
+        if not page["commits"]["pageInfo"]["hasNextPage"]:
+            return pr
+        after = page["commits"]["pageInfo"]["endCursor"]
+
+
+def read_prs(refs, cache_path):
+    """fetch_pr for each ref, through an append-only JSONL cache ({key: pr} per
+    line), written per read so a killed run resumes."""
+    cache = {}
+    for d in parse_ledger(cache_path):
+        cache.update(d)
+    out = {}
+    for repo, n in refs:
+        key = "%s#%d" % (repo, n)
+        if key not in cache:
+            cache[key] = fetch_pr(repo, n)
+            if cache[key] is not None:
+                try:
+                    with open(cache_path, "a") as fh:
+                        fh.write("\n" + json.dumps({key: cache[key]}))  # newline first: a cut-off write never joins the next
+                except OSError as e:
+                    print("scorecard: %s not cached: %r" % (key, e), file=sys.stderr)
+        out[(repo, n)] = cache[key]
+    return out
+
+
 def cleanup_depth():
     """Current cleanup-queue depth via cleanup-sweep.py --count (None on error)."""
     try:
@@ -409,7 +542,7 @@ def _delta(prev, cur, better):
         return "—"
     if prev == 0:
         return "new"
-    change = (cur - prev) / prev * 100.0
+    change = (cur - prev) / abs(prev) * 100.0
     warn = ""
     if (better == "up" and change < -20) or (better == "down" and change > 20):
         warn = " ⚠"
@@ -426,9 +559,13 @@ def render(cur_agg, prev_agg, pr_states, cleanup, orphans, days, flags, now, sta
     out.append("| Area | Metric | This | Prior | Δ |")
     out.append("|---|---|--:|--:|--:|")
 
-    def row(area, metric, section, key, better):
+    def row(area, metric, section, key, better, tracked=None):
+        """A None metric, or a window whose `tracked` count is 0, shows "—", not 0."""
         cur, prev = cur_agg[section][key], prev_agg[section][key]
-        out.append("| %s | %s | %d | %d | %s |" % (area, metric, cur, prev, _delta(prev, cur, better)))
+        shown = ["%s" % v if v is not None and (tracked is None or agg[section].get(tracked)) else "—"
+                 for v, agg in ((cur, cur_agg), (prev, prev_agg))]
+        delta = "—" if "—" in shown else _delta(prev, cur, better)
+        out.append("| %s | %s | %s | %s | %s |" % (area, metric, shown[0], shown[1], delta))
 
     def note(area, text):
         out.append("| %s | %s |  |  |  |" % (area, text))
@@ -461,6 +598,7 @@ def render(cur_agg, prev_agg, pr_states, cleanup, orphans, days, flags, now, sta
         row("PRlaunch", "cr_cli skipped", "prlaunch", "cr_cli_skipped", "down")
         row("PRlaunch", "outcome_eval N/A", "prlaunch", "outcome_na", "flat")
         row("PRlaunch", "PRLAUNCH_SKIP used", "prlaunch", "prlaunch_skip", "down")
+        row("PRlaunch", "ratchets not run (Phase 1.5)", "prlaunch", "ratchets_unrun", "down", "ratchets_tracked")
     else:
         note("PRlaunch", "_no data yet — ledger empty_")
 
@@ -489,6 +627,24 @@ def render(cur_agg, prev_agg, pr_states, cleanup, orphans, days, flags, now, sta
              % (", ".join("%s %d" % kv for kv in top) or "none", e["other"]))
     else:
         note("Deep-review escapes", "_no data yet — ledger empty_")
+
+    # PR size -------------------------------------------------------------
+    s = cur_agg["size"]
+    row("PR size", "lines review added, % of build lines (target ≤10)", "size", "growth_pct", "down", "read")
+    row("PR size", "review commits that made the PR smaller, % (target ≥25)", "size", "shrank_pct", "up", "read")
+    row("PR size", "trims run", "size", "trims", "flat")
+    row("PR size", "lines cut by trims", "size", "lines_cut", "up")
+    row("PR size", "median cut per trim", "size", "median_cut", "up")
+    row("PR size", "PRs merged at %d+ lines with no trim (target 0)" % SIZE_LIMIT, "size", "untrimmed", "down",
+        "read")
+    if pr_states is None:
+        note("PR size", "merged-PR numbers: _skipped (--no-gh)_")
+    else:
+        refs = s["untrimmed_refs"]
+        note("PR size", "%d of %d PRs babysit merged read from GitHub (merge commits excluded, review commits "
+             "by headline). No trim: %s" % (s["read"], s["merged"], ", ".join(refs[:15]) or "none")
+             + (" +%d more" % (len(refs) - 15) if len(refs) > 15 else "")
+             + ("; %d bare-name PR(s) left out: set --gh-owner" % s["unresolved"] if s.get("unresolved") else ""))
 
     # Housekeeping --------------------------------------------------------
     note("Housekeeping", "cleanup queue depth now: %s" % ("n/a" if cleanup is None else cleanup))
@@ -529,6 +685,7 @@ def main(argv=None):
                     help="GitHub owner for ledger rows that record a bare repo name "
                          "(default $SCORECARD_GH_OWNER; unset → those PRs count as unknown)")
     ap.add_argument("--ledger", default=LEDGER, help="ledger path (default ~/.claude/automation-ledger.jsonl)")
+    ap.add_argument("--pr-cache", default=PR_CACHE, help="merged-PR commit cache (default %(default)s)")
     ap.add_argument("--now", default=None, help="override 'now' as ISO8601 UTC (testing)")
     args = ap.parse_args(argv)
 
@@ -549,6 +706,10 @@ def main(argv=None):
             cur_agg["bulldozer"]["shipped_prs"],
             lambda repo, pr: default_gh_runner(repo, pr, args.gh_owner),
         )
+        for window, agg in ((cur, cur_agg), (prev, prev_agg)):
+            agg["size"].update(pr_size(read_prs(merged_prs(window, args.gh_owner), args.pr_cache), records))
+            if not args.gh_owner:
+                agg["size"]["unresolved"] = len(merged_prs(window, "?")) - len(merged_prs(window))
 
     cleanup = cleanup_depth()
     orphans = orphan_markers(now)

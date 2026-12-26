@@ -11,7 +11,8 @@ AND the matched set are now computable from one file:
   t0       the branch's first deep_review row
   caught   deep_review findings on the branch
   escape   cr_cli findings with ts >= t0
-           both deduped by (file, title[:80]); smoke rows excluded
+           both deduped by (file, title[:80]) across runs, a run's own distinct
+           findings (file, line, full title) all kept; smoke rows excluded
 
 Coverage discipline: a deep-reviewed branch with no CR run at or
 after t0 is UNKNOWN, not clean, and is excluded from every rate; the coverage is
@@ -28,8 +29,20 @@ Classes are deterministic keyword/path rules seeded from a hand-labelled set of
 372 major+ escapes (2026-10-16); first match wins and the rest land in an
 explicit `other` bucket whose size is reported. No LLM, no network.
 
+Size and driver. `s1` rates count only the FIRST cr_cli gate stamp at/after
+t0. PRlaunch stamps cr_cli once after its CR loop, so that stamp spans every CR
+round before it: it is not the first CR run. Each branch is bucketed by changed
+lines on one basis, never mixed: `raw` is GitHub additions+deletions from the
+optional --sizes cache (hooks/cr-parity-sizes.py fills it; this script stays
+offline), `filtered` the lines_filtered prlaunch-gate.sh stamps on the first
+deep_review row. No size is `unknown`. The driver is the gate rows' `driver`,
+else the PRlaunch unit row joined through the cache's PR number. A branch name
+a later PR reused after a stamp is left out of both tables: gate rows carry no
+PR number to split the stamps.
+
     hooks/cr-parity.py                       # weekly trend + repo x class table
     hooks/cr-parity.py --since 2026-09-01 --json
+    hooks/cr-parity.py --sizes ~/.claude/cr-parity-sizes.json --eras 2026-11-01
 """
 import argparse
 import collections
@@ -48,6 +61,7 @@ _spec.loader.exec_module(_scorecard)
 parse_ledger, parse_ts, LEDGER = _scorecard.parse_ledger, _scorecard.parse_ts, _scorecard.LEDGER
 
 MAJOR_PLUS = ("critical", "major", "high")
+SEV_RANK = {"critical": 3, "major": 2, "high": 2, "medium": 1}  # anything else is 0
 WORKTREE_SUFFIX = re.compile(r"(\.dev-\d+|-dev\d+)$")
 TITLE_KEY = 80
 
@@ -112,10 +126,27 @@ CLASSES = [c for c, _, _ in RULES] + ["other"]
 
 PARITY_MISS_RATE = 0.05          # the proposed bar's major miss rate
 MIN_CLASS_N = 10                 # below this a class's rate is noise
+SIZE_BUCKETS = ("<200", "200-799", "800-2000", ">2000", "unknown")
+
+
+def size_bucket(n):
+    if not isinstance(n, int):
+        return "unknown"
+    return "<200" if n < 200 else "200-799" if n < 800 else "800-2000" if n <= 2000 else ">2000"
 
 
 def norm_repo(repo):
     return WORKTREE_SUFFIX.sub("", str(repo or ""))
+
+
+def cache_key(repo):
+    """The bare GitHub name, lowercased, as cr-parity-sizes.py keys it. No worktree
+    fold: only ledger labels carry worktree suffixes."""
+    return str(repo or "").split("/")[-1].lower()
+
+
+def repo_key(repo):
+    return cache_key(norm_repo(str(repo or "").split("/")[-1]))
 
 
 def norm_sev(s):
@@ -149,17 +180,55 @@ def _is_smoke(f):
             or f.get("disposition") == "waived: smoke test")
 
 
-def _dedupe(runs):
-    """[(ts, findings)] -> {(file, title[:80]): finding}, earliest run wins."""
+def distinct_findings(findings):
+    """One run's findings, {(file, line, full title or summary): finding}, smoke
+    rows left out. The same identity listed twice is one finding at the highest
+    severity it was given, whichever came first."""
     out = {}
+    for f in findings if isinstance(findings, list) else []:
+        if not isinstance(f, dict) or _is_smoke(f):
+            continue
+        ident = (str(f.get("file") or ""), str(f.get("line")), str(f.get("title") or f.get("summary") or ""))
+        if ident not in out or _sev_rank(f) > _sev_rank(out[ident]):
+            out[ident] = f
+    return out
+
+
+def _sev_rank(f):
+    return SEV_RANK.get(norm_sev(f.get("severity")), 0)
+
+
+# Which of (full title, line, major+) must agree for a finding to be an earlier
+# run's, strongest evidence first. (): the title prefix alone, re-run wording drift.
+SAME_FINDING = ((0, 1), (0, 2), (0,), (1, 2), (1,), (2,), ())
+
+
+def _dedupe(runs):
+    """[(ts, findings)] -> {(file, title[:80], n): finding}, earliest run wins.
+
+    A (file, title[:80]) key holds as many slots as any one run had distinct
+    findings for it; a later run's finding fills an existing slot by the
+    strongest evidence first (SAME_FINDING), else opens a new one. Sorted, so
+    listing order never changes which are kept."""
+    out, slots = {}, collections.defaultdict(list)  # slots: key -> [(slot, (title, line, major+))]
     for _, findings in sorted(runs, key=lambda r: r[0]):
-        for f in findings if isinstance(findings, list) else []:
-            if not isinstance(f, dict) or _is_smoke(f):
-                continue
-            file = f.get("file")
-            if not isinstance(file, str):
-                file = str(file or "")
-            out.setdefault((file, str(f.get("title") or "")[:TITLE_KEY]), f)
+        todo = [((file, text[:TITLE_KEY]), (text, line, major_plus(f.get("severity"))), f)
+                for (file, line, text), f in sorted(distinct_findings(findings).items(), key=lambda x: x[0])]
+        taken = set()
+        for same in SAME_FINDING:
+            left = []
+            for key, me, f in todo:
+                s = next((s for s, held in slots[key]
+                          if s not in taken and all(held[i] == me[i] for i in same)), None)
+                if s is None:
+                    left.append((key, me, f))
+                else:
+                    taken.add(s)
+            todo = left
+        for key, me, f in todo:  # more of this key than any earlier run held
+            s = key + (len(slots[key]),)
+            slots[key].append((s, me))
+            out[s] = f
     return out
 
 
@@ -169,22 +238,119 @@ def branches(records):
     t0 is None for a branch CR reviewed but deep-review never stamped: it is
     unknown, counted by coverage(), and never enters a rate.
     """
-    runs = collections.defaultdict(lambda: {"deep_review": [], "cr_cli": []})
+    runs = collections.defaultdict(lambda: {"deep_review": [], "cr_cli": [], "rows": []})
+    spelling = {}  # repo_key -> the first ledger spelling: `Demo` and `demo` rows are one branch
     for r in records:
         gate = r.get("gate")
-        if r.get("event") != "gate_findings" or gate not in ("deep_review", "cr_cli"):
+        if (r.get("event") != "gate_findings" or gate not in ("deep_review", "cr_cli")
+                or (gate == "cr_cli" and "skipped" in r)):  # a skipped CR run is no review
             continue
         ts, branch = parse_ts(r), r.get("branch")
         if ts is None or not branch or not isinstance(branch, str):
             continue
-        runs[(norm_repo(r.get("repo")), branch)][gate].append((ts, r.get("findings")))
+        name = norm_repo(r.get("repo"))
+        g = runs[(spelling.setdefault(repo_key(name), name), branch)]
+        g[gate].append((ts, r.get("findings")))
+        g["rows"].append((gate != "deep_review", ts, r))
     out = {}
     for key, g in runs.items():
         t0 = min((ts for ts, _ in g["deep_review"]), default=None)
-        after = [(ts, fs) for ts, fs in g["cr_cli"] if t0 is not None and ts >= t0]
+        after = sorted(((ts, fs) for ts, fs in g["cr_cli"] if t0 is not None and ts >= t0),
+                       key=lambda r: r[0])
+        # deep_review rows first, by time; a cr_cli stamp before t0 is never the driver
+        rows = [r for cr, ts, r in sorted(g["rows"], key=lambda x: x[:2]) if not cr or (t0 and ts >= t0)]
+        size = rows[0].get("lines_filtered") if rows and rows[0].get("gate") == "deep_review" else None
         out[key] = {"t0": t0, "dr": _dedupe(g["deep_review"]), "esc": _dedupe(after),
-                    "covered": bool(after)}
+                    "last": max((ts for ts, _ in g["deep_review"] + after), default=None),
+                    "stamp1": _dedupe(after[:1]), "covered": bool(after),  # esc's identity, so s1 <= every stamp
+                    "lines": {"raw": None, "filtered": size if isinstance(size, int) else None},
+                    "driver": next((r["driver"] for r in rows if isinstance(r.get("driver"), str) and r["driver"]),
+                                   None),
+                    "pr": None}
     return out
+
+
+def _pr_num(v):
+    s = str(v if v is not None else "").lstrip("#")
+    return int(s) if s.isascii() and s.isdigit() else None  # "²".isdigit(), but int() refuses it
+
+
+def _own_head(p):
+    """A fork's PR from a same-named branch is not the reviewed branch's."""
+    if p.get("isCrossRepository") is not True:
+        return True
+    owner, head = p.get("headRepositoryOwner"), p.get("headRepository")
+    login = owner.get("login") if isinstance(owner, dict) else None
+    name = head.get("name") if isinstance(head, dict) else None
+    return (all(isinstance(x, str) for x in (login, name, p.get("repo")))
+            and f"{login}/{name}".lower() == p["repo"].lower())
+
+
+def pr_index(cache):
+    """{(cache_key, headRefName): [gh pr list rows, by number]}, forks left out."""
+    out = collections.defaultdict(list)
+    for repo, prs in (cache or {}).items():
+        for p in prs if isinstance(prs, list) else []:
+            if isinstance(p, dict) and isinstance(p.get("headRefName"), str) and _own_head(p):
+                out[(cache_key(repo), p["headRefName"])].append(p)
+    for v in out.values():
+        v.sort(key=lambda p: _pr_num(p.get("number")) or 0)
+    return dict(out)
+
+
+def _closed_after(p, t):
+    """p closed at or after t. A null closedAt proves nothing: a cached open row may have closed since."""
+    closed = parse_ts({"ts": p.get("closedAt")}) if isinstance(p.get("closedAt"), str) else None
+    return closed is not None and closed >= t
+
+
+def pick_pr(prs, t0):
+    """The PR a branch's first deep-review belongs to, when the name was reused:
+    one opened before t0 and closed after it, else (PRlaunch reviews before it
+    opens the PR) the first created at/after t0, else the latest before it. No t0
+    or no createdAt: the newest PR."""
+    if not prs:
+        return None
+    created = [(parse_ts({"ts": p.get("createdAt")}), p) for p in prs]
+    if t0 is None or any(c is None for c, _ in created):
+        return prs[-1]
+    live = [x for x in created if x[0] <= t0 and _closed_after(x[1], t0)]
+    if live:
+        return max(live, key=lambda x: x[0])[1]
+    after = [x for x in created if x[0] >= t0]
+    return min(after, key=lambda x: x[0])[1] if after else max(created, key=lambda x: x[0])[1]
+
+
+def _mixed(prs, p, last):
+    """A later PR reused the name and a stamp after p opened, while p was not
+    provably open, may be the later PR's: keep the branch out of per-PR tables."""
+    opened = parse_ts({"ts": p.get("createdAt")})
+    if opened is None or last is None or last <= opened or _closed_after(p, last):
+        return False
+    return any((parse_ts({"ts": q.get("createdAt")}) or opened) > opened for q in prs)
+
+
+def apply_sizes(b, cache, records):
+    """Fill raw size and PR number from the --sizes cache, and a missing driver
+    from PRlaunch unit rows (repo, pr)."""
+    by_branch = pr_index(cache)
+    unit_driver = {}
+    for r in records:
+        if r.get("event") == "unit" and r.get("skill") == "prlaunch":
+            n = _pr_num(r.get("pr"))
+            if n is not None and isinstance(r.get("driver"), str) and r["driver"]:
+                unit_driver[(repo_key(r.get("repo")), n)] = r["driver"]
+    for (repo, branch), v in b.items():
+        prs = by_branch.get((repo_key(repo), branch))
+        p = pick_pr(prs, v.get("t0"))
+        if p:
+            v["mixed"] = _mixed(prs, p, v.get("last"))
+            v["pr"] = _pr_num(p.get("number"))
+            a, d = p.get("additions"), p.get("deletions")
+            if isinstance(a, int) and isinstance(d, int):
+                v["lines"]["raw"] = a + d
+        v["driver"] = v["driver"] or unit_driver.get((repo_key(repo), v["pr"])) or "unknown"
+    return b
 
 
 def _week(dt):
@@ -216,9 +382,84 @@ def _rates(vals):
         "with_escape_pct": _ratio(sum(1 for v in cov if v["esc"]), n),
         "escapes_per_branch": _ratio(len(esc), n),
         "major_per_branch": _ratio(sum(1 for f in esc if major_plus(f.get("severity"))), n),
+        "stamp1_major_per_branch": _ratio(_stamp1_major(cov), n),
         "dr_per_branch": _ratio(sum(len(v["dr"]) for v in cov), n),
         "disposition": {k: disp.get(k, 0) for k in ("fixed", "waived", "ticket", "none")},
     }
+
+
+def _stamp1_major(vals):
+    return sum(1 for v in vals for f in v["stamp1"].values() if major_plus(f.get("severity")))
+
+
+def parse_eras(spec):
+    """'YYYY-MM-DD[,YYYY-MM-DD...]' -> [(label, start, end)], start inclusive; '' -> one era, all."""
+    try:
+        cuts = sorted({datetime.datetime.strptime(p.strip(), "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
+                       for p in str(spec or "").split(",") if p.strip()})
+    except ValueError:
+        raise ValueError(f"--eras takes comma-separated YYYY-MM-DD dates (got {spec!r})")
+    if not cuts:
+        return [("all", None, None)]
+    bounds = [None] + cuts + [None]
+    out = []
+    for lo, hi in zip(bounds, bounds[1:]):
+        label = (f"<{hi.date()}" if lo is None else f">={lo.date()}" if hi is None
+                 else f"{lo.date()}..<{hi.date()}")
+        out.append((label, lo, hi))
+    return out
+
+
+def _era(t0, eras):
+    return next((lbl for lbl, lo, hi in eras if (lo is None or t0 >= lo) and (hi is None or t0 < hi)),
+                None)
+
+
+def size_table(b, basis, eras):
+    """era x size bucket over covered branches; every bucket listed, zero included."""
+    by = collections.defaultdict(list)
+    for v in b.values():
+        if v["t0"] is None or not v["covered"] or v.get("mixed"):
+            continue
+        e = _era(v["t0"], eras)
+        if e is None:
+            continue
+        n = (v.get("lines") or {}).get(basis)
+        by[(e, size_bucket(n))].append((v, n))
+        by[(e, "ALL")].append((v, n))
+    rows = []
+    for e, _, _ in eras:
+        era_major = _stamp1_major([v for v, _ in by[(e, "ALL")]])
+        for bucket in SIZE_BUCKETS + ("ALL",):
+            vals = by[(e, bucket)]
+            vs = [v for v, _ in vals]
+            sized = [(v, n) for v, n in vals if isinstance(n, int)]
+            lines = sum(n for _, n in sized)
+            fm = _stamp1_major(vs)
+            rows.append({"era": e, "bucket": bucket, "branches": len(vs), "stamp1_major": fm,
+                         "stamp1_major_per_branch": _ratio(fm, len(vs)),
+                         "major_per_branch": _rates(vs)["major_per_branch"],
+                         "lines": lines if sized else None,
+                         "stamp1_major_per_kloc": _ratio(1000 * _stamp1_major([v for v, _ in sized]), lines),
+                         "share": _ratio(fm, era_major)})
+    return rows
+
+
+def driver_table(b, eras):
+    by = collections.defaultdict(list)
+    for v in b.values():
+        if v["t0"] is not None and v["covered"] and not v.get("mixed"):
+            e = _era(v["t0"], eras)
+            if e is not None:
+                by[(e, v.get("driver") or "unknown")].append(v)
+    rows = []
+    for e, _, _ in eras:
+        for d in sorted({d for (ee, d) in by if ee == e}):
+            vs = by[(e, d)]
+            rows.append({"era": e, "driver": d, "branches": len(vs),
+                         "stamp1_major_per_branch": _ratio(_stamp1_major(vs), len(vs)),
+                         "major_per_branch": _rates(vs)["major_per_branch"]})
+    return rows
 
 
 def weekly(b):
@@ -302,17 +543,39 @@ def _num(x, fmt="{:.2f}"):
     return "n/a" if x is None else fmt.format(x)
 
 
-def render(weeks, cov, rows, par, bar_, since, ledger):
+def render(weeks, cov, rows, par, bar_, since, ledger, sizes=None, drivers=None, basis="raw",
+           mixed=0):
     out = [f"cr-parity: deep-review -> CodeRabbit CLI escapes  (ledger {ledger})", "",
            f"{'week':<9} {'dr_br':>6} {'cr_cov':>6} {'cov%':>5} {'w/esc%':>6} {'esc/br':>6} "
-           f"{'maj+/br':>7} {'dr/br':>5}  fixed waived ticket none"]
+           f"{'maj+/br':>7} {'s1maj/br':>8} {'dr/br':>5}  fixed waived ticket none"]
     for w in weeks:
         d = w["disposition"]
         out.append(f"{w['week']:<9} {w['deep_reviewed']:>6} {w['covered']:>6} "
                    f"{_pct(w['coverage_pct']):>5} {_pct(w['with_escape_pct']):>6} "
                    f"{_num(w['escapes_per_branch']):>6} {_num(w['major_per_branch']):>7} "
+                   f"{_num(w['stamp1_major_per_branch']):>8} "
                    f"{_num(w['dr_per_branch'], '{:.1f}'):>5}  {d['fixed']:>5} {d['waived']:>6} "
                    f"{d['ticket']:>6} {d['none']:>4}")
+    out.append("s1 = major+ in the first cr_cli gate stamp at/after the first deep-review (spans every CR "
+               "round before it, not the first CR run). maj+ = every stamp.")
+    if sizes:
+        label = ("raw = GitHub additions+deletions from --sizes" if basis == "raw"
+                 else "filtered = hooks/review-size.sh lines_filtered")
+        out += ["", f"size x era, covered branches (size basis: {label}; bases never mixed; "
+                f"{mixed} left out: a later PR reused the branch name):",
+                f"{'era':<24} {'size':<9} {'br':>5} {'s1maj':>6} {'s1maj/br':>8} {'maj+/br':>7} "
+                f"{'lines':>9} {'s1maj/1k':>8} {'share':>6}"]
+        for r in sizes:
+            out.append(f"{r['era']:<24} {r['bucket']:<9} {r['branches']:>5} {r['stamp1_major']:>6} "
+                       f"{_num(r['stamp1_major_per_branch']):>8} {_num(r['major_per_branch']):>7} "
+                       f"{'n/a' if r['lines'] is None else r['lines']:>9} "
+                       f"{_num(r['stamp1_major_per_kloc']):>8} {_pct(r['share']):>6}")
+    if drivers:
+        out += ["", "driver x era, covered branches (gate-row driver, else the unit row via --sizes):",
+                f"{'era':<24} {'driver':<14} {'br':>5} {'s1maj/br':>8} {'maj+/br':>7}"]
+        for r in drivers:
+            out.append(f"{r['era']:<24} {r['driver']:<14} {r['branches']:>5} "
+                       f"{_num(r['stamp1_major_per_branch']):>8} {_num(r['major_per_branch']):>7}")
     out.append("")
     out.append(f"coverage: {cov['covered']} of {cov['deep_reviewed']} deep-reviewed branches "
                f"({_pct(cov['coverage_pct'])}) had a CR CLI run at/after their first deep-review; "
@@ -352,7 +615,26 @@ def main(argv=None):
                                     "YYYY-MM-DD (default: 28 days before --now)")
     ap.add_argument("--now", help="override 'now' as ISO8601 UTC (testing)")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--sizes", help="PR size cache from hooks/cr-parity-sizes.py "
+                                    "({repo: [gh pr list rows]}); read only")
+    ap.add_argument("--size-basis", choices=("raw", "filtered"), default="raw",
+                    help="size column basis (default raw, the historical baseline's)")
+    ap.add_argument("--eras", default="",
+                    help="era boundaries, comma-separated YYYY-MM-DD (default: none, one era)")
     a = ap.parse_args(argv)
+    try:
+        eras = parse_eras(a.eras)
+    except ValueError as exc:
+        ap.error(str(exc))
+    cache = None
+    if a.sizes:
+        try:
+            with open(a.sizes) as fh:
+                cache = json.load(fh)
+        except (OSError, ValueError) as exc:
+            ap.error(f"--sizes {a.sizes}: {exc}")
+        if not (isinstance(cache, dict) and all(isinstance(v, list) for v in cache.values())):
+            ap.error(f"--sizes {a.sizes}: expected {{repo: [gh pr list rows]}}")
 
     now = (parse_ts({"ts": a.now}) if a.now else None) or datetime.datetime.now(datetime.timezone.utc)
     if a.since:
@@ -367,7 +649,8 @@ def main(argv=None):
     else:
         since = now - datetime.timedelta(days=28)
 
-    b = branches(parse_ledger(a.ledger))
+    records = parse_ledger(a.ledger)
+    b = apply_sizes(branches(records), cache, records)
     # CR-only branches still render: their cr_only count is the coverage gap.
     if not b and not a.json:
         print(f"cr-parity: no data -- no deep_review/cr_cli gate_findings rows in {a.ledger}")
@@ -375,11 +658,16 @@ def main(argv=None):
     weeks, cov = weekly(b), coverage(b)
     rows = class_table(b, since)
     par, bar_ = parity(rows), bar(b, since)
+    sizes, drivers = size_table(b, a.size_basis, eras), driver_table(b, eras)
+    mixed = sum(1 for v in b.values() if v["covered"] and v.get("mixed"))
     if a.json:
         print(json.dumps({"weekly": weeks, "coverage": cov, "classes": rows,
-                          "parity": par, "bar": bar_, "since": since.isoformat()}))
+                          "parity": par, "bar": bar_, "since": since.isoformat(),
+                          "size_basis": a.size_basis, "sizes": sizes, "drivers": drivers,
+                          "pr_mixed": mixed}))
     else:
-        print(render(weeks, cov, rows, par, bar_, since, a.ledger))
+        print(render(weeks, cov, rows, par, bar_, since, a.ledger, sizes, drivers, a.size_basis,
+                     mixed))
     return 0
 
 
