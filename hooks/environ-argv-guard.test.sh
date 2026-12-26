@@ -79,6 +79,10 @@ check "sudo, then timeout -s KILL, before env" \
   "sudo xargs -0 -a /tmp/snap sudo -u app timeout -s KILL 60 env -i python x" DENY
 check "path-qualified timeout and ionice before env" \
   "sudo xargs -0 -a /tmp/snap /usr/bin/timeout 60 ionice -c3 env -i python x" DENY
+check "timeout and ionice long options before env" \
+  "sudo xargs -0 -a /tmp/snap timeout --signal KILL 60 ionice --class 3 env -i python x" DENY
+check "ionice class name before env" \
+  "sudo xargs -0 -a /tmp/snap ionice -c idle env -i python x" DENY
 check "doas before env" \
   "sudo xargs -0 -a /tmp/snap doas -u app env -i python x" DENY
 check "a .env substitution as an assignment's value" \

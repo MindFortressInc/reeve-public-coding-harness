@@ -62,8 +62,9 @@ ALWAYS = re.compile(
     r"\s+(?:(?:\S*/)?(?:sudo|doas)(?:\s+(?:-[^\W_ugCDhprtUT]*[ugCDhprtUT]\s*\S+|--(?:user|group|chdir|close-from|host|prompt|role|type|other-user|command-timeout)(?:=|\s+)\S+"
     r"|--(?!(?:user|group|chdir|close-from|host|prompt|role|type|other-user|command-timeout)\b)[\w-]+(?:=\S+)?"
     r"|-[^\W_ugCDhprtUT]+))*(?:\s+--)?\s+)?"
-    r"(?:(?:\S*/)?(?:timeout(?:\s+-[sk]\s+\S+|\s+-(?![sk]\s)\S+)*\s+\S+|nice(?:\s+-n)?(?:\s+-?\d+)?"
-    r"|ionice(?:\s+-[cnp]\s*\d+|\s+-t)*|stdbuf(?:\s+-\S+)*|command|nohup)\s+)*"
+    r"(?:(?:\S*/)?(?:timeout(?:\s+(?:-[sk]|--(?:signal|kill-after))\s+\S+|\s+-(?![sk]\s|-(?:signal|kill-after)\s)\S+)*\s+\S+"
+    r"|nice(?:\s+-n)?(?:\s+-?\d+)?|ionice(?:\s+(?:-[cnpP]|--(?:class|classdata|pid|pgid|uid))\s*\S+|\s+(?:-t|--ignore))*"
+    r"|stdbuf(?:\s+-\S+)*|command|nohup)\s+)*"
     r"(?:\S*/)?env(?:\s|$)"
     # sudo / env handed a substitution that reads an env dump or env file, as a word
     # of its own or a value (`KEY=$(...)`, `-p Environment="$(...)"`, `--preserve-env=$(...)`).
