@@ -34,8 +34,8 @@ LINE_CMDS = {'rm', 'sudo', 'doas', 'env', 'nohup', 'time', 'command', 'exec', 'x
              'nice', 'timeout', 'for', 'if', 'while', 'until'}
 # rm in their arguments is text, or another tool's delete (git rm, aws s3 rm, a remote host's rm)
 NOT_LOCAL_RM = {'git', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'man', 'aws', 'gsutil', 'gcloud', 'ssh'}
-# ... and a package manager's own remove subcommand. Not `npm exec rm` (that is the host's rm),
-# nor an rm in a container, `docker run` or `docker/kubectl exec`: a bind mount is a local folder.
+# ... and a package manager's own remove subcommand. Not `npm exec rm` (that is the host's rm), nor
+# any rm run through docker, podman or kubectl: a container path can be a folder on this machine.
 PKG_REMOVE = {'npm': {'rm', 'r', 'remove', 'uninstall', 'un'}, 'pnpm': {'rm', 'remove', 'uninstall', 'un'},
               'yarn': {'remove'}}
 ROOT = ''   # the whole command, set by main()
@@ -234,15 +234,16 @@ def rm_calls(cmd, direct=True):
         while j < len(toks) and (toks[j] in KEYWORDS or ASSIGN.match(toks[j])):
             j += 1
         head = os.path.basename(toks[j]) if j < len(toks) else ''
-        if head in NOT_LOCAL_RM or toks[j + 1:j + 2] and toks[j + 1] in PKG_REMOVE.get(head, ()) \
+        if (head in NOT_LOCAL_RM or toks[j + 1:j + 2] and toks[j + 1] in PKG_REMOVE.get(head, ())) \
                 and not _redefined(head):
             continue
         for k in range(j, len(toks)):
             name = os.path.basename(toks[k].lstrip('{').lstrip('='))   # zsh {rm -rf x}, =rm
             if name == 'rm':
                 end = next((x for x in range(k + 1, len(toks)) if toks[x] in (';', '+')), len(toks))
-                # xargs git rm / env X=1 aws s3 rm: that tool's rm (but not sudo -u git rm)
-                if not any(toks[x] in NOT_LOCAL_RM and not toks[x - 1].startswith('-')
+                # xargs git rm / env X=1 aws s3 rm: that tool's rm (but not sudo -u git rm, or
+                # docker exec git rm: a container of that name)
+                if not any(toks[x] in NOT_LOCAL_RM and not toks[x - 1].startswith('-') and toks[x - 1] != 'exec'
                            and not FIND_EXEC & set(toks[x + 1:k]) for x in range(j + 1, k)):
                     marked = words(seg, True)
                     args = marked[k + 1:end] if len(marked) == len(toks) else toks[k + 1:end]
