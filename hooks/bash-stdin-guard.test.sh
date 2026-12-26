@@ -127,6 +127,9 @@ check_modifier "global substitution"  'echo $f:gs/a/b/'                 EMPTY
 # Allowed: not a modifier at all.
 check_modifier "non-modifier letter"  'git show $S:docs/x'              EMPTY
 check_modifier "PATH append"          'PATH=$PATH:/usr/bin ls'          EMPTY
+# `:W` takes a delimiter, so `[fgw]` before it is left undetected by design.
+check_modifier "f before W"           'git show $B:fWork/x'             EMPTY
+check_modifier "g before W"           'git show $B:gWork/x'             EMPTY
 
 # Which shell the CLI would pick.
 check_modifier "bash tool shell"      'git show $SHA:tests/x'           EMPTY "$BASH_"
@@ -173,8 +176,12 @@ if printf '%s' "$r" | grep -qF '${A}:src/x' && printf '%s' "$r" | grep -qF '${B}
 # Keep the table honest: the verdict must match what real zsh does to the value,
 # and the corrected form must be what restores it.  No `:W` token whose expansion
 # varies between runs belongs here: real zsh printed either the literal or stray
-# bytes for `$B:wWeb/x`, `$B:fWork/x` and `$B:gWork/x`, and `$B:Web/x` is stray
-# bytes nearly every run (zsh 5.9 reads past an unterminated `:W` delimiter).
+# bytes for `$B:wWeb/x`, and `$B:Web/x` is stray bytes nearly every run.
+# `$B:fWork/x` and `$B:gWork/x` are the same class: `W` takes `o` as
+# its delimiter, finds no closing one and reads past the string, so the result
+# follows the process's memory layout.  The environment shapes that layout, which
+# is why one SHA failed these rows on hosted macOS push runs and passed on its PR run.
+# Their hook verdict is pinned below without asking zsh.
 if command -v zsh >/dev/null 2>&1; then
   for path in tests/x src/x api/x hooks/x lib/x e2e/x run/x util/x cmd/x query/x AGENTS.md Pods/x Queries/x \
               frontend/x features/x web/x \
@@ -184,8 +191,210 @@ if command -v zsh >/dev/null 2>&1; then
     got=$(zsh -f -c "B=abc; print -r -- \"\${B}:$path\"")
     if [ "$got" = "abc:$path" ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: braced $path got $got"; fi
   done
+  # Bracing still restores the delimiter-taking shapes; only the unbraced expansion varies.
+  for path in fWork/x gWork/x; do
+    got=$(zsh -f -c "B=abc; print -r -- \"\${B}:$path\"")
+    if [ "$got" = "abc:$path" ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: braced $path got $got"; fi
+  done
 else
   echo "note: zsh not installed, the table check did not run"
+fi
+
+# ---- an unquoted `=word` under zsh is denied with the escaped command ----
+
+# Denied, with the exact fix.
+check_modifier "divider"                'echo ===== hi; echo next'           'echo \===== hi; echo next'
+check_modifier "every divider"          'echo ===; echo ==== x'              'echo \===; echo \==== x'
+check_modifier "word after the first"   'echo -- ===CR'                      'echo -- \===CR'
+check_modifier "unknown command name"   'printf "%s\n" =nosuchcmd17518'      'printf "%s\n" \=nosuchcmd17518'
+check_modifier "single-bracket test"    '[ "$a" == b ] && echo y'            '[ "$a" \== b ] && echo y'
+check_modifier "assignment value"       'SEP=====; echo "$SEP"'              'SEP=\====; echo "$SEP"'
+check_modifier "after a pipe"           'echo a|==b'                         'echo a|\==b'
+check_modifier "redirect target"        'echo a >==x'                        'echo a >\==x'
+check_modifier "inside a cmdsub"        'echo "$(echo ====)"'                'echo "$(echo \====)"'
+check_modifier "inside backticks"       'echo `echo ====`'                   'echo `echo \====`'
+check_modifier "case pattern"           'case $x in =*) echo m;; esac'       'case $x in \=*) echo m;; esac'
+check_modifier "after a quoted heredoc" $'cat <<\'EOF\'\n=====\nEOF\necho ====' $'cat <<\'EOF\'\n=====\nEOF\necho \\===='
+check_modifier "both rules in one"      'git show $S:tests/x; echo ===='     'git show ${S}:tests/x; echo \===='
+
+# Allowed: quoted, mid-word, an operator, or a real command lookup.
+check_modifier "double quoted"          'echo "=====" hi'                    EMPTY
+check_modifier "single quoted"          "echo '=====' hi"                    EMPTY
+check_modifier "escaped"                'echo \===== hi'                     EMPTY
+check_modifier "dq after a cmdsub"      'echo "$(date) ====="'               EMPTY
+check_modifier "quote then equals"      "echo 'a'==b"                        EMPTY
+check_modifier "mid-word"               'echo a=b --x==y'                    EMPTY
+check_modifier "pin is not an assignment" 'pip install pytest==9.2.0 x==1'   EMPTY
+check_modifier "divider in a loop body" 'for p in 1; do echo ======; done'   'for p in 1; do echo \======; done'
+check_modifier "assignment after a separator" 'cd /; SEP=====; echo "$SEP"' 'cd /; SEP=\====; echo "$SEP"'
+check_modifier "assignment after do"    'for r in a; do SEP=====; done'      'for r in a; do SEP=\====; done'
+# a keyword that is itself an argument does not start a command.
+check_modifier "keyword as an argument" 'echo do X==y; echo ! then K==v'     EMPTY
+check_modifier "negated assignment"     'true && ! X==y'                     'true && ! X=\=y'
+# an assignment after an assignment is still one.
+check_modifier "assignment after an assignment" 'A=1 B="x" SEP=====; echo "$SEP"' 'A=1 B="x" SEP=\====; echo "$SEP"'
+check_modifier "pin after an assignment-shaped arg" 'pip install A=1 x==1' EMPTY
+check_modifier "bare equals"            'test a = b; echo = x'               EMPTY
+check_modifier "double-bracket test"    '[[ $a == b ]] && echo y'            EMPTY
+check_modifier "regex match"            '[[ $a =~ ^x ]] && echo y'           EMPTY
+check_modifier "arithmetic"             'echo $(( a == 1 )); (( b == 2 ))'   EMPTY
+check_modifier "char class in a test"   '[[ $x == [[:digit:]] || $x == y ]] && echo y' EMPTY
+check_modifier "nested arithmetic"      '(( $((1)) == 1 )) && echo y'        EMPTY
+check_modifier "test in backticks"      'echo `[[ a == a ]] && echo y`'      EMPTY
+check_modifier "escaped break"          'echo a\ ==b \(==c'                  EMPTY
+check_modifier "divider after a test"   '[[ -n $x ]] && echo ===='           '[[ -n $x ]] && echo \===='
+check_modifier "unclosed test, then divider" '[[ -n $x; echo ===='          '[[ -n $x; echo \===='
+check_modifier "comment"                'ls # ====='                         EMPTY
+check_modifier "unquoted heredoc body"  $'cat <<EOF\n=====\nEOF'             EMPTY
+check_modifier "quoted heredoc body"    $'cat <<\'EOF\'\n=====\nEOF'         EMPTY
+check_modifier "real command lookup"    'echo =python3'                      EMPTY
+check_modifier "bash tool shell"        'echo ===== hi'                      EMPTY "$BASH_"
+
+r=$(reason 'echo ===== hi')
+if printf '%s' "$r" | grep -qF '`==== not found`' && printf '%s' "$r" | grep -qF '`\=====`'; then
+  pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: equals deny wording"; echo "  got: $r"; fi
+
+# Keep the rule honest against real zsh: each denied command aborts, each fix runs.
+if command -v zsh >/dev/null 2>&1; then
+  for c in 'echo ===== hi' 'echo -- ===CR' '[ a == a ]' 'SEP=====' 'A=1 SEP=====' 'echo a >"$SHELLS/out" ==x'; do
+    fixed=$(command_json "$c" | env -u CLAUDE_CODE_SHELL SHELL="$ZSH" python3 "$HOOK" | python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["permissionDecisionReason"].split("Corrected command:\n")[1])')
+    if ! SHELLS="$SHELLS" zsh -f -c "$c" >/dev/null 2>&1 && SHELLS="$SHELLS" zsh -f -c "$fixed" >/dev/null 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: real zsh: $c -> $fixed"; fi
+  done
+fi
+
+# ---- an unquoted `$var` as a loop list or `set --` argument under zsh ----
+
+# Denied, with each expansion rewritten to zsh's explicit split.
+check_modifier "for over a bare var"    'list="a b"; for r in $list; do echo $r; done'     'list="a b"; for r in ${=list}; do echo $r; done'
+check_modifier "for over a braced var"  'for r in ${list}; do echo "$r"; done'               'for r in ${=list}; do echo "$r"; done'
+check_modifier "set -- a bare var"      'r="rs 1"; set -- $r; echo "$1"'                     'r="rs 1"; set -- ${=r}; echo "$1"'
+check_modifier "every word, multi-line" $'for r in a $xs ${ys}\ndo\n  set -- $r x\ndone'  $'for r in a ${=xs} ${=ys}\ndo\n  set -- ${=r} x\ndone'
+check_modifier "set -- inside a loop"   'for r in a b; do set -- $r; echo $1; done'          'for r in a b; do set -- ${=r}; echo $1; done'
+check_modifier "with the modifier rule" 'for r in $list; do git show $S:tests/x; done'       'for r in ${=list}; do git show ${S}:tests/x; done'
+
+# Allowed: quoted, already split, an array, a command substitution, special, or not a list.
+check_modifier "quoted loop list"       'for r in "$list"; do echo "$r"; done'               EMPTY
+check_modifier "quoted set -- arg"      'set -- "$r"; echo "$1"'                             EMPTY
+check_modifier "already split"          'for r in ${=list}; do set -- ${=r}; done'           EMPTY
+check_modifier "command substitution"   'for f in $(ls); do echo "$f"; done'                 EMPTY
+check_modifier "backtick substitution"  'for f in `ls`; do echo "$f"; done'                  EMPTY
+check_modifier "argument inside a cmdsub" 'for j in $(gh run view 1 -R $R --json jobs); do :; done' EMPTY
+check_modifier "argument inside backticks" 'for j in `gh pr list -R $R`; do :; done'         EMPTY
+check_modifier "cmdsub next to a list"  'for j in $(echo $(id $u)) $list; do :; done'        'for j in $(echo $(id $u)) ${=list}; do :; done'
+check_modifier "array assignment"       'list=(a b); for r in $list; do echo $r; done'       EMPTY
+check_modifier "typeset -a"             'typeset -a list; list+=x; for r in $list; do :; done' EMPTY
+check_modifier "local -a among flags"   'local -ra list=(a); set -- $list'                   EMPTY
+check_modifier "read -A"                'read -rA list <<< "a b"; for r in $list; do :; done' EMPTY
+check_modifier "subscript assignment"   'arr[1]="a b"; arr[2]=c; for r in $arr; do :; done'  EMPTY
+check_modifier "scalar beside an array" 'xs=(a); s="a b"; for r in $xs $s; do :; done'       'xs=(a); s="a b"; for r in $xs ${=s}; do :; done'
+# an array declared AFTER the loop does not make its list split.
+check_modifier "array declared later"   'list="a b"; for r in $list; do echo "$r"; done; list=(c d)' 'list="a b"; for r in ${=list}; do echo "$r"; done; list=(c d)'
+# A function body can run after a later declaration, so a command that defines one keeps
+# counting every declaration (the narrow side: a miss costs nothing a deny would not).
+check_modifier "later array, func body" 'f() { for r in $list; do :; done; }; list=(c d); f' EMPTY
+check_modifier "later array, function kw" 'function f { set -- $list; }; typeset -a list; f' EMPTY
+# a function-local array leaves the top-level name a scalar.
+check_modifier "local array, top-level scalar" 'f() { local -a L=(x); }; L="a b"; for r in $L; do :; done' 'f() { local -a L=(x); }; L="a b"; for r in ${=L}; do :; done'
+check_modifier "typeset in a body"      'function f() { typeset -a L; }; set -- $L'          'function f() { typeset -a L; }; set -- ${=L}'
+check_modifier "local array, same body" 'f() { local -a L=(x); for r in $L; do :; done; }'   EMPTY
+check_modifier "typeset -g is global"   'f() { typeset -ga L; }; set -- $L'                  EMPTY
+check_modifier "plain array in a body"  'f() { L=(x); }; set -- $L'                          EMPTY
+# a caller's local array is visible in the function it calls.
+check_modifier "caller's local array"   'f() { local -a L=(x y); g; }; g() { for r in $L; do :; done; }; f' EMPTY
+# `unset` drops an array, so a later scalar splits again.
+check_modifier "unset array"            'a=(x); unset a; a="p q"; for r in $a; do :; done'  'a=(x); unset a; a="p q"; for r in ${=a}; do :; done'
+check_modifier "unset -v array"         'a=(x); unset -v b a; set -- $a'                     'a=(x); unset -v b a; set -- ${=a}'
+check_modifier "array again after unset" 'a=(x); unset a; a=(y); set -- $a'                  EMPTY
+check_modifier "unset -f is a function" 'a=(x); unset -f a; set -- $a'                       EMPTY
+check_modifier "unset as an argument"   'a=(x); echo unset a; set -- $a'                     EMPTY
+# a quoted or escaped word still occupies command position.
+check_modifier "quoted command word"    "'printf' set -- \$x; \$'echo' for r in \$l; do :; done" EMPTY
+check_modifier "quoted word, equals"    "'echo' X==y"                                        EMPTY
+check_modifier "continued line"         $'echo \\\nset -- $x'                                EMPTY
+check_modifier "set -- after a heredoc" $'cat <<\'EOF\'\nbody\nEOF\nset -- $r'              $'cat <<\'EOF\'\nbody\nEOF\nset -- ${=r}'
+check_modifier "keyword arg before set" 'printf %s then set -- $x; echo ! for r in $l; do :; done' EMPTY
+# a substitution does not end the `set --` words.
+check_modifier "scalar after a cmdsub"  'r="a b"; set -- $(printf p) `id` <(ls) $r'         'r="a b"; set -- $(printf p) `id` <(ls) ${=r}'
+check_modifier "set -- in a cmdsub"     'echo $(set -- $r) $l; (set -- $x) $y'              'echo $(set -- ${=r}) $l; (set -- ${=x}) $y'
+# `if`/`elif`/`while`/`until` start a command list.
+check_modifier "conditional lists"      'if set -- $a; then :; elif set -- $b; then :; fi; while set -- $c; do :; done; until set -- $d; do :; done' 'if set -- ${=a}; then :; elif set -- ${=b}; then :; fi; while set -- ${=c}; do :; done; until set -- ${=d}; do :; done'
+check_modifier "conditional kw as arg"  'echo if set -- $x; echo while for r in $l; do :; done' EMPTY
+# a declaration passed as an argument declares nothing.
+check_modifier "typeset as an argument" 'printf "%s\n" typeset -a xs; xs="a b"; for x in $xs; do :; done' 'printf "%s\n" typeset -a xs; xs="a b"; for x in ${=xs}; do :; done'
+check_modifier "read -A, set -A as args" 'echo read -A l set -A m; set -- $l $m'            'echo read -A l set -A m; set -- ${=l} ${=m}'
+check_modifier "typeset after then"     'if :; then typeset -a xs; fi; set -- $xs'            EMPTY
+# `builtin` runs the declaration it names.
+check_modifier "declaration after builtin" 'builtin typeset -a xs; builtin read -A ys; builtin set -A zs a; set -- $xs $ys $zs' EMPTY
+check_modifier "builtin as an argument" 'echo builtin typeset -a xs; set -- $xs'               'echo builtin typeset -a xs; set -- ${=xs}'
+check_modifier "unset after builtin"    'builtin typeset -a xs; builtin unset xs; xs="a b"; set -- $xs' 'builtin typeset -a xs; builtin unset xs; xs="a b"; set -- ${=xs}'
+check_modifier "positional params"      'for a in $@; do :; done; set -- $1 $*'              EMPTY
+check_modifier "zsh special array"      'for p in $path; do :; done'                         EMPTY
+check_modifier "operator expansion"     'set -- ${r%%:*} ${r##*:} ${#r} ${r:-x}'             EMPTY
+check_modifier "glued to text"          'for r in x$list $list/y; do :; done'                EMPTY
+check_modifier "glued by an escaped space" 'set -- pre\ $list; for r in a\ $x; do :; done'   EMPTY
+check_modifier "redirect target"        "log='a b'; set -- > \$log; set -- \$r >\$log"       "log='a b'; set -- > \$log; set -- \${=r} >\$log"
+check_modifier "process substitution"   'for f in <(cat $x) =(ls $d); do :; done'           EMPTY
+# a redirect can come before an argument, which still splits.
+check_modifier "redirect before an argument" 'r="a b"; set -- >/dev/null $r; set -- 2>&1 $r &>/dev/null $r' 'r="a b"; set -- >/dev/null ${=r}; set -- 2>&1 ${=r} &>/dev/null ${=r}'
+check_modifier "quoted redirect target" 'set -- > "$log" $r; set -- >| $log $r' 'set -- > "$log" ${=r}; set -- >| $log ${=r}'
+# a whole operator, so the `|` of `&>|` is no pipe.
+check_modifier "clobbering redirects"   'set -- &>|/dev/null $r; set -- >&| x $r >>&x $s &>>|y $t' 'set -- &>|/dev/null ${=r}; set -- >&| x ${=r} >>&x ${=s} &>>|y ${=t}'
+# zsh drops a `\` continuation, so the target is the next word.
+check_modifier "redirect target after a continuation" $'log="report one"; r="1 2"; set -- > \\\n  $log $r' $'log="report one"; r="1 2"; set -- > \\\n  $log ${=r}'
+check_modifier "command after a continuation" $'a; \\\nset -- $r' $'a; \\\nset -- ${=r}'
+# a substitution in a redirect target is part of that target.
+check_modifier "substitution in a redirect target" 'set -- >$(echo a; b) $r; set -- >"$(id a b)" $s 2>x`id -u`.log $t' 'set -- >$(echo a; b) ${=r}; set -- >"$(id a b)" ${=s} 2>x`id -u`.log ${=t}'
+check_modifier "glued to a quote"     "for r in 'pre'\$list \$list'post' \"x\"\$list; do :; done" EMPTY
+check_modifier "inside bash -c"         "bash -c 'for r in \$list; do set -- \$r; done'"     EMPTY
+check_modifier "escaped dollar"         'for r in \$list; do :; done'                        EMPTY
+check_modifier "not a for keyword"      'echo for r in $list; do :; done'                    EMPTY
+check_modifier "not set --"             'echo set -- $r; set -e $r'                          EMPTY
+check_modifier "plain argument"         'echo $list; ls $dir; git log $range'                EMPTY
+check_modifier "bash tool shell"        'for r in $list; do set -- $r; done'                 EMPTY "$BASH_"
+
+# The hook runs on every Bash call under a 10s timeout: long inputs must stay linear.
+# Each of these took 7-22s before the scans were bounded.
+if HOOK="$HOOK" python3 - <<'PY'
+import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("g", os.environ["HOOK"]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+cases = ["cat <<EOF\nx\nEOF\n" + "do set -- $x\n" * 10000, "cat <<EOF\nx\nEOF\n" + "then A==b\n" * 15000,
+         "local -" + "a" * 50000, "read -" + "A" * 50000, "for a in " * 22000,
+         "f() { local -a L; set -- $L; }; " * 3000, "do " * 50000 + "X==y",
+         "A==1 " * 20000, "set -- " + ">x " * 20000 + "$r", "set -- " + ">$( " * 20000]
+for c in cases:
+    t = time.time(); g.split_words(c); g.escape_equals(c)
+    if time.time() - t > 3:
+        sys.exit(f"slow: {c[:40]!r} took {time.time() - t:.1f}s")
+PY
+then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: long inputs stay linear"; fi
+
+r=$(reason 'for r in $list; do :; done')
+if printf '%s' "$r" | grep -qF 'come out wrong' && printf '%s' "$r" | grep -qF '`${=list}`'; then
+  pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: split deny wording"; echo "  got: $r"; fi
+
+# Run a two-PR ledger loop under real zsh: the unrewritten command must emit rejected
+# rows (the bug the test exists to catch) and the hook's rewrite must emit only good ones.
+if [ -x /bin/zsh ]; then
+  LEDGER="$SHELLS/fake-ledger"; ROWS="$SHELLS/rows"
+  cat >"$LEDGER" <<'EOF'
+#!/bin/bash
+# A ledger row is exactly <repo> <pr>: a lowercase repo slug and a PR number.
+if [ "$#" -eq 2 ] && [[ "$1" =~ ^[a-z][a-z-]*$ ]] && [[ "$2" =~ ^[0-9]+$ ]]; then echo accepted; else echo rejected; fi >>"$ROWS"
+EOF
+  chmod +x "$LEDGER"
+  for loop in 'list="rs:1 rs:2"; for r in $list; do set -- ${r%:*} ${r#*:}; "$LEDGER" "$1" "$2"; done' \
+              'list="rs:1 rs:2"; for r in $list; do p=${r/:/ }; set -- $p; "$LEDGER" "$@"; done'; do
+    fixed=$(command_json "$loop" | env -u CLAUDE_CODE_SHELL SHELL="$ZSH" python3 "$HOOK" | python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["permissionDecisionReason"].split("Corrected command:\n")[1])' 2>/dev/null)
+    : >"$ROWS"; LEDGER="$LEDGER" ROWS="$ROWS" /bin/zsh -f -c "$loop" 2>/dev/null
+    before_bad=$(grep -c rejected "$ROWS")
+    : >"$ROWS"; LEDGER="$LEDGER" ROWS="$ROWS" /bin/zsh -f -c "$fixed" 2>/dev/null
+    after_ok=$(grep -c accepted "$ROWS"); after_bad=$(grep -c rejected "$ROWS")
+    echo "zsh ledger loop: before rejected=$before_bad; after accepted=$after_ok rejected=$after_bad"
+    if [ -n "$fixed" ] && [ "$before_bad" -gt 0 ] && [ "$after_ok" = 2 ] && [ "$after_bad" = 0 ]; then
+      pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: real zsh ledger loop: $loop -> ${fixed:-<no rewrite>}"; fi
+  done
+else
+  echo "note: /bin/zsh not installed, the ledger loop check did not run"
 fi
 
 echo "pass=$pass fail=$fail"
