@@ -335,7 +335,7 @@ class CleanupSweepTest(unittest.TestCase):
             with self.subTest(cmd=cmd), mock.patch("os.path.isdir", return_value=True):
                 self.assertEqual(mod.extract_targets(cmd, "/work/repo"), want)
         # a cd that fails leaves the shell where it was
-        self.assertIsNone(mod.extract_targets("cd /nonexistent-dev23060; cd ..; rm -rf archive", "/work/repo"))
+        self.assertIsNone(mod.extract_targets("cd /nonexistent-sweep; cd ..; rm -rf archive", "/work/repo"))
         # commands that may delete on their own are followed but never become targets
         for cmd in ("git clean -fdx; rm -rf a", "find . -name x -delete; rm -rf a",
                     "git worktree remove wt; rm -rf a"):
@@ -397,8 +397,8 @@ class CleanupSweepTest(unittest.TestCase):
             ("rm -rf %s/real" % d, None),
             ("rm -rf %s/already-gone" % d, None),
             ("WT=%s/gone2; rm -rf $WT" % d, None),
-            ("rm -rf $DEV8288_UNSET", "unresolved shell variable"),
-            ("rm -rf %s/mixed $DEV8288_UNSET/x $DEV8288_UNSET/y" % d, "unresolved shell variable"),
+            ("rm -rf $SWEEP_UNSET", "unresolved shell variable"),
+            ("rm -rf %s/mixed $SWEEP_UNSET/x $SWEEP_UNSET/y" % d, "unresolved shell variable"),
             ("F=$(mktemp -d); rm -rf %s/gone3 $F" % d, "unresolved shell variable"),
             ("rm -rf /", "refused: catastrophic path"),
             ("echo nothing to delete", "no delete targets parsed"),
@@ -444,7 +444,7 @@ class CleanupSweepTest(unittest.TestCase):
         self.assertEqual(self._stats()["review_required"], 7)
 
     def test_zero_actionable_is_not_reported_as_empty(self):
-        self._seed({"ts": 1, "cwd": self.sbx.dir, "cmd": "rm -rf $DEV8288_UNSET", "reason": "x"})
+        self._seed({"ts": 1, "cwd": self.sbx.dir, "cmd": "rm -rf $SWEEP_UNSET", "reason": "x"})
         rc, out, _ = self._sweep("--count")
         self.assertEqual(out.strip(), "0")
         rc, out, _ = self._sweep()
@@ -456,21 +456,21 @@ class CleanupSweepTest(unittest.TestCase):
 
     def test_mixed_entry_shows_its_runnable_targets(self):
         d = self.sbx.dir
-        self._seed({"ts": 1, "cwd": d, "cmd": "rm -rf a $DEV8288_UNSET", "reason": "x"})
+        self._seed({"ts": 1, "cwd": d, "cmd": "rm -rf a $SWEEP_UNSET", "reason": "x"})
         row = json.loads(self._sweep("--json")[1])
         self.assertEqual(row["status"], "review_required")
         self.assertEqual(row["runnable"], [os.path.join(d, "a")])
         self.assertEqual(row["review"], [{
-            "target": os.path.join(d, "$DEV8288_UNSET"), "why": "unresolved shell variable"}])
+            "target": os.path.join(d, "$SWEEP_UNSET"), "why": "unresolved shell variable"}])
         out = self._sweep()[1]
         self.assertIn("--run would delete: %s" % os.path.join(d, "a"), out)
 
     def test_review_output_redacts_environment_values(self):
-        pat = "github_pat_11BUMSRSQ0abcdefghijklmnopqrstuvwxyz0123456789"
+        pat = "_".join(("github", "pat", "11FAKEFAKE0abcdefghijklmnopqrstuvwxyz0123456789"))
         self._seed({"ts": 1, "cwd": self.sbx.dir, "reason": "x",
-                    "cmd": "rm -rf a-$DEV8288_TOK b-$DEV8288_TOK-$DEV8288_UNSET"})
-        os.environ["DEV8288_TOK"] = pat
-        self.addCleanup(os.environ.pop, "DEV8288_TOK", None)
+                    "cmd": "rm -rf a-$SWEEP_TOK b-$SWEEP_TOK-$SWEEP_UNSET"})
+        os.environ["SWEEP_TOK"] = pat
+        self.addCleanup(os.environ.pop, "SWEEP_TOK", None)
         for args in ((), ("--json",)):
             rc, out, err = self._sweep(*args)
             self.assertEqual(rc, 0, err)
