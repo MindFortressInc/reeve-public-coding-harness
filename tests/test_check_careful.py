@@ -201,8 +201,9 @@ class CheckCarefulTest(unittest.TestCase):
         rc, out, _ = run_python_hook(self.sbx, "cleanup-sweep.py", ["--run", "0"])
         self.assertEqual(rc, 0)
         self.assertIn("redact", out.lower())
-        rc, out, _ = run_python_hook(self.sbx, "cleanup-sweep.py", ["--count"])
-        self.assertEqual(out.strip(), "1", "entry must remain queued, not auto-run")
+        rc, out, _ = run_python_hook(self.sbx, "cleanup-sweep.py", ["--stats-json"])
+        stats = json.loads(out)
+        self.assertEqual((stats["total"], stats["actionable"]), (1, 0), "entry must remain queued, not auto-run")
 
     def test_routine_rm_with_credential_cwd_never_reaches_log(self):
         # A routine/regenerable target never gets queued at all (allowed
