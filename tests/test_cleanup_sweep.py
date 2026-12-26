@@ -471,11 +471,12 @@ class CleanupSweepTest(unittest.TestCase):
                     "cmd": "rm -rf a-$SWEEP_TOK b-$SWEEP_TOK-$SWEEP_UNSET"})
         os.environ["SWEEP_TOK"] = pat
         self.addCleanup(os.environ.pop, "SWEEP_TOK", None)
-        for args in ((), ("--json",)):
+        for args in ((), ("--json",), ("--run", "0")):
             rc, out, err = self._sweep(*args)
             self.assertEqual(rc, 0, err)
             self.assertIn("a-***REDACTED***", out)
             self.assertNotIn(pat, out)
+        self.assertEqual(len(self._queue()), 1, "a review_required entry stays queued after --run")
 
     @unittest.skipUnless(shutil.which("jq"), "jq not installed")
     def test_count_feeds_wrapup_ledger_row(self):

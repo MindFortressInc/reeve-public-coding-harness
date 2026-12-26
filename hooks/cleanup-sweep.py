@@ -580,7 +580,7 @@ def refusal(p):
     # A glob is checked after expansion: each hit, and the folder it empties (~/*).
     hits = [x for h in glob.glob(ap) for x in (h, os.path.dirname(h))] if glob.has_magic(ap) else []
     if any(map(_is_catastrophic, [ap] + hits)):
-        return ap, "refused: catastrophic path"
+        return _redact(ap), "refused: catastrophic path"
     return None
 
 
@@ -657,14 +657,17 @@ def run_entry(entries, n):
         print(f"    ⚠ {review[0][1]} — left in queue for manual review, not auto-run")
         return False
     deleted, missing, errors, skipped = delete_targets(targets)
-    for h, label in deleted:
-        print(f"    ✓ deleted: {h} — {label}")
+    for h, label in deleted:   # paths can hold expanded env values: display them redacted
+        print(f"    ✓ deleted: {_redact(h)} — {label}")
     for ap in missing:
-        print(f"    · already gone: {ap}")
+        print(f"    · already gone: {_redact(ap)}")
     for h, msg in errors:
-        print(f"    ✗ error: {h} — {msg}")
+        print(f"    ✗ error: {_redact(h)} — {_redact(str(msg))}")
     for p, why in skipped:
-        print(f"    ⚠ skipped: {p} — {why}")
+        print(f"    ⚠ skipped: {_redact(p)} — {why}")
+    if review:                 # a review_required entry leaves only by --remove
+        print(f"    → kept entry [{n}] for review: {review[0][1]}; --remove drops it once checked by hand")
+        return False
     if errors or skipped:
         print(f"    → kept entry [{n}] (unresolved targets above); --remove drops it once checked by hand")
         return False
