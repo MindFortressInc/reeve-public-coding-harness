@@ -455,8 +455,11 @@ def fetch_pr(repo, n):
         pr = pr or {"head": page["headRefName"], "raw": page["additions"] + page["deletions"], "commits": []}
         pr["commits"] += commits
         cursor = page["commits"]["pageInfo"]["endCursor"]
-        if not page["commits"]["pageInfo"]["hasNextPage"] or not cursor or cursor == after:
-            return pr  # a missing or repeated cursor would refetch one page forever
+        if not page["commits"]["pageInfo"]["hasNextPage"]:
+            return pr
+        if not cursor or cursor == after:  # refetching would loop forever; a partial read is not cached
+            print("scorecard: %s#%d unread: bad commits cursor %r" % (repo, n, cursor), file=sys.stderr)
+            return None
         after = cursor
 
 

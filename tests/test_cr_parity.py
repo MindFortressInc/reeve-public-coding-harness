@@ -717,7 +717,8 @@ class SizesFetchTests(unittest.TestCase):
         self.assertEqual(open(victim).read(), "keep me\n")
 
     def test_an_invalid_existing_cache_is_never_merged_into(self):
-        for doc in ({"other": "bad"}, [1, 2], {"other": {"number": 1}}, {"other": [1]}, {"other": [{"x": 1}]}):
+        for doc in ({"other": "bad"}, [1, 2], {"other": {"number": 1}}, {"other": [1]}, {"other": [{"x": 1}]},
+                    {"CI-Tools": [{"number": 1, "repo": "Other/CI-Tools"}]}):  # a name cr-parity would fold
             with open(self.out, "w") as fh:
                 json.dump(doc, fh)
             before = open(self.out).read()

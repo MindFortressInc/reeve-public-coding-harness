@@ -83,8 +83,8 @@ def main(argv=None):
                 with open(a.out) as fh:
                     cache = json.load(fh)
                 if not (isinstance(cache, dict) and all(
-                        isinstance(v, list) and all(isinstance(r, dict) and type(r.get("number")) is int for r in v)
-                        for v in cache.values())):
+                        k == key(k) and isinstance(v, list) and all(isinstance(r, dict) and type(r.get("number")) is int for r in v)
+                        for k, v in cache.items())):
                     raise RuntimeError(f"{a.out} is not a sizes cache ({{name: [rows]}}); left as it was")
             for name, repo in full.items():
                 old = cache.get(name, [])

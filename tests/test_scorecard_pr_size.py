@@ -93,7 +93,7 @@ class PrSizeTests(unittest.TestCase):
             "nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}}
         same = mock.Mock(stdout=json.dumps({"data": {"repository": {"pullRequest": pr}}}))
         with mock.patch.object(scorecard.subprocess, "run", side_effect=[same, same, same]) as run:
-            self.assertIsNotNone(scorecard.fetch_pr("o/r", 1))
+            self.assertIsNone(scorecard.fetch_pr("o/r", 1))  # partial: left unread, so not cached
         self.assertEqual(run.call_count, 2)
 
     def test_bare_names_with_no_owner_are_counted_not_hidden(self):
