@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""PreToolUse(Bash) hook: deny mutating `git stash` where refs/stash is shared.
+"""PreToolUse(Bash) hook: deny mutating `git stash` where refs/stash is shared,
+and deny git commands that switch off the repo's own hooks.
 
 `refs/stash` is ONE ref per repository, shared by every worktree of a clone.
 With parallel agents each in their own worktree, a `git stash pop` takes
@@ -108,6 +109,25 @@ earlier `-u` / `-i` in that env removes is denied (GNU and BSD env differ).
 A crash exits non-zero, which Claude Code treats as a non-blocking error
 (fail open), like the other Bash hooks here; a command
 nested too deeply to parse is denied instead when it may spell a stash.
+
+Hook bypass: agent workers made commits and hand-resolved merges with
+`--no-verify` or `-c core.hooksPath=/dev/null`, so the repo's hooks never ran
+on what they pushed. Denied, in any repo: `git commit|merge|pull|rebase|am|
+push|cherry-pick|revert` given `--no-verify` (or an abbreviation of it),
+`git commit|am -n` (also inside a short cluster such as `-anm`), or a
+core.hooksPath override through `-c`, `--config-env`, GIT_CONFIG_PARAMETERS
+or an active GIT_CONFIG_KEY_<n>. `-n` is not a hook switch for the other
+subcommands (`merge -n` is --no-stat, `push -n` is --dry-run). Same parser,
+so a message that merely mentions --no-verify is not a flag. Words expand the
+way bash's do: a quoted part never splits, an unquoted tracked `$VAR`,
+`${VAR:-word}` or `${VAR-word}` splits on whitespace, and a variable the hook
+cannot see is judged both kept and vanished. A `rebase -x/--exec` command is
+judged as the shell script it is. Known gaps: a persistent
+`git config core.hooksPath ...`, git run from a script file, a custom $IFS,
+a flag in a variable that a step that may not have run set, a flag produced by
+a `$(...)` or a brace expansion, and hook frameworks' own skip variables
+(`HUSKY=0`, `SKIP=`). An ANSI-C `$'...'` message holding `\'` is mis-split,
+so a later `-n` in it is denied.
 """
 import json
 import os
@@ -259,6 +279,37 @@ ALTERNATIVES = (
     "really needs a stash can run it in their own terminal."
 )
 
+# $NAME, ${NAME}, and the default-value forms ${NAME:-word} / ${NAME-word}.
+PARAM = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?-)([^${}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
+# Subcommands where `-n` is --no-verify, with their short options that take a
+# value (the rest of a cluster, or the next word) and those whose optional
+# value can only be attached.
+SHORT_N = {"commit": ("mFCct", "Su"), "am": ("Cp", "S")}
+# Subcommands that run repo hooks, and so can be told to skip them.
+HOOKED = {"commit", "merge", "pull", "rebase", "am", "push", "cherry-pick", "revert"}
+# Options whose value is the NEXT word, so `-m -n` or `-m --no-verify` (a
+# message) is not read as a flag. Per subcommand, because one spelling means
+# different things: `merge --squash` and `rebase -m` take no value.
+VALUE_OPTS = {
+    "commit": {"-m", "-F", "-C", "-c", "-t", "--message", "--file",
+               "--reuse-message", "--reedit-message", "--template", "--author",
+               "--date", "--fixup", "--squash", "--cleanup", "--trailer",
+               "--pathspec-from-file"},
+    "merge": {"-m", "-F", "-s", "-X", "--message", "--file", "--strategy",
+              "--strategy-option", "--cleanup", "--into-name"},
+    "am": {"-C", "-p", "--quoted-cr", "--whitespace", "--directory", "--exclude",
+           "--include", "--patch-format", "--resolvemsg"},
+}
+DEFAULT_VALUE_OPTS = {"-s", "-X", "-x", "-o", "--strategy", "--strategy-option",
+                      "--onto", "--exec", "--push-option", "--repo",
+                      "--receive-pack"}
+HOOKS_ALTERNATIVES = (
+    "A repo's git hooks are its own gate on what gets committed and pushed. "
+    "Run the command with hooks on. If a hook fails, fix what it reports, or "
+    "stop and report the failure. A human who really needs to skip a hook can "
+    "run it in their own terminal."
+)
+
 
 class Unresolved(Exception):
     """The repo a stash targets cannot be determined statically."""
@@ -268,7 +319,14 @@ class TooDeep(Exception):
     """The command nests `$(...)` / backquotes past MAX_NEST."""
 
 
-class Lit(str):
+class Word(str):
+    """A word as parsed; `raw` is its text before quote removal, so the
+    hook-bypass check can expand and split it the way bash does (None for a
+    word an expansion produced)."""
+    raw = None
+
+
+class Lit(Word):
     """A word in which a `$` was quoted or escaped, so the shell expanded
     none of it there, while quote removal makes it look expandable. `full`:
     every `$` in it was, so the shell expanded nothing in it."""
@@ -495,9 +553,8 @@ def words(seg):
         text = "".join(raw)
         w = "".join(shlex.split(text, posix=True))
         lit, full = literal_dollar(text) if "$" in w else (False, False)
-        if lit:
-            w = Lit(w)
-            w.full = full
+        w = (Lit if lit else Word)(w)
+        w.full, w.raw = full, text
         raw = []
         if pending is None:
             out.append(w)
@@ -1921,6 +1978,224 @@ def blocked(label, why):
             f"by default. " + ALTERNATIVES)
 
 
+def bash_fields(w, env, vanish):
+    """The words bash makes of the parsed word `w`, each as (text, whether
+    part of it could not be expanded, kept as written). A quoted part never
+    splits; an unquoted tracked $VAR splits on whitespace, and a word left
+    empty vanishes unless part of it was quoted. A var the hook cannot see
+    is kept as written, or with `vanish` expands to nothing."""
+    raw = getattr(w, "raw", None)
+    if raw is None or ("$" not in raw and "`" not in raw):
+        return [(str(w), False)]
+    out, cur, state = [], [], {"keep": False, "doubt": False}
+
+    def flush():
+        if "".join(cur) or state["keep"]:
+            out.append(("".join(cur), state["doubt"]))
+        cur.clear()
+        state["keep"] = state["doubt"] = False
+
+    def value(m):
+        name, op, default = m.group(1) or m.group(4), m.group(2), m.group(3)
+        v = env.get(name)
+        if v == UNCERTAIN or (v is not None and not isinstance(v, str)):
+            return None
+        if op and (v is None or (op == ":-" and v == "")):
+            return default, True
+        if v is None:
+            return ("", False) if vanish else None
+        return v, False
+
+    def walk(s, quoted):
+        i, q = 0, quoted
+        while i < len(s):
+            c = s[i]
+            if q is None and c == "'":
+                j = s.find("'", i + 1)
+                j = len(s) if j < 0 else j
+                cur.append(s[i + 1:j])
+                state["keep"], i = True, j + 1
+            elif c == '"' and q in (None, '"'):
+                q = None if q else '"'
+                state["keep"] = True
+                i += 1
+            elif c == "\\":
+                nxt = s[i + 1:i + 2]
+                cur.append(nxt if q is None or nxt in '$`"\\' else c + nxt)
+                i += 2
+            elif c == "`" or s.startswith("$(", i):
+                j = close_backtick(s, i + 1) + 1 if c == "`" else close_paren(s, i + 2) + 1
+                cur.append(s[i:j])
+                state["doubt"], i = True, j
+            elif c == "$" and (m := PARAM.match(s, i)):
+                got = value(m)
+                if got is None:
+                    cur.append(m.group(0))
+                    state["doubt"] = True
+                elif got[1]:              # a default word: its own quoting holds
+                    walk(got[0], q)
+                elif q:
+                    cur.append(got[0])
+                else:
+                    parts = re.split(r"[ \t\n]+", got[0])
+                    cur.append(parts[0])
+                    for part in parts[1:]:
+                        flush()
+                        cur.append(part)
+                i = m.end()
+            else:
+                if c == "$":
+                    state["doubt"] = True     # $1, ${#x}, ${x#y}: not expanded here
+                cur.append(c)
+                i += 1
+
+    walk(raw, None)
+    flush()
+    return out
+
+
+def hook_why(ws, env, scoped):
+    """(subcommand, why `git <ws>` skips the repo's hooks) or None. `ws` are
+    (word, unresolved) pairs from bash_fields()."""
+    i, why = 0, None
+    while i < len(ws) and ws[i][0].startswith("-"):
+        name, eq, inline = ws[i][0].partition("=")
+        value, doubt = None, ws[i][1]
+        if name in GIT_OPTS_WITH_VALUE:
+            if eq:
+                value, i = inline, i + 1
+            else:
+                value, doubt = ws[i + 1] if i + 1 < len(ws) else ("", False)
+                i += 2
+        else:
+            i += 1
+        if name in ("-c", "--config-env") and value is not None and not why:
+            key = value.split("=", 1)[0]
+            if doubt and ("=" not in value or re.search(r"[$`]", key)):
+                why = f"`{name} {value}` cannot be resolved"
+            elif key.strip().lower() == "core.hookspath":
+                why = f"`{name} {value}` overrides core.hooksPath"
+    if i >= len(ws) or ws[i][0] not in HOOKED:
+        return None
+    sub = ws[i][0]
+    if why:
+        return sub, why
+    try:
+        proc = exported_env(env, scoped)
+    except Unresolved:
+        proc = {}
+    # git reads GIT_CONFIG_KEY_<n> only for n < GIT_CONFIG_COUNT, and none
+    # without it; a count it cannot read counts every key (fail closed).
+    count = proc.get("GIT_CONFIG_COUNT")
+    if count is not None:
+        digits = count.lstrip("0")
+        count = float("inf") if not re.fullmatch(r"[0-9]*", count) or len(digits) > 9 \
+            else int(digits or "0")
+    for k, v in proc.items():
+        idx = re.fullmatch(r"GIT_CONFIG_KEY_(0|[1-9][0-9]{0,8})", k)
+        if k != "GIT_CONFIG_PARAMETERS" and not (idx and count is not None
+                                                 and int(idx.group(1)) < count):
+            continue
+        if v == UNCERTAIN or not isinstance(v, str):
+            v = scoped.get(k)             # judge its text: a `$` in a value is harmless
+            if not isinstance(v, str):
+                return sub, f"{k} cannot be resolved"
+        # GIT_CONFIG_PARAMETERS holds 'key=value' or 'key'='value' entries
+        keys = [m.group(1).split("=", 1)[0] for m in re.finditer(r"'([^']*)'(?:='[^']*')?", v)] \
+            if k == "GIT_CONFIG_PARAMETERS" else [v]
+        if any(re.search(r"[$`]", key) for key in keys) or (not keys and "$" in v):
+            return sub, f"{k} cannot be resolved"
+        if any(key.strip().lower() == "core.hookspath" for key in keys) or \
+                (not keys and "core.hookspath" in v.lower()):
+            return sub, f"{k} overrides core.hooksPath"
+    takes = VALUE_OPTS.get(sub, DEFAULT_VALUE_OPTS)
+    flag, args = None, iter(w for w, _ in ws[i + 1:])
+    for a in args:
+        if a == "--":
+            break
+        if not a.startswith("-") or a == "-":
+            continue
+        if a.startswith("--"):
+            name = a.split("=", 1)[0]
+            # git takes any unambiguous prefix: `--mess` is --message
+            if "=" not in a and len(name) > 2 and any(o.startswith(name) for o in takes):
+                next(args, None)
+            elif len(name) >= len("--no-v") and "--no-verify".startswith(name):
+                flag = name
+            elif name == "--verify":
+                flag = None
+            continue
+        if a in takes:
+            next(args, None)
+            continue
+        valued, optional = SHORT_N.get(sub, ("", ""))
+        for k, ch in enumerate(a[1:], 2):
+            if ch == "n" and sub in SHORT_N:
+                flag = "-n"
+            elif ch in valued:            # the rest of the cluster is its value
+                if k == len(a):           # ... or, at the end, the next word is
+                    next(args, None)
+                break
+            elif ch in optional:          # optional value, attached only
+                break
+    return (sub, f"`{flag}` skips the repo's hooks") if flag else None
+
+
+def rebase_execs(args):
+    """The commands `git rebase -x/--exec <cmd>` runs: `-x` may end a short
+    cluster (`-ix`, `-ixCMD`) and `--exec` may be abbreviated (`--ex`)."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in GIT_OPTS_WITH_VALUE else 1
+    if args[i:i + 1] != ["rebase"]:
+        return []
+    out, rest = [], iter(args[i + 1:])
+    for a in rest:
+        if a == "--":
+            break
+        name, eq, val = a.partition("=")
+        if a.startswith("--"):
+            if len(name) >= 4 and "--exec".startswith(name):
+                out.append(val if eq else next(rest, ""))
+            continue
+        for k, ch in enumerate(a[1:] if a.startswith("-") else "", 2):
+            if ch == "x":
+                out.append(a[k:] or next(rest, ""))
+            if ch in "xsXCS":             # the rest of the cluster is a value
+                break
+    return out
+
+
+def exec_cwd(args, cwd, env):
+    """Where `git <options> rebase -x` runs its commands: the folder after each
+    -C, or None (unknown) when --git-dir / --work-tree pick the repo."""
+    i = 0
+    try:
+        while i < len(args) and args[i].startswith("-"):
+            if args[i].partition("=")[0] in ("--git-dir", "--work-tree"):
+                return None
+            if args[i] == "-C" and i + 1 < len(args):
+                cwd = resolve(args[i + 1], cwd, env, physical=True)
+            i += 2 if args[i] in GIT_OPTS_WITH_VALUE else 1
+    except Unresolved:
+        return None
+    return cwd
+
+
+def hook_reason(args, env, scoped):
+    """Deny reason when `git <args>` runs a hooked subcommand with the repo's
+    hooks switched off, else None. A var the hook cannot see is judged both
+    kept as written and expanded to nothing, since bash drops an unquoted
+    unset one (`--no-verify -m $UNSET --verify` commits unhooked)."""
+    for vanish in (False, True):
+        got = hook_why([f for a in args for f in bash_fields(a, env, vanish)], env, scoped)
+        if got:
+            tail = " once an unset variable expands to nothing" if vanish else ""
+            return (f"[stash-guard] Blocked `git {got[0]}` with hooks disabled: "
+                    f"{got[1]}{tail}. " + HOOKS_ALTERNATIVES)
+    return None
+
+
 def judge_git(args, cwd, env, scoped=None, depth=0, opaque_cmd=False,
               split=False):
     """Deny reason for one git invocation's argv (after `git`), or None.
@@ -1936,8 +2211,28 @@ def judge_git(args, cwd, env, scoped=None, depth=0, opaque_cmd=False,
     expansion leads with an option (`opts='-C /wt'; git $opts stash`) is
     reparsed as the options it splits into (`split` marks that pass), which
     a quoted `"$opts"` would not be: git then rejects the option, so judging
-    it split only ever denies more."""
+    it split only ever denies more. A hooked subcommand run with the repo's
+    hooks switched off is denied first (hook_reason())."""
     scoped = scoped or {}
+    if not split and not opaque_cmd:
+        reason = hook_reason(args, env, scoped)
+        # each runs in a shell, after every commit; judged as bash expands it
+        fields = [f for a in args for f, _ in bash_fields(a, env, False)]
+        execs = rebase_execs(fields)
+        if execs and not reason:
+            if depth >= MAX_DEPTH:
+                reason = nested_bar(execs, depth, env)
+            else:
+                try:
+                    body_env = exported_env(env, scoped)
+                except Unresolved as e:
+                    reason = body_unresolved(execs, e)
+                else:
+                    run_cwd = exec_cwd(fields, cwd, env)
+                    reason = next(filter(None, (judge(b, run_cwd, dict(body_env), depth + 1)
+                                                for b in execs)), None)
+        if reason:
+            return reason
     target, git_dir, work_tree, configs, i = cwd, None, None, [], 0
     pending_unresolved = config_unresolved = exec_opt = None
     while i < len(args) and args[i].startswith("-"):

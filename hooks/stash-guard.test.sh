@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tests for stash-guard.py -- run: bash hooks/stash-guard.test.sh
+# Tests for stash-guard.py (git stash + hook bypass) -- run: bash hooks/stash-guard.test.sh
 # Builds throwaway repos (a main checkout with one linked worktree, a solo repo
 # with none, and a plain directory) and feeds the hook real PreToolUse payloads.
 # Nothing here ever runs `git stash`; the hook is only asked to judge it.
@@ -21,6 +21,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY G
 # checks below still pick their own config dirs.
 export HOME="$T/home" GIT_CONFIG_NOSYSTEM=1; mkdir -p "$HOME"
 unset XDG_CONFIG_HOME GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+unset NOPE_UNSET_VAR F                    # the hook-bypass checks below expect these unset
 
 g() { git -c user.email=t@t -c user.name=t -c init.defaultBranch=main "$@" >/dev/null 2>&1; }
 MAIN="$T/main"; WT="$T/main.wt"; SOLO="$T/solo"; PLAIN="$T/plain"
@@ -634,6 +635,217 @@ if [ $rc -eq 0 ] && [ -z "$out" ]; then pass=$((pass+1)); echo "ok   ALLOW  non-
 # --- garbage stdin never crashes the hook
 out=$(printf 'not json' | python3 "$HOOK" 2>/dev/null); rc=$?
 if [ $rc -eq 0 ] && [ -z "$out" ]; then pass=$((pass+1)); echo "ok   ALLOW  garbage stdin"; else fail=$((fail+1)); echo "FAIL: garbage stdin (rc=$rc)"; fi
+
+# --- hook bypass on commit/merge/push: denied in ANY repo, worktree or not
+check "commit --no-verify"                  "git commit --no-verify -m wip"   "$SOLO" DENY "skips the repo's hooks"
+check "commit -n"                           "git commit -n -m wip"            "$SOLO" DENY "\`-n\`"
+check "commit -n in a short cluster"        "git commit -anm wip"             "$SOLO" DENY "\`-n\`"
+check "commit --no-verify abbreviated"      "git commit --no-veri -m wip"     "$SOLO" DENY
+check "merge --no-verify"                   "git merge --no-verify origin/main" "$WT" DENY "hooks disabled"
+check "-c core.hooksPath=/dev/null commit"  "git -c core.hooksPath=/dev/null commit -m x" "$SOLO" DENY "core.hooksPath"
+check "-c hookspath, any case, on merge"    "git -c CORE.HOOKSPATH=/dev/null merge --no-edit main" "$WT" DENY "core.hooksPath"
+check "--config-env hooksPath"              "git --config-env=core.hooksPath=NULLP commit -m x" "$SOLO" DENY "core.hooksPath"
+check "-c via shell variable"              "CFG=core.hooksPath=/dev/null; git -c \"\$CFG\" commit -m x" "$SOLO" DENY "core.hooksPath"
+check "-c unresolvable var fails closed"    "git -c \"\$NOPE_UNSET_VAR\" commit -m x" "$SOLO" DENY "cannot be resolved"
+check "-c resolved var, other key"          "CFG=commit.gpgsign=false; git -c \"\$CFG\" commit -m x" "$SOLO" ALLOW
+check "GIT_CONFIG_KEY_0 prefix"             "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x" "$SOLO" DENY "GIT_CONFIG_KEY_0"
+check "GIT_CONFIG_PARAMETERS export"        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; git commit -m x" "$SOLO" DENY "GIT_CONFIG_PARAMETERS"
+check "GIT_CONFIG_KEY_0 via a variable"     "KEY=core.hooksPath; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=\"\$KEY\" GIT_CONFIG_VALUE_0=/dev/null git commit -m x" "$SOLO" DENY "GIT_CONFIG_KEY_0"
+check "am -n"                               "git am -n series.mbox"           "$WT" DENY "\`-n\`"
+check "am -s --no-verify"                   "git am -s --no-verify series.mbox" "$WT" DENY
+check "am --no-v (short abbreviation)"      "git am --no-v series.mbox"       "$WT" DENY
+check "--no-verify via a variable"         "F=--no-verify; git commit \"\$F\" -m x" "$SOLO" DENY "--no-verify"
+check "-c var expands before a scoped reassign" "CFG=core.hooksPath=/dev/null; CFG=color.ui=auto git -c \"\$CFG\" commit -m x" "$SOLO" DENY "core.hooksPath"
+check "push --no-verify"                    "git push --no-verify origin HEAD" "$WT" DENY
+check "pull --no-verify"                    "git pull --no-verify"             "$WT" DENY
+check "rebase --no-verify"                  "git rebase --no-verify main"      "$WT" DENY
+check "-C repo -c hooksPath merge"          "git -C $WT -c core.hooksPath=/dev/null merge main" "$PLAIN" DENY
+check "after && in chain"                   "git add -A && git commit --no-verify -m x" "$SOLO" DENY
+check "inside bash -c"                      "bash -c 'git commit -n -m x'"     "$SOLO" DENY
+check "scoped var passed into bash -c"      "F=--no-verify bash -c 'git commit \"\$F\" -m x'" "$SOLO" DENY "--no-verify"
+check "unquoted var splits into flags"      "FLAGS='--no-verify -m'; git commit \$FLAGS x" "$SOLO" DENY "--no-verify"
+check "unquoted message var splits"         "M='x --no-verify'; git commit -m \$M" "$SOLO" DENY "--no-verify"
+check "abbreviated --message eats --verify" "git commit -n --mess --verify"   "$SOLO" DENY "\`-n\`"
+check "-c \${CFG:-default} hooksPath"       "CFG=; git -c \"\${CFG:-core.hooksPath=/dev/null}\" commit -m x" "$SOLO" DENY "core.hooksPath"
+check "-c \${CFG-default}, CFG unset"       "git -c \"\${NOPE_UNSET_VAR-core.hooksPath=/dev/null}\" commit -m x" "$SOLO" DENY "core.hooksPath"
+check "-c unsupported expansion fails closed" "CFG=x; git -c \"\${CFG#x}core.hooksPath=/dev/null\" commit -m x" "$SOLO" DENY "cannot be resolved"
+check "not a git repo is still denied"      "git commit --no-verify -m x"      "$PLAIN" DENY
+check "unset var cannot shift --verify onto -m" "git commit --no-verify -m \$NOPE_UNSET_VAR --verify" "$SOLO" DENY "unset variable"
+check "subcommand from a variable"          "SUB=commit; git \"\$SUB\" --no-verify -m x" "$SOLO" DENY "--no-verify"
+check "stash subcommand from a variable"    "S=stash; git \"\$S\" pop"          "$WT" DENY "linked worktree"
+check "global -c from a split variable"    "OPTS='-c core.hooksPath=/dev/null'; git \$OPTS commit -m x" "$SOLO" DENY "core.hooksPath"
+check "global -C from a variable, then stash" "OPTS=\"-C $WT\"; git \$OPTS stash pop" "$PLAIN" DENY "linked worktree"
+check "bash -lc body is scanned"            "bash -lc 'git commit -n -m x'"    "$SOLO" DENY "-n"
+check "sh -ec body is scanned"              "sh -ec 'git commit --no-verify -m x'" "$SOLO" DENY "--no-verify"
+check "bash -xc stash body is scanned"      "bash -xc 'git stash pop'"         "$WT" DENY "linked worktree"
+check "quoted fragment does not split"      "E=; git commit --no-verify -m \"message --verify\"\$E" "$SOLO" DENY "--no-verify"
+check "empty quoted part is still a word"   "E=; git commit -m \"\"\$E --no-verify" "$SOLO" DENY "--no-verify"
+check "reason says fix or stop"             "git commit -n -m x"               "$SOLO" DENY "stop and report"
+check "flag after an unquoted \$(...)"      "git commit -m \$(echo x) --no-verify" "$SOLO" DENY "--no-verify"
+check "flag after a backtick substitution"  "git commit -m \`echo x\` -n"     "$SOLO" DENY "\`-n\`"
+check "nested substitution body is scanned" "echo \$(echo \$(git stash pop))" "$WT" DENY "linked worktree"
+check "backtick body is scanned"            "x=\`git stash create\`"          "$WT" DENY "linked worktree"
+check "cd inside \$(...) does not leak"     "x=\$(cd $SOLO && pwd); git stash pop" "$WT" DENY "linked worktree"
+check "unset var before commit vanishes"    "git \$NOPE_UNSET_VAR commit -n -m x" "$SOLO" DENY "\`-n\`"
+check "unset var before stash vanishes"     "git \$NOPE_UNSET_VAR stash pop"   "$WT" DENY "linked worktree"
+check "continuation inside the git word"    $'g\\\nit stash pop'              "$WT" DENY "linked worktree"
+check "quotes inside the git word"          "g'i't commit -n -m x"            "$SOLO" DENY "\`-n\`"
+check "exported var reaches bash -c"        "export F=-n; bash -c 'git commit -m x \$F'" "$SOLO" DENY "\`-n\`"
+check "export after assign reaches bash -c" "F=-n; export F; bash -c 'git commit -m x \$F'" "$SOLO" DENY "\`-n\`"
+check "shell-local var still seen by eval"  "F=-n; eval 'git commit -m x \$F'" "$SOLO" DENY "\`-n\`"
+check "GIT_CONFIG_PARAMETERS key=value form" "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath'='/dev/null'\"; git commit -m x" "$SOLO" DENY "GIT_CONFIG_PARAMETERS"
+check "double-quoted var still expands"     "F=-n; git commit -m x --only \"\$F\"" "$SOLO" DENY "\`-n\`"
+check "-c hooksPath key, substituted value" "git -c core.hooksPath=\"\$(echo /dev/null)\" commit -m x" "$SOLO" DENY "core.hooksPath"
+check "heredoc in \$(...) keeps scanning after" $'x=$(cat <<\'EOF\'\n)\nEOF\ngit stash pop)' "$WT" DENY "linked worktree"
+check "active GIT_CONFIG_KEY_1"             "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=color.ui GIT_CONFIG_VALUE_0=auto GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null git commit -m x" "$SOLO" DENY "GIT_CONFIG_KEY_1"
+check "exported GIT_CONFIG_KEY_0 reaches git" "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null; git commit -m x" "$SOLO" DENY "GIT_CONFIG_KEY_0"
+check "eval assignment carries to later git" "eval 'F=--no-verify'; git commit -m x \$F" "$SOLO" DENY "--no-verify"
+check "\$(git stash) inside double quotes"   "echo \"\$(git stash pop)\""      "$WT" DENY "linked worktree"
+check "backtick stash inside double quotes" "x=\"\`git stash create\`\""     "$WT" DENY "linked worktree"
+check "quoted \$(...) holding a quote"       "echo \"\$(echo \")\" && git stash pop)\"" "$WT" DENY "linked worktree"
+check "-c operand from a split variable"    "CFG='color.ui=auto commit'; git -c \$CFG --no-verify -m x" "$SOLO" DENY "--no-verify"
+check "too-deep nesting is denied, not a crash" "echo $(python3 -c 'print("$("*1500 + "git stash pop" + ")"*1500)')" "$WT" DENY "too deep"
+check "unquoted heredoc runs its \$(...)"   $'cat <<EOF\n$(git stash pop)\nEOF' "$WT" DENY "linked worktree"
+check "unquoted heredoc runs its backticks" $'cat <<EOF\nx `git commit -n -m x`\nEOF' "$SOLO" DENY "\`-n\`"
+check "<<-EOF heredoc runs its \$(...)"     $'cat <<-EOF\n\t"$(git stash pop)"\n\tEOF' "$WT" DENY "linked worktree"
+check "heredoc in \$(...) runs its \$(...)"  $'x=$(cat <<EOF\n$(git stash pop)\nEOF\n)' "$WT" DENY "linked worktree"
+check "partly quoted delimiter ends the body" $'cat <<E"OF"\nx\nEOF\ngit stash pop' "$WT" DENY "linked worktree"
+check "five nested bash -c bodies"          "$(python3 -c 'import shlex; c="git stash pop"
+for _ in range(5): c="bash -c "+shlex.quote(c)
+print(c)')" "$WT" DENY "too deeply"
+check "redirect does not hide a real -n"    "git commit -m x > out -n"        "$SOLO" DENY "\`-n\`"
+check "escaped \\> is a word, -n reaches git" "git commit -m x \\> -n"      "$SOLO" DENY "\`-n\`"
+check "quoted > is a word, -n reaches git"  "git commit -m x '>' -n"          "$SOLO" DENY "\`-n\`"
+check "redirect glued to --no-verify"       "git commit -m x --no-verify>/dev/null" "$SOLO" DENY "--no-verify"
+check "redirect glued to -n"                "git commit -m x -n>out"          "$SOLO" DENY "\`-n\`"
+check "unquoted EO\\<nl>F ends the heredoc"  $'cat <<EOF\nbody\nEO\\\nF\ngit stash pop' "$WT" DENY "linked worktree"
+check "\$((1<<2)) is not a heredoc"          $'echo $((1<<2))\ngit stash pop' "$WT" DENY "linked worktree"
+check "subshell cd does not leak out"       "(cd $SOLO); git stash pop"       "$WT" DENY "linked worktree"
+check "stash action from a variable"        "S=stash; A=pop; git \"\$S\" \"\$A\"" "$WT" DENY "linked worktree"
+check "bash -c body expands in the parent"  "DEST=$WT; bash -c \"cd \$DEST && git stash pop\"" "$PLAIN" DENY "linked worktree"
+check "escaped \\\$ in a scoped hooksPath value" "GIT_CONFIG_PARAMETERS=\"'core.hooksPath'='/dev/null/\\\$NOPE_UNSET_VAR'\" git commit -m x" "$SOLO" DENY "GIT_CONFIG_PARAMETERS"
+check "env -C runs the stash in that dir"    "env -C $WT git stash pop"         "$SOLO" DENY "linked worktree"
+check "env --chdir= runs it there too"      "env --chdir=$WT git stash pop"    "$SOLO" DENY "linked worktree"
+check "eval expands its words first"        "cmd='git commit'; eval \"\$cmd -n -m x\"" "$SOLO" DENY "\`-n\`"
+check "cd that may run is judged"           "ls && cd $WT; git stash pop"      "$SOLO" DENY "working directory is unknown"
+check "unresolved exported config fails closed" "export GIT_CONFIG_PARAMETERS=\"\$(echo x)\"; git commit -m x" "$SOLO" DENY "cannot be resolved"
+check "2>&1 does not hide a later -n"       "git commit -m x 2>&1 -n"          "$SOLO" DENY "\`-n\`"
+check "&>out does not hide a later -n"      "git commit -m x &>/dev/null -n"   "$SOLO" DENY "\`-n\`"
+check "unresolved GIT_DIR fails closed"     "GIT_DIR=\$(echo $WT/.git) git stash pop" "$SOLO" DENY "could not resolve"
+check "multiline \$((1<<2 is not a heredoc" $'echo $((1<<2\n))\ngit stash pop\n2' "$WT" DENY "linked worktree"
+check "leading redirect before git"         ">out git commit -n -m x"          "$SOLO" DENY "\`-n\`"
+check "leading fd redirect before stash"    "2>/dev/null git stash pop"        "$WT" DENY "linked worktree"
+check "\$END heredoc still runs its \$(...)"  $'cat <<$END\n$(git commit -n -m x)\n$END' "$SOLO" DENY "\`-n\`"
+# --- background lists, failed cd/redirections, export -n
+check "background cd leaves the shell put"  "cd $SOLO & git stash pop"         "$WT" DENY "linked worktree"
+check "a background list keeps its own cd"  "cd $WT && git stash pop &"        "$SOLO" DENY "linked worktree"
+check "failed cd stays in the worktree"     "cd $T/no-such-dir; git stash pop" "$WT" DENY "working directory is unknown"
+check "failed redirection takes the || path" "true >$T/no-such-dir/x || cd $WT; git stash pop" "$SOLO" DENY "working directory is unknown"
+check "export after export -n exports again" "export -n GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; export GIT_CONFIG_PARAMETERS; git commit -m x" "$SOLO" DENY "GIT_CONFIG_PARAMETERS"
+# --- hooks left on: allowed
+check "false && skips the assignment"       "F=; false && F=-n; git commit -m x \$F" "$SOLO" ALLOW
+check "env -C does not move later commands" "env -C $WT true; git stash pop"   "$SOLO" ALLOW
+check "unset drops an exported override"    "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; unset GIT_CONFIG_PARAMETERS; git commit -m x" "$SOLO" ALLOW
+check "unset drops a shell variable"        "F=-n; unset F; git commit -m x \$F" "$SOLO" ALLOW
+check "\$END heredoc body is data"           $'cat <<$END\ngit commit -n -m x\n$END' "$SOLO" ALLOW
+check "unresolved GIT_DIR, stash list"      "GIT_DIR=\$(echo x) git stash list" "$SOLO" ALLOW
+check "2>&1 with hooks on"                  "git commit -m x 2>&1"             "$SOLO" ALLOW
+check "eval with hooks on"                  "cmd='git commit'; eval \"\$cmd -m x\"" "$SOLO" ALLOW
+check "quoted > inside a message"           "git commit -m 'a>b' -m c"         "$SOLO" ALLOW
+check "fd redirect stays a redirect"        "git commit -m x 2>/dev/null"     "$SOLO" ALLOW
+check "digit heredoc delimiter"             $'cat > n.txt <<123\ngit stash pop\n123\nls' "$WT" ALLOW
+check "quoted delimiter keeps EO\\<nl>F as data" $'cat <<\'EOF\'\nEO\\\nF\ngit stash pop\nEOF' "$WT" ALLOW
+check "subshell export does not leak out"   "(export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"); git commit -m x" "$SOLO" ALLOW
+check "stash list action from a variable"   "S=stash; A=list; git \"\$S\" \"\$A\"" "$WT" ALLOW
+check "escaped \\\$ in a scoped config value" "GIT_CONFIG_PARAMETERS=\"'commit.template'='/tmp/\\\$NOPE_UNSET_VAR'\" git commit -m x" "$SOLO" ALLOW
+check "oversized GIT_CONFIG_KEY index"      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=color.ui GIT_CONFIG_VALUE_0=auto GIT_CONFIG_KEY_$(python3 -c 'print("1"*5000)')=core.hooksPath git commit -m x" "$SOLO" ALLOW
+check "background cd does not move the shell" "cd $WT & git stash pop"         "$SOLO" ALLOW
+check "cd into a solo checkout still allows" "cd $SOLO; git stash pop"         "$WT" ALLOW
+check "export -n unexports an override"     "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; export -n GIT_CONFIG_PARAMETERS; git commit -m x" "$SOLO" ALLOW
+check "heredoc delimiter may start with ."  $'cat <<.EOF\ngit stash pop\n.EOF' "$WT" ALLOW
+check "plain commit"                        "git commit -m wip"               "$SOLO" ALLOW
+check "commit -am"                          "git commit -am wip"              "$SOLO" ALLOW
+check "message that is -n"                  "git commit -m -n"                "$SOLO" ALLOW
+check "message that is --no-verify"         "git commit -m --no-verify"       "$SOLO" ALLOW
+check "message mentions --no-verify"        "git commit -m \"never use --no-verify\"" "$SOLO" ALLOW
+check "attached message with n"             "git commit -mnope"               "$SOLO" ALLOW
+check "-F file then -n path"                "git commit -F -n"                "$SOLO" ALLOW
+check "--verify after --no-verify wins"     "git commit --no-verify --verify -m x" "$SOLO" ALLOW
+check "am -s alone"                         "git am -s series.mbox"           "$WT" ALLOW
+check "am -p -n (value of -p)"              "git am -p -n"                    "$WT" ALLOW
+check "message variable mentioning -n"     "M=-n; git commit -m \"\$M\""   "$SOLO" ALLOW
+check "quoted message var stays one word"   "M='x --no-verify'; git commit -m \"\$M\"" "$SOLO" ALLOW
+check "quoted positional var is one word"   "P='a -n'; git commit -m x \"\$P\"" "$SOLO" ALLOW
+check "-n then --verify wins"               "git commit -n --verify -m x"     "$SOLO" ALLOW
+check "-c \${CFG:-default}, CFG set"        "CFG=color.ui=auto; git -c \"\${CFG:-core.hooksPath=/dev/null}\" commit -m x" "$SOLO" ALLOW
+check "unquoted empty var vanishes"         "E=; git commit -m \$E x"         "$SOLO" ALLOW
+check "unset variable in a message"         "git commit -m \"cost \$NOPE_UNSET_VAR\"" "$SOLO" ALLOW
+check "quoted unset var stays one word"     "git commit --no-verify -m \"\$NOPE_UNSET_VAR\" --verify" "$SOLO" ALLOW
+check "non-hooked subcommand from a variable" "SUB=status; git \"\$SUB\" --no-verify" "$SOLO" ALLOW
+check "unset var as a plain message"        "git commit -m \$NOPE_UNSET_VAR"   "$SOLO" ALLOW
+check "merge -n is --no-stat"               "git merge -n main"               "$WT" ALLOW
+check "push -n is --dry-run"                "git push -n origin HEAD"         "$WT" ALLOW
+check "rebase -m is --merge"                "git rebase -m main"              "$WT" ALLOW
+check "other -c config on commit"           "git -c commit.gpgsign=false commit -m x" "$SOLO" ALLOW
+check "hooksPath on a non-hooked command"   "git -c core.hooksPath=/dev/null status" "$SOLO" ALLOW
+check "harmless -c from a split variable"  "OPTS='-c color.ui=auto'; git \$OPTS commit -m x" "$SOLO" ALLOW
+check "bash -lc hooked commit"              "bash -lc 'git commit -m x'"       "$SOLO" ALLOW
+check "after --, -n is a path"              "git commit -m x -- -n"           "$SOLO" ALLOW
+check "unquoted \$(...) as the message"     "git commit -m \$(date +%s)"      "$SOLO" ALLOW
+check "quoted heredoc message"              $'git commit -m "$(cat <<\'EOF\'\nnever --no-verify, never -n\nEOF\n)"' "$SOLO" ALLOW
+check "grep for --no-verify"                "grep -rn 'git commit --no-verify' ." "$SOLO" ALLOW
+check "log --no-verify is not hooked"       "git log --format=%H -n 3"        "$SOLO" ALLOW
+check "no git anywhere"                     "ls -la && echo done"             "$WT" ALLOW
+check "shell-local var not in bash -c"      "F=-n; bash -c 'git commit -m x \$F'" "$SOLO" ALLOW
+check "hooksPath only in a config value"    "export GIT_CONFIG_PARAMETERS=\"'commit.template'='/tmp/core.hooksPath'\"; git commit -m x" "$SOLO" ALLOW
+check "single-quoted \$F is a literal path" "F=-n; git commit -m x --only '\$F'" "$SOLO" ALLOW
+check "escaped \\\$F is a literal path"     "F=-n; git commit -m x --only \\\$F" "$SOLO" ALLOW
+check "-c known key, substituted value"     "git -c user.name=\"\$(id -un)\" commit -m x" "$SOLO" ALLOW
+check "heredoc ) inside \$(...) is data"    $'x=$(cat <<\'EOF\'\n)\ngit commit -n -m x\nEOF\n)\nls' "$SOLO" ALLOW
+check "stale GIT_CONFIG_KEY_0, count 0"     "GIT_CONFIG_COUNT=0 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x" "$SOLO" ALLOW
+check "GIT_CONFIG_KEY_0 without a count"    "GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x" "$SOLO" ALLOW
+check "nbsp in an unquoted message var"     $'M=\'x --no-verify\'; git commit -m $M' "$SOLO" ALLOW
+check "shell-local GIT_CONFIG_KEY_0 stays out of git" "GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.hooksPath; GIT_CONFIG_VALUE_0=/dev/null; git commit -m x" "$SOLO" ALLOW
+check "stale GIT_CONFIG_KEY_0, empty count" "GIT_CONFIG_COUNT= GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x" "$SOLO" ALLOW
+check "eval cd carries to a later stash"    "eval 'cd $SOLO'; git stash pop"  "$WT" ALLOW
+check "eval prefix assignment does not persist" "F=--no-verify eval 'true'; git commit -m x \$F" "$SOLO" ALLOW
+check "-c operand split, hooks on"          "CFG='color.ui=auto commit'; git -c \$CFG -m x" "$SOLO" ALLOW
+check "quoted default stays one message"    "git commit -m \${NOPE_UNSET_VAR:-'message --no-verify'}" "$SOLO" ALLOW
+check "double-quoted default stays one message" "git commit -m \${NOPE_UNSET_VAR:-\"message -n\"}" "$SOLO" ALLOW
+check "quoted \$(...) message, hooks on"     "git commit -m \"\$(echo wip)\""  "$SOLO" ALLOW
+check "comment ) in \$(...) closes nothing"  $'x=$(echo a # ); git commit -n -m x\n)' "$SOLO" ALLOW
+check "quoted heredoc \$(...) is data"       $'cat <<\'EOF\'\n$(git stash pop)\nEOF' "$WT" ALLOW
+check "backslash delimiter \$(...) is data"  $'cat <<\\EOF\n$(git stash pop)\nEOF' "$WT" ALLOW
+check "partly quoted delimiter \$(...) is data" $'cat <<E"OF"\n$(git stash pop)\nEOF\nls' "$WT" ALLOW
+check "unquoted heredoc plain text is data" $'cat <<EOF\ngit stash pop\nEOF' "$WT" ALLOW
+check "escaped \\\$(...) in a heredoc is data" $'cat <<EOF\n\\$(git stash pop)\nEOF' "$WT" ALLOW
+check "redirect to a file named -n"         "git commit -m x > -n"            "$SOLO" ALLOW
+check "attached redirect to -n"             "git commit -m x 2>-n"            "$SOLO" ALLOW
+check "stdin from a file named -n"          "git commit -F - < -n"            "$SOLO" ALLOW
+check "leading-zero GIT_CONFIG_KEY_00 is ignored" "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=color.ui GIT_CONFIG_VALUE_0=auto GIT_CONFIG_KEY_00=core.hooksPath GIT_CONFIG_VALUE_00=/dev/null git commit -m x" "$SOLO" ALLOW
+check "eval restores an exported name's export" "export F=-n; F=\$NOPE_UNSET_VAR eval 'F=y'; bash -c 'git commit -m x \$F'" "$SOLO" DENY "\`-n\`"
+check "export before assign reaches bash -c" "export F; F=-n; bash -c 'git commit -m x \$F'" "$SOLO" DENY "\`-n\`"
+check "export before assign reaches git"    "export GIT_CONFIG_PARAMETERS; GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; git commit -m x" "$SOLO" DENY "GIT_CONFIG_PARAMETERS"
+check "unset clears a pending export"       "export F; unset F; F=-n; bash -c 'git commit -m x \$F'" "$SOLO" ALLOW
+check "pipeline export does not leak out"   "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" | cat; git commit -m x" "$SOLO" ALLOW
+check "pipeline cd does not leak out"       "cd $SOLO | cat; git stash pop"   "$WT" DENY "linked worktree"
+check "stash in a first pipeline stage"     "git stash pop | cat"             "$WT" DENY "linked worktree"
+check "here-string does not hide the next line" $'cat <<< EOF\ngit stash pop'  "$WT" DENY "linked worktree"
+check "here-string in \$(...) keeps scanning" $'x=$(cat <<< EOF\n)\ngit stash pop' "$WT" DENY "linked worktree"
+check "eval cd that may run keeps both dirs" "eval 'ls && cd $SOLO'; git stash pop" "$WT" DENY "working directory is unknown"
+check "rebase -x runs an unhooked commit"   "git rebase -x 'git commit --amend --no-edit --no-verify' main" "$SOLO" DENY "skips the repo's hooks"
+check "rebase --exec= runs an unhooked commit" "git rebase --exec='git commit --amend -n --no-edit' main" "$SOLO" DENY "\`-n\`"
+check "rebase -x runs a stash"              "git rebase -x 'git stash pop' main" "$WT" DENY "linked worktree"
+check "rebase -x stash runs in the -C repo"  "git -C $WT rebase -x 'git stash pop' main" "$SOLO" DENY "linked worktree"
+check "rebase -x stash, -C from a variable"   "OPTS='-C $WT'; git \$OPTS rebase -x 'git stash pop' main" "$SOLO" DENY "linked worktree"
+check "rebase -x stash in a standalone -C repo" "git -C $SOLO rebase -x 'git stash pop' main" "$WT" ALLOW
+check "rebase -x running the tests"         "git rebase -x 'make test' main"  "$SOLO" ALLOW
+check "rebase -ix cluster"                  "git rebase -ix 'git commit --amend --no-edit --no-verify' main" "$SOLO" DENY "skips the repo's hooks"
+check "rebase -ix with the command attached" "git rebase -ix'git commit --amend --no-edit -n' main" "$SOLO" DENY "\`-n\`"
+check "rebase --ex abbreviation"            "git rebase --ex 'git commit --amend --no-edit --no-verify' main" "$SOLO" DENY "skips the repo's hooks"
+check "rebase -x body from a set variable"  "X='git commit --amend --no-edit -n'; git rebase -x \"\$X\" main" "$SOLO" DENY "\`-n\`"
+check "rebase -s value is not a cluster's x" "git rebase -s ort -Xours main"   "$SOLO" ALLOW
+check "huge GIT_CONFIG_COUNT counts every key" "GIT_CONFIG_COUNT=$(printf '0%.0s' {1..5000})1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x" "$SOLO" DENY "core.hooksPath"
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
