@@ -708,8 +708,16 @@ class SizesFetchTests(unittest.TestCase):
         self.assertIn("disk full", err)
         self.assertEqual([f for f in os.listdir(self.tmp) if f.endswith(".tmp")], [])
 
+    def test_a_symlinked_lock_file_is_never_truncated(self):
+        victim = os.path.join(self.tmp, "victim.txt")
+        with open(victim, "w") as fh:
+            fh.write("keep me\n")
+        os.symlink(victim, self.out + ".lock")
+        self.assertEqual(self.run_fetch().returncode, 0)
+        self.assertEqual(open(victim).read(), "keep me\n")
+
     def test_an_invalid_existing_cache_is_never_merged_into(self):
-        for doc in ({"other": "bad"}, [1, 2], {"other": {"number": 1}}):
+        for doc in ({"other": "bad"}, [1, 2], {"other": {"number": 1}}, {"other": [1]}, {"other": [{"x": 1}]}):
             with open(self.out, "w") as fh:
                 json.dump(doc, fh)
             before = open(self.out).read()

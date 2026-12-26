@@ -52,8 +52,9 @@ LINEAR_CLIENT = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", 
 PR_CACHE = os.path.join(HOME, ".claude", "scorecard-pr-commits.jsonl")
 SIZE_LIMIT = 300  # trim-check.sh's LIMIT: a PR this big is trimmed before review
 # Bare "review" would also match build commits for a feature that is named Review.
-REVIEW_COMMIT = re.compile(r"(?i)(?-i:\bCR\b)|coderabbit|\b(deep|codex|re)[- ]review|review( fix| round| pass| r\d|\)| findings)"
-                           r"|fix\(review")
+# A trim commit is never a review commit, even when its headline names the review it trims.
+REVIEW_COMMIT = re.compile(r"(?i)^(?!.*\btrim)(?=.*(?:(?-i:\bCR\b)|coderabbit|\b(deep|codex|re)[- ]review"
+                           r"|review( fix| round| pass| r\d|\)| findings)|fix\(review))")
 PR_REF = re.compile(r"(?:([\w.-]+)/)?([\w.-]+)#(\d+)")
 PR_COMMITS_QUERY = """
 query($o: String!, $r: String!, $n: Int!, $after: String) {
@@ -453,9 +454,10 @@ def fetch_pr(repo, n):
             return None
         pr = pr or {"head": page["headRefName"], "raw": page["additions"] + page["deletions"], "commits": []}
         pr["commits"] += commits
-        if not page["commits"]["pageInfo"]["hasNextPage"]:
-            return pr
-        after = page["commits"]["pageInfo"]["endCursor"]
+        cursor = page["commits"]["pageInfo"]["endCursor"]
+        if not page["commits"]["pageInfo"]["hasNextPage"] or not cursor or cursor == after:
+            return pr  # a missing or repeated cursor would refetch one page forever
+        after = cursor
 
 
 def read_prs(refs, cache_path):
@@ -633,7 +635,7 @@ def render(cur_agg, prev_agg, pr_states, cleanup, orphans, days, flags, now, sta
     row("PR size", "review commits that made the PR smaller, % (target ≥25)", "size", "shrank_pct", "up", "read")
     row("PR size", "trims run", "size", "trims", "flat")
     row("PR size", "lines cut by trims", "size", "lines_cut", "up")
-    row("PR size", "median cut per trim", "size", "median_cut", "up")
+    row("PR size", "median cut per trim", "size", "median_cut", "up", "trims")
     row("PR size", "PRs merged at %d+ lines with no trim (target 0)" % SIZE_LIMIT, "size", "untrimmed", "down",
         "read")
     if pr_states is None:
@@ -642,7 +644,8 @@ def render(cur_agg, prev_agg, pr_states, cleanup, orphans, days, flags, now, sta
         refs = s["untrimmed_refs"]
         note("PR size", "%d of %d PRs babysit merged read from GitHub (merge commits excluded, review commits "
              "by headline). No trim: %s" % (s["read"], s["merged"], ", ".join(refs[:15]) or "none")
-             + (" +%d more" % (len(refs) - 15) if len(refs) > 15 else ""))
+             + (" +%d more" % (len(refs) - 15) if len(refs) > 15 else "")
+             + ("; %d bare-name PR(s) left out: set --gh-owner" % s["unresolved"] if s.get("unresolved") else ""))
 
     # Housekeeping --------------------------------------------------------
     note("Housekeeping", "cleanup queue depth now: %s" % ("n/a" if cleanup is None else cleanup))
@@ -681,7 +684,8 @@ def main(argv=None):
                     help="skip live gh PR-state enrichment and the Linear stale-Ops count")
     ap.add_argument("--gh-owner", default=os.environ.get("SCORECARD_GH_OWNER"),
                     help="GitHub owner for ledger rows that record a bare repo name "
-                         "(default $SCORECARD_GH_OWNER; unset → those PRs count as unknown)")
+                         "(default $SCORECARD_GH_OWNER; unset → those PRs count as unknown, and the "
+                         "PR size section leaves them out and says how many)")
     ap.add_argument("--ledger", default=LEDGER, help="ledger path (default ~/.claude/automation-ledger.jsonl)")
     ap.add_argument("--pr-cache", default=PR_CACHE, help="merged-PR commit cache (default %(default)s)")
     ap.add_argument("--now", default=None, help="override 'now' as ISO8601 UTC (testing)")
@@ -706,6 +710,8 @@ def main(argv=None):
         )
         for window, agg in ((cur, cur_agg), (prev, prev_agg)):
             agg["size"].update(pr_size(read_prs(merged_prs(window, args.gh_owner), args.pr_cache), records))
+            if not args.gh_owner:
+                agg["size"]["unresolved"] = len(merged_prs(window, "?")) - len(merged_prs(window))
 
     cleanup = cleanup_depth()
     orphans = orphan_markers(now)

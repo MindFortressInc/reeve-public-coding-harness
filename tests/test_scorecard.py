@@ -59,6 +59,18 @@ class ScorecardPureTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_ratchets_row_counts_unrun_and_shows_untracked_as_unavailable(self):
+        def unit(iv, ts="2026-07-02T10:00:00Z"):
+            return {"skill": "prlaunch", "event": "unit", "ts": ts, "gates": {"invariants_ratchets": iv}}
+        cur = scorecard.aggregate([unit("NOT RUNNABLE"), unit("PASS"), unit("NONE"), unit("TIMED OUT")])
+        prev = scorecard.aggregate([unit("missing")])
+        self.assertEqual((cur["prlaunch"]["ratchets_unrun"], cur["prlaunch"]["ratchets_tracked"]), (2, 4))
+        md = scorecard.render(cur, prev, None, 0, 0, 7, [], self.now)
+        self.assertIn("| PRlaunch | ratchets not run (Phase 1.5) | 2 | — | — |", md)
+
+    def test_change_from_a_negative_prior_keeps_its_sign(self):
+        self.assertEqual(scorecard._delta(-10.0, 5.0, "down"), "+150% ⚠")
+
     def _windows(self):
         recs = scorecard.parse_ledger(self.ledger)
         cur, prev = scorecard.split_windows(recs, self.now, 7)

@@ -31,6 +31,7 @@ class PrSizeTests(unittest.TestCase):
                 ["DEV-1: deep-review fixes: guard the input", 60, 10, 1],
                 ["fix(CR PR #1): drop the dead branch", 5, 45, 1],  # made the PR smaller
                 ["trim: back to the pre-review version", 0, 0, 1],  # a trim is not a review commit
+                ["DEV-1: second trim of the review fixes", 2, 33, 1],  # ...even when it names the review
             ]},
             ("acme/api-service", 2): {"head": "big-untrimmed", "raw": 400, "commits": [
                 ["DEV-2: build it", 300, 0, 1],
@@ -44,8 +45,8 @@ class PrSizeTests(unittest.TestCase):
                 {"event": "review_round", "skill": "prlaunch", "repo": "api-service", "branch": "small",
                  "lines_filtered": 320}]  # filtered size beats GitHub's raw 50
         got = scorecard.pr_size(prs, rows)
-        # review net = (60-10) + (5-45) + 30 = 40 over build net 500 + 300 + 50 = 850
-        self.assertEqual(got, {"merged": 4, "read": 3, "growth_pct": 4.7, "shrank_pct": 33.3,
+        # review net = (60-10) + (5-45) + 30 = 40 over build net 500 + (2-33) + 300 + 50 = 819
+        self.assertEqual(got, {"merged": 4, "read": 3, "growth_pct": 4.9, "shrank_pct": 33.3,
                                "untrimmed": 2, "untrimmed_refs": ["api-service#2", "api-service#3"]})
 
     def test_trims_and_merged_prs_from_the_window(self):
@@ -85,6 +86,30 @@ class PrSizeTests(unittest.TestCase):
         cur["size"].update(got)
         text = scorecard.render(cur, prev, None, 0, 0, 7, [], scorecard.datetime.now(scorecard.timezone.utc))
         self.assertIn("| PR size | lines review added, % of build lines (target ≤10) | — | — | — |", text)
+        self.assertIn("| PR size | median cut per trim | — | — | — |", text)  # no trim ran
+
+    def test_a_repeated_cursor_ends_the_paging(self):
+        pr = {"headRefName": "b", "additions": 1, "deletions": 0, "commits": {
+            "nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}}
+        same = mock.Mock(stdout=json.dumps({"data": {"repository": {"pullRequest": pr}}}))
+        with mock.patch.object(scorecard.subprocess, "run", side_effect=[same, same, same]) as run:
+            self.assertIsNotNone(scorecard.fetch_pr("o/r", 1))
+        self.assertEqual(run.call_count, 2)
+
+    def test_bare_names_with_no_owner_are_counted_not_hidden(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = os.path.join(d, "ledger.jsonl")
+            with open(ledger, "w") as fh:
+                fh.write(json.dumps({"skill": "babysit", "event": "merge_deploy", "ts": "2026-12-20T00:00:00Z",
+                                     "prs": ["api-service#1"]}) + "\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(scorecard, "cleanup_depth", return_value=0), \
+                    mock.patch.object(scorecard, "orphan_markers", return_value=0), \
+                    mock.patch.object(scorecard, "stale_ops_count", return_value=None):
+                scorecard.main(["--ledger", ledger, "--now", "2026-12-21T00:00:00Z", "--gh-owner", "",
+                                "--pr-cache", os.path.join(d, "c.jsonl")])
+        self.assertIn("0 of 0 PRs babysit merged", out.getvalue())
+        self.assertIn("1 bare-name PR(s) left out: set --gh-owner", out.getvalue())
 
     def test_a_null_commit_or_an_unwritable_cache_never_stops_the_report(self):
         def reply(nodes):
@@ -104,7 +129,8 @@ class PrSizeTests(unittest.TestCase):
                 for r in (trim("a", 900, 500), trim("b", 400, 380, ts="2026-12-12T00:00:00Z")):
                     fh.write(json.dumps(r) + "\n")
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
+            with contextlib.redirect_stdout(out), mock.patch.object(scorecard, "cleanup_depth", return_value=0), \
+                    mock.patch.object(scorecard, "orphan_markers", return_value=0):  # never the real ~/.claude
                 scorecard.main(["--ledger", ledger, "--now", "2026-12-21T00:00:00Z", "--no-gh"])
         text = out.getvalue()
         self.assertIn("| PR size | lines cut by trims | 400 | 20 | +1900% |", text)
