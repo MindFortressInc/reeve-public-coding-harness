@@ -254,6 +254,12 @@ r=$(reason 'echo ===== hi')
 if printf '%s' "$r" | grep -qF '`==== not found`' && printf '%s' "$r" | grep -qF '`\=====`'; then
   pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: equals deny wording"; echo "  got: $r"; fi
 
+# A version pin's `>=`: `\=` would redirect into a file named `=1.0`, so no corrected
+# command is offered; the fix is quoting the whole argument.
+r=$(reason 'pip install foo>=1.0; echo ===== hi')
+if printf '%s' "$r" | grep -qF "\`'foo>=1.0'\`" && printf '%s' "$r" | grep -qF '`\=====`' && ! printf '%s' "$r" | grep -q 'Corrected command'; then
+  pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: redirect before an equals word"; echo "  got: $r"; fi
+
 # Keep the rule honest against real zsh: each denied command aborts, each fix runs.
 if command -v zsh >/dev/null 2>&1; then
   for c in 'echo ===== hi' 'echo -- ===CR' '[ a == a ]' 'SEP=====' 'A=1 SEP=====' 'echo a >"$SHELLS/out" ==x'; do

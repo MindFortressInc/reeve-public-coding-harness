@@ -317,19 +317,40 @@ def escape_equals(cmd: str) -> tuple[str, list[str]]:
             # `X==y` is an assignment only in command position; `pip install pytest==9` is not
             and (m.start() == m.start("word") or _in_command_position(occ, m.start(), memo))
             and (name := cmd[m.start("word") + 1:m.end("word")].strip("\"'")) and not shutil.which(name)]
-    fixed = cmd
+    # A `>` or `<` glued to a word before it (`pip install foo>=1.0`) is a version pin, and
+    # `\\=` would leave a redirection writing a file named `=1.0`: that word is reported
+    # whole and not escaped.  A redirection that starts its word (`echo a >==x`) is escaped.
+    fixed, words = cmd, []
     for m in reversed(hits):
-        fixed = f"{fixed[:m.start('word')]}\\{fixed[m.start('word'):]}"
-    return fixed, [cmd[m.start("word"):m.end("word")] for m in hits]
+        at = m.start("word")
+        if cmd[at - 1:at] in ("<", ">") and at > 1 and cmd[at - 2] not in _WORD_BREAK:
+            start = at - 1
+            while start and cmd[start - 1] not in " \t\n;|&()`":
+                start -= 1
+            words.append(cmd[start:m.end("word")])
+        else:
+            fixed = f"{fixed[:at]}\\{fixed[at:]}"
+            words.append(cmd[at:m.end("word")])
+    return fixed, words[::-1]
 
 
 def equals_reason(words: list[str]) -> str:
-    word = words[0]
-    return (
-        f"zsh expands an unquoted word that starts with `=` into the path of the command it "
-        f"names, so `{word}` aborts the whole command with `{word[1:]} not found`. "
-        f"Escape or quote it: `\\{word}` or `'{word}'`."
-    )
+    plain = [w for w in words if w[0] == "="]
+    redirected = [w for w in words if w[0] != "="]
+    out = []
+    if plain:
+        word = plain[0]
+        out.append(f"zsh expands an unquoted word that starts with `=` into the path of the command it "
+                   f"names, so `{word}` aborts the whole command with `{word[1:]} not found`. "
+                   f"Escape or quote it: `\\{word}` or `'{word}'`.")
+    if redirected:
+        word = redirected[0]
+        op = max(word.rfind("<"), word.rfind(">"))   # the `=word` itself holds neither
+        target = word[op + 1:]
+        out.append(f"In `{word}`, zsh reads `{word[op]}` as a redirection and `{target}` as a "
+                   f"command lookup, so it aborts with `{target[1:]} not found`; escaping the `=` would "
+                   f"redirect into a file named `{target}` instead. Quote the whole argument: `'{word}'`.")
+    return " ".join(out)
 
 
 # A bare `$name` / `${name}` word in a `for NAME in ...; do` list or after `set --`.
@@ -600,7 +621,7 @@ def main() -> int:
                    + ([split_reason(expansions)] if expansions else []))
         if reasons:
             reason = "\n\n".join(reasons)
-            if len(fixed) <= 2000:
+            if len(fixed) <= 2000 and all(w[0] == "=" for w in words):
                 reason += f"\n\nCorrected command:\n{fixed}"
             json.dump(
                 {
