@@ -67,7 +67,7 @@ hooks/cleanup-sweep.py           # helper: read/resolve the deferred-delete clea
 hooks/check-freeze.sh            # guardrail: hard-block edits outside a declared directory boundary
 hooks/check-worktree.sh          # guardrail: deny `git commit` in a primary clone — work in worktrees
 hooks/check-no-edit-on-main.sh   # guardrail: deny editing a primary clone on its default branch — work in worktrees
-hooks/stash-guard.py             # guardrail: deny mutating `git stash` where refs/stash is shared across worktrees
+hooks/stash-guard.py             # guardrail: deny mutating `git stash` where refs/stash is shared across worktrees, and git run with the repo's hooks off
 hooks/environ-argv-guard.py      # guardrail: deny expanding a process environment (/proc/<pid>/environ, .env) into a command line
 hooks/loop-mode-arm.sh           # helper: time-box check-careful's loop-mode so unattended /loop runs don't wedge
 hooks/reconcile-ticket.sh        # advance a ticket to Deployed only when EVERY linked PR is merged (multi-PR race fix)
