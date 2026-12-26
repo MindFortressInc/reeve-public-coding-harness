@@ -4,12 +4,15 @@
 Reads ~/.claude/cleanup-needed.log (JSON-lines: {ts,cwd,cmd,reason}) — written
 by the careful hook when an unrecognized delete is deferred during an
 unattended loop. Shared by the cleanup sweep:
-  - /babysit-prs (unattended)        -> `--count` / default report (surface only)
+  - /babysit-prs (unattended)        -> `--stats-json` (surface only)
   - /cleanup, /wrapup, /PRlaunch     -> `--run` to action, `--remove` to decline.
 
   cleanup-sweep.py            human-readable summary (default)
-  cleanup-sweep.py --count    just the number of pending entries
+  cleanup-sweep.py --count    ONE bare integer: the entries --run can fully
+                              process (0 does NOT mean the queue is empty)
+  cleanup-sweep.py --stats-json  {total, actionable, review_required, reasons}
   cleanup-sweep.py --json     one entry per line with an 'i' index (for resolve)
+                              plus its status, runnable targets and review reasons
   cleanup-sweep.py --run N    DELETE entry N's parsed targets, then drop entry N
   cleanup-sweep.py --run-all  --run every entry (descending, so indices hold)
   cleanup-sweep.py --remove N drop entry index N WITHOUT deleting (declined)
@@ -24,16 +27,16 @@ Why `--run` instead of re-running the queued command:
   *original* command that happened to contain the rm (e.g. `git worktree add`
   after an `rm -rf`, or a `git clone` into a scratch dir) — re-running it would
   RECREATE the scratch, not clear it. So `--run` parses the command for its
-  actual delete targets (cd- and VAR=-aware, glob-expanded, relative to the
-  entry's cwd), reusing careful-rm.py's parser, and deletes ONLY those, via
-  shutil/os — no side effects, no re-defer.
+  actual delete targets (cd-, pushd-, subshell- and VAR=-aware, glob-expanded,
+  relative to the entry's cwd), reusing careful-rm.py's parser, and deletes ONLY
+  those, via shutil/os — no side effects, no re-defer. A command shape it does
+  not follow is refused and stays queued.
 """
 import sys
 import os
 import re
 import glob
 import shutil
-import shlex
 import json
 import fcntl
 import importlib.util
@@ -72,7 +75,7 @@ def _redact(text):
         text = pat.sub(repl, text)
     return text
 
-# Reuse the rm parser (segments / rm_targets) so target extraction matches the
+# Reuse the rm parser (rm_calls) so target extraction matches the
 # exact logic the careful hook used to defer the delete in the first place.
 _CR = None
 
@@ -218,67 +221,417 @@ def _expand(s, local_vars):
     return _VAR.sub(repl, s)
 
 
-def _resolve(t, cwd, local_vars):
-    t = os.path.expanduser(_expand(t, local_vars))
-    if not os.path.isabs(t):
-        t = os.path.join(cwd, t)
-    return os.path.normpath(t)
+# Redirections to /dev/null are dropped; a $( ) or ` ` runs in a subshell, so
+# it becomes an unknown value.
+_DEVNULL = re.compile(r'(?:^|(?<=\s))(?:[12&]?>>?\s*/dev/null|2>&1)(?=\s|;|&&|\)|$)')
+_REFUSE = re.compile(r'<<|\$\'|\$\[|\(\(|\$\{[^}]*[:=?]|\$\{?\w+\}?(?::[A-Za-z]|\[)|cdpath', re.I)
+_ASSIGN = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$', re.S)
+_GLOB = set('*?[')
+_OPS = ('&&', '||', ';;', '|&', ';', '&', '|', '(', ')', '<', '>')
+DIRCMDS = ('cd', 'pushd', 'popd')
+# external commands: they cannot change the shell's folder or variables, so their
+# arguments and redirections are skipped. They never add a target, even when they
+# delete (git clean, find -delete). PREDICATES decide whether a later && runs.
+FOLLOW = {'mkdir', 'cp', 'mv', 'ln', 'ls', 'cat', 'echo', 'git', 'gh', 'python3', 'grep', 'head',
+          'tail', 'sed', 'jq', 'touch', 'test', 'wc', 'tar', 'sort', 'uniq', 'tr', 'cut', 'diff',
+          'du', 'pwd', 'true', 'false', 'sleep', 'date', 'tee', 'find', 'chmod', 'shasum'}
+PREDICATES = {'test', 'grep', 'diff', 'false'}
+PROTECTED = {'HOME', 'CDPATH', 'PWD', 'OLDPWD', 'IFS', '__SUBST', '_'}
+# builtins that set the variables they name to values we do not track
+SETTERS = {'export', 'declare', 'typeset', 'readonly', 'local', 'unset', 'read', 'printf',
+           'print', 'integer', 'float', 'getopts'}
+# commands that change the directory, variables, options or control flow in ways we do not follow
+REFUSE_CMDS = {'chdir', 'eval', 'let', 'set', 'source', '.', 'exec', 'builtin', 'command', 'time',
+               'noglob', 'nocorrect', 'trap', 'alias', 'function', 'foreach', 'repeat', 'coproc',
+               'select', 'if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until', 'do', 'done',
+               'case', 'esac', 'end', '!', 'dirs', 'setopt', 'unsetopt', 'shopt', 'emulate',
+               'enable', 'disable', 'hash', 'zstyle', 'zparseopts'}
 
 
-_ASSIGN = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+def _mask_substitutions(cmd):
+    """Replace each $( ) and ` ` outside single quotes with ${__SUBST}; None if
+    one is unclosed."""
+    out, i, n, dq = [], 0, len(cmd), False
+    while i < n:
+        c = cmd[i]
+        if c == "'" and not dq:
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                return None
+            out.append(cmd[i:j + 1])
+            i = j + 1
+        elif cmd.startswith('$(', i) or c == '`':
+            closer, depth, j, q = (')', 1, i + 2, None) if c == '$' else ('`', 1, i + 1, None)
+            while j < n and depth:
+                if q:
+                    q = None if cmd[j] == q else q
+                elif cmd[j] in '"\'' and closer == ')':
+                    q = cmd[j]
+                elif cmd[j] == closer:
+                    depth -= 1
+                elif cmd[j] == '(' and closer == ')':
+                    depth += 1
+                j += 1
+            if depth:
+                return None
+            out.append('${__SUBST}')
+            i = j
+        else:
+            dq = dq != (c == '"')
+            out.append(c)
+            i += 1
+    return ''.join(out)
+
+
+def _drop_devnull(cmd):
+    """cmd without its unquoted >/dev/null and 2>&1 redirections."""
+    shadow, q = list(cmd), None
+    for i, c in enumerate(cmd):
+        if q:
+            q = None if c == q else q
+            shadow[i] = 'x'
+        elif c in '"\'':
+            q = c
+    out, last = [], 0
+    for m in _DEVNULL.finditer(''.join(shadow)):
+        out += [cmd[last:m.start()], ' ']
+        last = m.end()
+    return ''.join(out) + cmd[last:]
+
+
+def _escapes_ok(cmd):
+    """True when every backslash is literal: in single quotes, or in double
+    quotes before a character the shell does not escape (grep "a\\|b")."""
+    q = None
+    for i, c in enumerate(cmd):
+        if c == '\\' and q != "'" and not (q == '"' and (cmd[i + 1:i + 2].isalnum()
+                                                          or cmd[i + 1:i + 2] in '.|-_/,:%[]*+?^')):
+            return False
+        if c in '"\'' and q in (None, c):
+            q = None if q else c
+    return True
+
+
+def _tokens(s):
+    """Operators as strings, words as lists of (text, quote) parts; None if a
+    quote is unclosed. "$D"/build is one word, as in the shell."""
+    toks, word, i, n = [], None, 0, len(s)
+    while i < n:
+        c = s[i]
+        if c in ' \t':
+            if word is not None:
+                toks.append(word)
+                word = None
+            i += 1
+        elif c in '"\'':
+            j = s.find(c, i + 1)
+            if j < 0:
+                return None
+            word = (word or []) + [(s[i + 1:j], c)]
+            i = j + 1
+        elif c in ';&|()<>\n':
+            if word is not None:
+                toks.append(word)
+                word = None
+            op = ';' if c == '\n' else next(o for o in _OPS if s.startswith(o, i))
+            if not (op == ';' and c == '\n' and toks and toks[-1] in ('&&', '||', '|')):
+                toks.append(op)   # a newline after && || | continues the command
+            i += len(op)
+        else:
+            j = i
+            while j < n and s[j] not in ' \t\n"\';&|()<>':
+                j += 1
+            text = s[i:j]
+            if (word is None and text.startswith('#') or re.search(r'(?<!\$)\{', text)
+                    or text.count('}') > text.count('${')):
+                return None   # a comment, or a brace group or expansion
+            word = (word or []) + [(text, '')]
+            i = j
+    return toks + ([word] if word is not None else [])
+
+
+def _value(word, local_vars):
+    """What the shell makes of a word, or None if we cannot say for sure:
+    single quotes are literal, double quotes expand $VAR only, and an
+    unquoted ~ expands only as ~ or ~/ at the start."""
+    out = []
+    for i, (text, q) in enumerate(word):
+        if q == "'":
+            if set(text) & (_GLOB | set('$~')):
+                return None
+            out.append(text)
+            continue
+        if not (q or i) and text.startswith('='):
+            return None   # zsh: =ls is the path of the ls command
+        v = _expand(text, local_vars)
+        vals = ''.join(_expand(m.group(0), local_vars) for m in _VAR.finditer(text))
+        if set(vals) & (_GLOB if q else _GLOB | set(' \t\n')) or (q and set(v) & _GLOB):
+            return None   # an unquoted variable's glob or space: bash and zsh disagree
+        if '~' in text:
+            if q or i or not (text == '~' or text.startswith('~/')) or '~' in text[1:]:
+                return None
+            v = os.path.expanduser(v)
+        out.append(v)
+    return ''.join(out)
+
+
+def _resolve(t, cwd):
+    """Absolute path of t, or None when it is relative to an unknown cwd."""
+    if not os.path.isabs(t) and cwd is None:
+        return None
+    return os.path.normpath(t if os.path.isabs(t) else os.path.join(cwd, t))
 
 
 def extract_targets(cmd, base_cwd):
-    """Parse a queued command into its real delete targets.
+    """Parse a queued command into its real delete targets, or None if --run
+    must refuse it.
 
-    Tracks `cd` (so a target relative to a mid-command cd resolves correctly)
-    and simple NAME=value assignments (so `WT=/tmp/x; rm -rf "$WT"` resolves).
-    Returns resolved absolute path patterns (globs preserved for delete()).
+    Follows only a plain list: commands joined by ; && || and ( ) subshells,
+    made of cd, pushd/popd, NAME=value and rm; for anything else it returns
+    None rather than guess. A cd after && or || makes the cwd unknown, and
+    export, read and similar builtins make the variables they name unknown.
+    Returns resolved absolute path patterns (globs preserved for delete());
+    an unknown variable stays as $NAME.
     """
     cr = _careful_rm()
+    calls = list(cr.rm_calls(cmd))
+    if any(not direct for _, direct in calls):
+        return None
+    masked = None if _REFUSE.search(cmd) else _mask_substitutions(cmd.strip())
+    if masked is not None and (not _escapes_ok(masked) or masked.count('\\') != cmd.count('\\')):
+        masked = None   # a backslash inside $( ) could move where the substitution ends
+    toks = None if masked is None else _tokens(_drop_devnull(masked))
+    if toks is None or toks and toks[0] in _OPS and toks[0] != '(' or (os.environ.get('CDPATH') and 'cd' in cmd):
+        return None
     cwd = os.path.expanduser(base_cwd) if base_cwd else os.path.expanduser("~")
-    local_vars, targets = {}, []
-    for seg in cr.segments(cmd):
-        try:
-            toks = shlex.split(seg, posix=True)
-        except ValueError:
-            toks = seg.split()
-        if not toks:
-            continue
+    if set(cwd) & _GLOB:
+        return None   # delete() glob-expands the joined path
+    local_vars = {'OLDPWD': '$OLDPWD', 'PWD': cwd, '__SUBST': '$__SUBST', '_': '$_'}
+    targets, dirs, scopes = [], [], []
+    frozen = set()   # names a setter touched (readonly, -i, nameref ...): never trust them again
+    # moved: a cd or assignment happened, so || is unsafe. guard: depth of a test && or ||
+    # that decides whether the rm after it runs
+    state = {'moved': False, 'rms': 0, 'guard': None, 'fs': False}
+
+    def run(words, sep):
+        nonlocal cwd
         k = 0
-        while k < len(toks) and _ASSIGN.match(toks[k]):
-            name, val = toks[k].split('=', 1)
-            local_vars[name] = os.path.expanduser(_expand(val, local_vars))
+        while k < len(words) and words[k][0][1] == '' and _ASSIGN.match(words[k][0][0]):
             k += 1
-        rest = toks[k:]
+        rest = words[k:]
         if not rest:
+            for w in words:
+                name, plus, head = _ASSIGN.match(w[0][0]).groups()
+                if name in PROTECTED:
+                    return False
+                v = _value(([(head, '')] if head else []) + w[1:], local_vars)
+                if v is None:
+                    return False
+                local_vars[name] = '$' + name if plus or sep == '&&' or name in frozen else v
+                state['moved'] = True
+            return True
+        name = rest[0][0][0] if len(rest[0]) == 1 and not rest[0][0][1] else None
+        if name == 'set':
+            ok = all(re.fullmatch(r'-u|-o|-uo|-ou|pipefail|nounset', ''.join(t for t, _ in w)) for w in rest[1:])
+            return 'follow' if ok else False
+        if name in FOLLOW:
+            state['fs'] = state['fs'] or name in ('mv', 'ln', 'git')
+            return 'pred' if name in PREDICATES else 'follow'
+        if name is None or set(name) & set('$[=') or name in REFUSE_CMDS:
+            return False   # a quoted, computed or zsh =cmd command name
+        if name in SETTERS:
+            for v in ('OPTARG', 'OPTIND', 'REPLY'):   # getopts and read write these unnamed
+                local_vars[v] = '$' + v
+                frozen.add(v)
+            for w in rest[1:]:
+                text = ''.join(t for t, _ in w)
+                if text.startswith('-') and 'n' in text or set(text.split('=', 1)[0]) & set('$`'):
+                    return False   # declare -n, read "$NAME": the name written is not known
+                if (m := re.match(r'[A-Za-z_][A-Za-z0-9_]*', text)):
+                    if m.group(0) in PROTECTED:
+                        return False
+                    local_vars[m.group(0)] = '$' + m.group(0)
+                    frozen.add(m.group(0))
+            return 'set'
+        if name in DIRCMDS:
+            args = [_value(w, local_vars) for w in rest[1:]]
+            if (k or len(args) > 1 or None in args
+                    or any(not a or a.startswith(('-', '+')) or '$' in a or set(a) & _GLOB for a in args)):
+                return False
+            state['moved'] = True
+            local_vars['OLDPWD'] = cwd or '$OLDPWD'
+            if name == 'popd':
+                if args or not dirs or state.get('stack_unknown'):
+                    return False
+                cwd = dirs.pop()
+            else:
+                if name == 'pushd':
+                    if not args:
+                        return False
+                    dirs.append(cwd)
+                cwd = _resolve(args[0] if args else os.path.expanduser('~'), cwd)
+                if cwd and not os.path.isdir(cwd) or state['fs']:   # it may fail: mv, ln, git moved folders
+                    if name == 'pushd':
+                        return False
+                    cwd, local_vars['PWD'], local_vars['OLDPWD'] = None, '$PWD', '$OLDPWD'
+                    # a failed cd leaves both alone, and an && after it never runs
+                    return 'cd-failed'
+            if sep != ';':
+                cwd = None   # after && or || the change may not have happened, so
+                local_vars['OLDPWD'] = '$OLDPWD'   # OLDPWD and the stack are unknown too
+                state['stack_unknown'] = state.get('stack_unknown') or name != 'cd'
+            local_vars['PWD'] = cwd or '$PWD'
+            return 'cd'
+        if os.path.basename(name) == 'rm':
+            state['rms'] += 1
+            if state['guard'] is not None:
+                return False
+            opts = True
+            for w in rest[1:]:
+                text = ''.join(t for t, _ in w)   # rm reads "-rf" as options too
+                if opts and text == '--':
+                    opts = False
+                    continue
+                if opts and text.startswith('-'):
+                    continue
+                v = _value(w, local_vars)
+                if opts and v and v.startswith('-'):
+                    return False   # F=-rf; rm $F x: options from a variable
+                parts = [p for p in (v or '').split('/') if p]
+                if not v or parts and ('..' in parts or '.' in parts[1:] or parts[-1] == '.'):
+                    return False   # "", ./ and .. are refused by rm, not the cwd
+                if '[' in v:
+                    return False   # [^x] and [[:alpha:]] mean something else to Python's glob
+                if cwd is None and not os.path.isabs(v):
+                    return False
+                targets.append(_resolve(v, cwd))
+            return True
+        return False   # an unknown command could be a function or alias
+
+    words, sep, closed, piped, redir = [], ';', False, False, False
+    for t in toks + [';']:
+        if redir:   # 2> file, >> file, >& 2, >| file: skip the operator and its word
+            if not isinstance(t, str):
+                redir = False
+            elif t not in ('>', '&', '|'):
+                return None
             continue
-        if rest[0] == 'cd' and len(rest) > 1:
-            cwd = _resolve(rest[1], cwd, local_vars)
-        elif rest[0] == 'rm':
-            for t in cr.rm_targets(rest[1:]):
-                targets.append(_resolve(t, cwd, local_vars))
+        if t in ('<', '>'):
+            name = next((w[0][0] for w in words if not _ASSIGN.match(w[0][0])), None)
+            if name not in FOLLOW | SETTERS:
+                return None
+            redir = True
+            continue
+        if t == '|':   # a pipe of followed commands; cd, rm or an assignment there is refused
+            if not words or run(words, sep) not in ('follow', 'pred', 'set'):
+                return None
+            words, piped = [], True
+            continue
+        if t in (';', '&&', '||', ')'):
+            r = run(words, sep) if words else None
+            if words and not r or piped and r not in ('follow', 'pred', 'set'):
+                return None
+            r, piped = 'pred' if piped else r, False   # with pipefail any stage decides
+            if not words and t != ';' and not closed:
+                return None
+            if t in ('&&', '||') and r != 'cd' and not (t == '&&' and r == 'follow') \
+                    and state['guard'] is None:
+                state['guard'] = len(scopes)
+            elif t in (';', ')') and state['guard'] == len(scopes):
+                state['guard'] = None
+            words, closed = [], False
+            if t == ')':
+                if not scopes:
+                    return None
+                cwd, local_vars, dirs = scopes.pop()
+                closed = True
+            else:
+                sep = t
+        elif t == '(':
+            if words or closed:
+                return None   # f() or a zsh glob group like dist (src)
+            scopes.append((cwd, dict(local_vars), list(dirs)))
+            sep = ';'
+        elif isinstance(t, str) or closed:
+            return None
+        else:
+            words.append(t)
+    if scopes or ('||' in toks and state['moved']) or state['rms'] != len(calls):
+        # the last: an rm inside $( ) or ` `, which the walk above never sees
+        return None
     return targets
 
 
 # Paths we refuse to delete even when approved — a parser slip must never nuke
-# the home dir or the filesystem root.
+# the home dir or the filesystem root. realpath and case-folding catch a
+# symlink to HOME or a differently cased spelling of it.
 def _is_catastrophic(ap):
-    home = os.path.expanduser("~")
-    return ap in ("", "/", home, os.path.dirname(home))
+    home = os.path.realpath(os.path.expanduser("~"))
+    return ap == "" or os.path.realpath(ap).lower() in {
+        p.lower() for p in ("/", home, os.path.dirname(home))}
+
+
+def refusal(p):
+    """(path, why) if a parsed target must never be deleted, else None.
+
+    The path is for display only. It is redacted again because _expand() fills
+    in environment values that load() never saw."""
+    if "$" in p:
+        return _redact(p), "unresolved shell variable"
+    ap = os.path.abspath(p)
+    # A glob is checked after expansion: each hit, and the folder it empties (~/*).
+    hits = [x for h in glob.glob(ap) for x in (h, os.path.dirname(h))] if glob.has_magic(ap) else []
+    if any(map(_is_catastrophic, [ap] + hits)):
+        return _redact(ap), "refused: catastrophic path"
+    return None
+
+
+def triage(e):
+    """Parse an entry the way --run does, without touching the filesystem.
+
+    Returns (targets, review). `review` lists every (path, why) that stops --run
+    from fully processing the entry, so an empty list means actionable. Nothing
+    is inferred or retired here: an entry with any review reason stays queued
+    until someone drops it with --remove.
+    """
+    cmd, cwd = e.get("cmd", ""), e.get("cwd") or ""
+    if e.get("_redacted_path_field"):
+        # The path no longer matches reality.
+        return [], [(None, "cmd/cwd was credential-redacted")]
+    if not isinstance(cmd, str) or not isinstance(cwd, str):
+        return [], [(None, "malformed entry")]
+    targets = extract_targets(cmd, cwd)
+    if targets is None:
+        return [], [(None, "shell construct --run does not follow")]
+    if not targets:
+        return [], [(None, "no delete targets parsed")]
+    return targets, [r for r in map(refusal, targets) if r]
+
+
+def runnable(targets):
+    """The targets --run would still delete, redacted for display."""
+    return [_redact(t) for t in targets if not refusal(t)]
+
+
+def stats(entries):
+    reviews = [review for _, review in map(triage, entries) if review]
+    reasons = {}
+    for review in reviews:
+        for why in {why for _, why in review}:  # entries per reason, not targets
+            reasons[why] = reasons.get(why, 0) + 1
+    return {"total": len(entries), "actionable": len(entries) - len(reviews),
+            "review_required": len(reviews), "reasons": reasons}
 
 
 def delete_targets(targets):
     cr = _careful_rm()
     deleted, missing, errors, skipped = [], [], [], []
     for p in targets:
-        if "$" in p:
-            skipped.append((p, "unresolved shell variable"))
+        refused = refusal(p)
+        if refused:
+            skipped.append(refused)
             continue
         ap = os.path.abspath(p)
-        if _is_catastrophic(ap):
-            skipped.append((ap, "refused: catastrophic path"))
-            continue
         hits = glob.glob(ap)
         if not hits:
             missing.append(ap)
@@ -301,25 +654,24 @@ def run_entry(entries, n):
     Returns True if the entry was dropped."""
     e = entries[n]
     print(f"\n[{n}] in {e.get('cwd') or '?'}")
-    if e.get("_redacted_path_field"):
-        print("    ⚠ cmd/cwd was credential-redacted — path no longer matches reality; "
-              "left in queue for manual review, not auto-run")
-        return False
-    targets = extract_targets(e.get("cmd", ""), e.get("cwd", ""))
+    targets, review = triage(e)
     if not targets:
-        print("    no delete targets parsed (nothing to do) — left in queue for manual review")
+        print(f"    ⚠ {review[0][1]} — left in queue for manual review, not auto-run")
         return False
     deleted, missing, errors, skipped = delete_targets(targets)
-    for h, label in deleted:
-        print(f"    ✓ deleted: {h} — {label}")
+    for h, label in deleted:   # paths can hold expanded env values: display them redacted
+        print(f"    ✓ deleted: {_redact(h)} — {label}")
     for ap in missing:
-        print(f"    · already gone: {ap}")
+        print(f"    · already gone: {_redact(ap)}")
     for h, msg in errors:
-        print(f"    ✗ error: {h} — {msg}")
+        print(f"    ✗ error: {_redact(h)} — {_redact(str(msg))}")
     for p, why in skipped:
-        print(f"    ⚠ skipped: {p} — {why}")
+        print(f"    ⚠ skipped: {_redact(p)} — {why}")
+    if review:                 # a review_required entry leaves only by --remove
+        print(f"    → kept entry [{n}] for review: {review[0][1]}; --remove drops it once checked by hand")
+        return False
     if errors or skipped:
-        print(f"    → kept entry [{n}] (unresolved targets above)")
+        print(f"    → kept entry [{n}] (unresolved targets above); --remove drops it once checked by hand")
         return False
     entries.pop(n)
     print(f"    → cleared entry [{n}]")
@@ -361,12 +713,21 @@ def main():
         entries = load()  # consistent snapshot (save() truncates in place)
 
     if args and args[0] == "--count":
-        print(len(entries))
+        # wrapup's `jq --argjson` and scorecard's int() both parse this: never
+        # print anything but one integer here.
+        print(stats(entries)["actionable"])
+        return
+    if args and args[0] == "--stats-json":
+        print(json.dumps(stats(entries)))
         return
     if args and args[0] == "--json":
         for i, e in enumerate(entries):
+            targets, review = triage(e)
             e = dict(e)
             e["i"] = i
+            e["status"] = "review_required" if review else "actionable"
+            e["runnable"] = runnable(targets)
+            e["review"] = [{"target": t, "why": why} for t, why in review]
             print(json.dumps(e))
         return
     if args and args[0] == "--run":
@@ -399,14 +760,19 @@ def main():
     if not entries:
         print("🧹 No cleanups pending.")
         return
-    print(f"🧹 {len(entries)} cleanup(s) pending (deferred during unattended runs):")
+    s = stats(entries)
+    print(f"🧹 {s['total']} cleanup(s) pending (deferred during unattended runs): "
+          f"{s['actionable']} actionable, {s['review_required']} to review")
     for i, e in enumerate(entries):
         print(f"\n[{i}] in {e.get('cwd') or '?'}")
         print(f"    $ {e.get('cmd', '')}")
         for ln in (e.get("reason", "") or "").splitlines():
             print(f"    {ln}")
-        if e.get("_redacted_path_field"):
-            print("    ⚠ cmd/cwd was credential-redacted — review manually before --run")
+        targets, review = triage(e)
+        for t, why in review:
+            print(f"    ⚠ to review: {t + ' — ' if t else ''}{why}")
+        for t in runnable(targets):
+            print(f"    · --run would delete: {t}")
 
 
 if __name__ == "__main__":
