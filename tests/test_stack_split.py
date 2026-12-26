@@ -321,6 +321,24 @@ class RestackTests(unittest.TestCase):
         with open(os.path.join(self.r.d, ".env")) as fh:
             self.assertEqual(fh.read(), "SECRET 0\n")
 
+    def test_never_replaces_an_ignored_directory_with_a_replayed_file(self):
+        git(self.r.d, "checkout", "-q", "child")
+        self.r.commit({"cache": 1}, "oops")
+        git(self.r.d, "rm", "-q", "cache")
+        git(self.r.d, "commit", "-q", "-m", "drop cache")
+        with open(os.path.join(self.r.d, ".gitignore"), "w") as fh:
+            fh.write("cache/\n")
+        git(self.r.d, "add", ".gitignore")
+        git(self.r.d, "commit", "-q", "-m", "ignore cache")
+        git(self.r.d, "push", "-q", "origin", "child")
+        write(self.r.d, "cache/.env", 1, "SECRET")
+        squash_merge(self.r, "parent")
+        rc, res, _ = self.restack()
+        self.assertEqual((rc, res["status"]), (1, "busy"))
+        self.assertIn("cache", res["detail"])
+        with open(os.path.join(self.r.d, "cache/.env")) as fh:
+            self.assertEqual(fh.read(), "SECRET 0\n")
+
     def test_a_main_change_the_child_merged_and_main_reverted_stays_reverted(self):
         wt = os.path.join(self.r.tmp, "mainline")
         git(self.r.d, "worktree", "add", "-q", "--detach", wt, "origin/main")

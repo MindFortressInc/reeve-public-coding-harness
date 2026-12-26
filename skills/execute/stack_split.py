@@ -187,13 +187,13 @@ def busy(cwd):
 
 
 def blocked(top, path, tracked):
-    """An untracked or ignored file at <path>, or where one of its directories must go: a rebase
-    checkout overwrites an ignored one (a local .env) silently."""
+    """An untracked or ignored file or directory at <path>, or a file where one of its directories
+    must go: a rebase checkout overwrites an ignored one (a local .env) silently."""
     parts = path.split("/")
     for k in range(1, len(parts) + 1):
         d = "/".join(parts[:k])
         full = os.path.join(top, d)
-        if not os.path.isdir(full) or os.path.islink(full):
+        if k == len(parts) or not os.path.isdir(full) or os.path.islink(full):
             return os.path.lexists(full) and d not in tracked
     return False
 
