@@ -330,7 +330,7 @@ SPEND_DETAIL=""
 spend_capped() { # spend_capped <rc> <out> <err> <home|"">... -> 0 + SPEND_DETAIL="$S of $C, resets D"
   local rc="$1" out="$2" err="$3" h u uf spend cap left t_end; shift 3
   SPEND_DETAIL=""
-  (( rc != 0 )) || return 1
+  (( rc != 0 )) && [ -z "$STUCK_REUSE" ] || return 1
   grep -qiE "$SPEND_FAIL_RE" "$err" 2>/dev/null \
     || grep -qiE "$SPEND_FAIL_LINE_RE" "$out" 2>/dev/null \
     || grep -iE "$AGENT_EVENT_RE" "$out" 2>/dev/null | grep -qiE "$SPEND_FAIL_AGENT_RE" \

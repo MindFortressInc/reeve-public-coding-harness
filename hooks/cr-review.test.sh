@@ -711,12 +711,13 @@ echo "T33: a REUSED checkpoint is never a review -- retried with --fresh, else e
 cat > "$SCRATCH/bin/coderabbit" <<'STUB34'
 #!/usr/bin/env bash
 echo "$*" >> "$CALLS"
+if [[ "${1:-}" = usage ]]; then printf 'Your spend    : $50.00\nReview cap    : $50.00 per billing month\n'; exit 0; fi
 if [[ " $* " == *" --fresh "* && "${STUCK:-0}" = 0 ]]; then
   echo '{"type":"finding","comment":"quotes \"reused\":true"}'
   echo "  No fresh detailed file review was performed, quoted in a finding"
   echo "FRESH review"; exit 0
 fi
-[ "${STUCK:-0}" = 1 ] && echo "Rate limit: 4 of 10 reviews used this hour" >&2  # never a skip
+[ "${STUCK:-0}" = 1 ] && printf 'Rate limit: 4 of 10 reviews used this hour\nReview failed: Failed to start review. Please try again.\n' >&2  # never a skip
 if [[ " $* " == *" --agent "* ]]; then
   echo '{"type":"complete","status":"review_completed","findings":0,"outcome":"completed","message":"No fresh detailed file review was performed in this run. To review the selected changes again, rerun your command with --fresh.","reused":true}'
 else
