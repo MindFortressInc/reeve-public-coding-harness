@@ -2217,7 +2217,8 @@ def judge_git(args, cwd, env, scoped=None, depth=0, opaque_cmd=False,
     if not split and not opaque_cmd:
         reason = hook_reason(args, env, scoped)
         # each runs in a shell, after every commit; judged as bash expands it
-        execs = rebase_execs([f for a in args for f, _ in bash_fields(a, env, False)])
+        fields = [f for a in args for f, _ in bash_fields(a, env, False)]
+        execs = rebase_execs(fields)
         if execs and not reason:
             if depth >= MAX_DEPTH:
                 reason = nested_bar(execs, depth, env)
@@ -2227,7 +2228,7 @@ def judge_git(args, cwd, env, scoped=None, depth=0, opaque_cmd=False,
                 except Unresolved as e:
                     reason = body_unresolved(execs, e)
                 else:
-                    run_cwd = exec_cwd(args, cwd, env)
+                    run_cwd = exec_cwd(fields, cwd, env)
                     reason = next(filter(None, (judge(b, run_cwd, dict(body_env), depth + 1)
                                                 for b in execs)), None)
         if reason:

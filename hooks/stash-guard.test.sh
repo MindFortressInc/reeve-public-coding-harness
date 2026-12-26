@@ -837,6 +837,7 @@ check "rebase -x runs an unhooked commit"   "git rebase -x 'git commit --amend -
 check "rebase --exec= runs an unhooked commit" "git rebase --exec='git commit --amend -n --no-edit' main" "$SOLO" DENY "\`-n\`"
 check "rebase -x runs a stash"              "git rebase -x 'git stash pop' main" "$WT" DENY "linked worktree"
 check "rebase -x stash runs in the -C repo"  "git -C $WT rebase -x 'git stash pop' main" "$SOLO" DENY "linked worktree"
+check "rebase -x stash, -C from a variable"   "OPTS='-C $WT'; git \$OPTS rebase -x 'git stash pop' main" "$SOLO" DENY "linked worktree"
 check "rebase -x stash in a standalone -C repo" "git -C $SOLO rebase -x 'git stash pop' main" "$WT" ALLOW
 check "rebase -x running the tests"         "git rebase -x 'make test' main"  "$SOLO" ALLOW
 check "rebase -ix cluster"                  "git rebase -ix 'git commit --amend --no-edit --no-verify' main" "$SOLO" DENY "skips the repo's hooks"
