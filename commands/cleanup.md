@@ -46,7 +46,7 @@ python3 ~/.claude/hooks/cleanup-sweep.py --run-all
 ```
 For an entry the user **declines**, drop it without deleting: `--remove <i>` (descending order).
 
-A `review_required` entry never leaves by `--run` (it deletes the `runnable` targets and keeps the entry). Tell the user what could not be resolved. Once they have checked it, drop it with `--remove <i>`. Leave it queued otherwise: never guess a variable's value, and never drop an entry because it is old or its cwd is gone.
+A `review_required` entry never leaves by `--run` (it deletes the `runnable` targets and keeps the entry). Tell the user what could not be resolved. Once they have checked it, drop it with `--remove <i>`. Leave it queued otherwise: never guess a variable's value, and never drop an entry because it is old or its cwd is gone. A delete inside a container (`docker exec web rm -rf /app/src`) names the container's path: check whether it is mounted from this machine before the user runs it by hand.
 
 ## Step 5 — Report
 State what was cleaned and what remains, as `N actionable, M to review` (`--stats-json`). Say "empty" only when `total` is 0.
