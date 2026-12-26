@@ -12,6 +12,7 @@ treated as one, except in the `$(cat <<EOF ...)` text idiom.
 Used by check-careful.sh. Kept as a real parser because a bash word-loop
 mis-reads comments, newlines, and quotes.
 """
+import itertools
 import os
 import re
 import sys
@@ -34,11 +35,12 @@ LINE_CMDS = {'rm', 'sudo', 'doas', 'env', 'nohup', 'time', 'command', 'exec', 'x
              'nice', 'timeout', 'for', 'if', 'while', 'until'}
 # rm in their arguments is text, or another tool's delete (git rm, aws s3 rm, a remote host's rm)
 NOT_LOCAL_RM = {'git', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'man', 'aws', 'gsutil', 'gcloud', 'ssh'}
-# ... and these subcommands: a running container's rm, a package manager's remove. Not
-# `docker run` (a bind mount is local) or `npm exec rm` (that is the host's rm).
-NOT_LOCAL_SUB = {'docker': {'exec'}, 'podman': {'exec'}, 'kubectl': {'exec'},
-                 'npm': {'rm', 'r', 'remove', 'uninstall', 'un'}, 'pnpm': {'rm', 'remove', 'uninstall', 'un'},
-                 'yarn': {'remove'}}
+# ... and a package manager's own remove subcommand, and a running container's rm (`exec`
+# anywhere before the rm, after global options). Not `docker run` (a bind mount is local)
+# or `npm exec rm` (that is the host's rm).
+PKG_REMOVE = {'npm': {'rm', 'r', 'remove', 'uninstall', 'un'}, 'pnpm': {'rm', 'remove', 'uninstall', 'un'},
+              'yarn': {'remove'}}
+CONTAINER = {'docker', 'docker-compose', 'podman', 'kubectl'}
 
 
 def segments(s, q=None):
@@ -228,9 +230,13 @@ def rm_calls(cmd, direct=True):
         while j < len(toks) and (toks[j] in KEYWORDS or ASSIGN.match(toks[j])):
             j += 1
         head = os.path.basename(toks[j]) if j < len(toks) else ''
-        sub = toks[j + 1:j + 3] if head == 'docker' and toks[j + 1:j + 2] == ['compose'] else toks[j + 1:j + 2]
-        if head in NOT_LOCAL_RM or NOT_LOCAL_SUB.get(head, set()) & set(sub[-1:]):
+        if head in NOT_LOCAL_RM or toks[j + 1:j + 2] and toks[j + 1] in PKG_REMOVE.get(head, ()):
             continue
+        h = j + (head == 'sudo' and j + 1 < len(toks) and not toks[j + 1].startswith('-'))
+        if h < len(toks) and os.path.basename(toks[h]) in CONTAINER:
+            before = list(itertools.takewhile(lambda t: os.path.basename(t) != 'rm', toks[h + 1:]))
+            if 'exec' in before and 'run' not in before[:before.index('exec')]:
+                continue
         for k in range(j, len(toks)):
             name = os.path.basename(toks[k].lstrip('{').lstrip('='))   # zsh {rm -rf x}, =rm
             if name == 'rm':
