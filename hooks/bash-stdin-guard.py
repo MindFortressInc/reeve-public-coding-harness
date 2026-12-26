@@ -309,7 +309,8 @@ def escape_equals(cmd: str) -> tuple[str, list[str]]:
     """(command with each `=word` escaped as `\\=word`, the words it changed).
     A word naming a real command (`=python3`) is a deliberate lookup and stays."""
     code = _blank_tests_and_math(blank_literals(cmd, words_only=True))
-    occ, memo = _occupied(cmd, code), {}
+    occ = _occupied(cmd, code)
+    memo: dict[int, bool] = {}
     hits = [m for m in _EQUALS_WORD.finditer(code)
             if (m.start() == 0 or cmd[m.start() - 1] in _WORD_BREAK and cmd[m.start() - 2:m.start() - 1] != "\\")
             # (not `\==`, `'a'=b` or `a\ ==b`)
@@ -478,7 +479,8 @@ def split_words(cmd: str) -> tuple[str, list[str]]:
     expansions it changed).  Quoted text, heredoc bodies and `bash -c '...'` bodies
     are blanked first, so only what zsh itself runs is scanned."""
     code = blank_literals(cmd, words_only=True)
-    occ, memo = _occupied(cmd, code), {}
+    occ = _occupied(cmd, code)
+    memo: dict[int, bool] = {}
     words = _blank_redirects(code, occ)
     # (name, body or -1) -> where its array declarations and its `unset`s start. A
     # declaration only covers the expansions after it, up to an `unset`,
@@ -530,10 +532,10 @@ def split_words(cmd: str) -> tuple[str, list[str]]:
         return ((name, -1) in declared or still_declared((name, body), at)
                 or body >= 0 and any(b != body for b in local_bodies.get(name, ())))
     spans, i = [], 0
-    while (m := _SET_HEAD.search(code, i)):   # each scan resumes past the last, so linear
-        i = _set_words_end(words, m.end())
-        if _in_command_position(occ, m.start(), memo):
-            spans.append((m.end(), i))
+    while (head := _SET_HEAD.search(code, i)):   # each scan resumes past the last, so linear
+        i = _set_words_end(words, head.end())
+        if _in_command_position(occ, head.start(), memo):
+            spans.append((head.end(), i))
     # Each `for` list runs to the next `;`, newline, `&` or `|`.  Indexed once up front,
     # so a long run of `for x in` with no terminator is linear, not a rescan per match.
     ends, nxt = [len(code)] * (len(code) + 1), len(code)
