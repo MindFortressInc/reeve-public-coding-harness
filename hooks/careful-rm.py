@@ -12,7 +12,6 @@ treated as one, except in the `$(cat <<EOF ...)` text idiom.
 Used by check-careful.sh. Kept as a real parser because a bash word-loop
 mis-reads comments, newlines, and quotes.
 """
-import itertools
 import os
 import re
 import sys
@@ -35,12 +34,17 @@ LINE_CMDS = {'rm', 'sudo', 'doas', 'env', 'nohup', 'time', 'command', 'exec', 'x
              'nice', 'timeout', 'for', 'if', 'while', 'until'}
 # rm in their arguments is text, or another tool's delete (git rm, aws s3 rm, a remote host's rm)
 NOT_LOCAL_RM = {'git', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'man', 'aws', 'gsutil', 'gcloud', 'ssh'}
-# ... and a package manager's own remove subcommand, and a running container's rm (`exec`
-# anywhere before the rm, after global options). Not `docker run` (a bind mount is local)
-# or `npm exec rm` (that is the host's rm).
+# ... and a package manager's own remove subcommand. Not `npm exec rm` (that is the host's rm),
+# nor an rm in a container, `docker run` or `docker/kubectl exec`: a bind mount is a local folder.
 PKG_REMOVE = {'npm': {'rm', 'r', 'remove', 'uninstall', 'un'}, 'pnpm': {'rm', 'remove', 'uninstall', 'un'},
               'yarn': {'remove'}}
-CONTAINER = {'docker', 'docker-compose', 'podman', 'kubectl'}
+ROOT = ''   # the whole command, set by main()
+
+
+def _redefined(name):
+    """A function or alias of that name in the command runs whatever it was given."""
+    n = re.escape(name)
+    return re.search(r'(^|[\s;&|(){}])%s\s*\(\s*\)|function\s+%s\b|alias\s+(?:[^;&|\n]*[\s\'"])?[\'"]?%s=' % (n, n, n), ROOT)
 
 
 def segments(s, q=None):
@@ -230,13 +234,9 @@ def rm_calls(cmd, direct=True):
         while j < len(toks) and (toks[j] in KEYWORDS or ASSIGN.match(toks[j])):
             j += 1
         head = os.path.basename(toks[j]) if j < len(toks) else ''
-        if head in NOT_LOCAL_RM or toks[j + 1:j + 2] and toks[j + 1] in PKG_REMOVE.get(head, ()):
+        if head in NOT_LOCAL_RM or toks[j + 1:j + 2] and toks[j + 1] in PKG_REMOVE.get(head, ()) \
+                and not _redefined(head):
             continue
-        h = j + (head == 'sudo' and j + 1 < len(toks) and not toks[j + 1].startswith('-'))
-        if h < len(toks) and os.path.basename(toks[h]) in CONTAINER:
-            before = list(itertools.takewhile(lambda t: os.path.basename(t) != 'rm', toks[h + 1:]))
-            if 'exec' in before and 'run' not in before[:before.index('exec')]:
-                continue
         for k in range(j, len(toks)):
             name = os.path.basename(toks[k].lstrip('{').lstrip('='))   # zsh {rm -rf x}, =rm
             if name == 'rm':
@@ -323,7 +323,9 @@ def rm_targets(args):
 
 
 def main():
+    global ROOT
     lines, any_unsafe, cmd = [], False, sys.stdin.read()
+    ROOT = cmd
     for args, _ in rm_calls(cmd):
         if args == [OPEN]:
             if re.search(r'rm\s+(-\S+\s+)*(-[a-zA-Z]*[rR]|--recursive)', cmd):
