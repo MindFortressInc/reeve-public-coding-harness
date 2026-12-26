@@ -540,8 +540,8 @@ exit 1
 STUB24B
 chmod +x "$SCRATCH/bin/coderabbit"
 # <want> <event>: the CLI's own refusal, then the phrase beside a nested error,
-# inside a nested error, inside an error's details, inside and at the start of a
-# longer message, and in a progress note.
+# inside a nested error, inside an error's details, at the end and at the start of
+# a longer message, and in a progress note.
 while read -r want event; do
   for path in seat fallback; do
     if [[ $path == seat ]]; then seats="$CR_SEATS_DIR"; else seats="$SCRATCH/empty"; fi
@@ -556,7 +556,7 @@ done <<'EVENTS'
 1 {"type":"finding","message":"Rate limit: never retried","meta":{"type":"error"}}
 1 {"type":"finding","meta":{"type":"error","message":"Rate limit exceeded"}}
 1 {"type":"error","message":"Review failed: bad diff","details":{"message":"Rate limit exceeded"}}
-1 {"type":"error","message":"Review failed: the rate limit check returns too early"}
+1 {"type":"error","message":"Review failed: could not check the rate limit"}
 1 {"type":"error","message":"Rate limit check returns too early"}
 1 {"type":"status","phase":"analyzing","status":"reviewing","message":"Rate limited, retrying in 5s"}
 EVENTS
