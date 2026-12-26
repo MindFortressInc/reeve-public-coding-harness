@@ -76,9 +76,9 @@ PRS = {"acme/" + ref: state for ref, state in {
     "repo-a#32": "MERGED me/ex-1-parent", "repo-b#22": "MERGED main",
     # repo-c's default branch can't be read.
     "repo-c#1": "MERGED main",
-    # A ledger value cut at "(#64" names an unrelated old PR that really is merged,
+    # A ledger value cut at "(#43" names an unrelated old PR that really is merged,
     # while the base it was cut from is still open.
-    "repo-a#64": "MERGED main", "repo-a#6408": "OPEN main",
+    "repo-a#43": "MERGED main", "repo-a#4321": "OPEN main",
     "repo-moved#2": "MERGED main", "repo-both#1": "MERGED main",
 }.items()} | {
     "acme-dev/repo-personal#1": "MERGED main", "acme-dev/repo-personal#2": "OPEN main",
@@ -86,9 +86,9 @@ PRS = {"acme/" + ref: state for ref, state in {
 }
 
 # A reason cut at the ledger's 80 characters: every ref left in it is merged, while
-# the one it was cut from (repo-a#6408) is open and a further base may be gone.
-CUT_REASON = "Stacked on the pricing and billing rework, each still open: repo-a#11, repo-a#6408"[:80]
-assert CUT_REASON.endswith("repo-a#64"), CUT_REASON
+# the one it was cut from (repo-a#4321) is open and a further base may be gone.
+CUT_REASON = "Stacked on the pricing and billing rework, each still open: repo-a#11, repo-a#4321"[:80]
+assert CUT_REASON.endswith("repo-a#43"), CUT_REASON
 
 # ticket -> (actioned value, results reason or None for no results entry)
 LEDGER = {
@@ -100,7 +100,7 @@ LEDGER = {
     "EX-110": ("resolved:Stacked on unmerged PR #30", "Stacked on unmerged PR #30"),
     "EX-111": ("stacked:repo-a#31", None),
     "EX-112": ("resolved:Stacked on #11->#30", "Stacked on #11->#30"),
-    "EX-113": ("resolved:Stacked on #11 (#64", "Stacked on #11 (#6408) still open"),
+    "EX-113": ("resolved:Stacked on #11 (#43", "Stacked on #11 (#4321) still open"),
     "EX-115": ("resolved:Stacked on the pricing work", "Stacked on the pricing work"),
     "EX-116": ("stacked:repo-a#999", None),
     "EX-117": ("resolved:Stacked on nosuchrepo#11", "Stacked on nosuchrepo#11"),
@@ -177,7 +177,7 @@ def fenced(name):
 class Scan:
     """A sandbox HOME holding the fixture, plus the scan's parsed output."""
 
-    def __init__(self, shell, pr_scan=OPEN_PRS, owners=OWNERS):
+    def __init__(self, shell, pr_scan=OPEN_PRS, owners=OWNERS, code=True):
         self.sb = HookSandbox()
         extra = {"GH_FIXTURE": os.path.join(self.sb.dir, "gh.json"),
                  "BULLDOZER_STATE": os.path.join(self.sb.dir, "state.json"),
@@ -195,13 +195,14 @@ class Scan:
                    for t, (_, why) in LEDGER.items() if why is not None}
         with open(self.env["BULLDOZER_STATE"], "w") as fh:
             json.dump({"actioned": {t: v for t, (v, _) in LEDGER.items()}, "results": results}, fh, indent=1)
-        self._make_repos()
+        if code:
+            self._make_repos()
         os.makedirs(self.sb.prlaunch_ok, exist_ok=True)
         for name in MARKERS:
             open(os.path.join(self.sb.prlaunch_ok, name), "w").close()
         with open(self.env["BULLDOZER_STATE"], "rb") as fh:
             self.state_before = fh.read()
-        self.proc = subprocess.run(shell_args(shell) + [fenced("BULLDOZER_STATE")], env=self.env,
+        self.proc = subprocess.run(shell_args(shell) + [fenced("devrefs()")], env=self.env,
                                    cwd=self.sb.home, capture_output=True, text=True, timeout=120)
         self.out = {"DEDUP": set(), "RETRY": set(), "REPICK": set()}
         for line in self.proc.stdout.splitlines():
@@ -255,15 +256,16 @@ class ZshScan(ScanCases, unittest.TestCase):
 class PrScanOutcome(unittest.TestCase):
     """A failed scan, no owners, and a scan that found nothing are different facts."""
 
-    def run_scan(self, shell, pr_scan=OPEN_PRS, owners=OWNERS):
-        scan = Scan(shell, pr_scan=pr_scan, owners=owners)
+    def run_scan(self, shell, pr_scan=OPEN_PRS, owners=OWNERS, code=True):
+        scan = Scan(shell, pr_scan=pr_scan, owners=owners, code=code)
         self.addCleanup(scan.close)
         self.assertEqual(scan.proc.returncode, 0, scan.proc.stderr)
         return scan
 
-    def test_pr_scan_error_or_no_owners_holds_every_re_entry_and_keeps_the_rest_of_dedup(self):
+    def test_pr_scan_error_full_page_or_no_owners_holds_every_re_entry_and_keeps_the_rest_of_dedup(self):
         for shell in filter(shutil.which, ("bash", "zsh")):
-            for kwargs in ({"pr_scan": None}, {"owners": ""}):
+            # A full --limit page may be truncated; an owner list with only invalid entries is no owner list.
+            for kwargs in ({"pr_scan": None}, {"owners": ""}, {"pr_scan": OPEN_PRS * 43}, {"owners": "bad/org"}):
                 with self.subTest(shell=shell, **kwargs):
                     scan = self.run_scan(shell, **kwargs)
                     self.assertEqual((scan.out["RETRY"], scan.out["REPICK"]), (set(), set()))
@@ -271,6 +273,26 @@ class PrScanOutcome(unittest.TestCase):
                     self.assertTrue({"EX-200", "EX-210", "EX-300"} <= scan.out["DEDUP"])
                     if "owners" in kwargs:
                         self.assertIn("COLLISION_CHECK_OWN_ORGS is unset", scan.proc.stderr)
+                    if kwargs.get("owners"):
+                        self.assertIn("ignoring COLLISION_CHECK_OWN_ORGS entry: bad/org", scan.proc.stderr)
+                    if kwargs.get("pr_scan"):
+                        self.assertIn("filled --limit 300", scan.proc.stderr)
+
+    def test_no_checkout_root_keeps_the_pr_refs(self):
+        # zsh aborts on the unmatched ~/code/*/ glob; the open-PR refs must survive it.
+        for shell in filter(shutil.which, ("bash", "zsh")):
+            with self.subTest(shell=shell):
+                scan = self.run_scan(shell, code=False)
+                self.assertEqual(scan.out, {"DEDUP": DEDUP - {"EX-121", "EX-210"}, "RETRY": RETRY | {"EX-210"},
+                                            "REPICK": REPICK | {"EX-121"}})
+                self.assertEqual(scan.proc.stderr, "")
+
+    def test_devrefs_keeps_a_prefix_with_digits(self):
+        devrefs = re.search(r"^devrefs\(\).*$", fenced("devrefs()"), re.M).group(0)
+        for shell in filter(shutil.which, ("bash", "zsh")):
+            out = subprocess.run(shell_args(shell) + ["P=ab2; %s; printf 'ab2-7 AB27 Ab2-8' | devrefs" % devrefs],
+                                 capture_output=True, text=True, timeout=30).stdout.split()
+            self.assertEqual(out, ["AB2-7", "AB2-8"], shell)
 
     def test_successful_empty_pr_scan_runs_the_per_ticket_checks(self):
         for shell in filter(shutil.which, ("bash", "zsh")):
@@ -383,7 +405,8 @@ class GhBlockCases:
                 with open(os.path.join(tmp, tool), "w") as fh:
                     fh.write(body)
                 os.chmod(os.path.join(tmp, tool), 0o755)
-            run_env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], **env)
+            os.makedirs(os.path.join(tmp, "code", "repo-a"))
+            run_env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], HOME=tmp, **env)
             run_env.pop("COLLISION_CHECK_OWN_ORGS", None)
             if owners:
                 run_env["COLLISION_CHECK_OWN_ORGS"] = owners
@@ -393,18 +416,23 @@ class GhBlockCases:
     PR_VIEW = r"""#!/usr/bin/env python3
 import json, os, sys
 a = sys.argv[1:]
-answer = json.loads(os.environ["GH_PRS"]).get("%s#%s" % (a[a.index("-R") + 1], a[2]))
+repo = a[a.index("-R") + 1] if "-R" in a else "cwd/" + os.path.basename(os.getcwd())
+answer = json.loads(os.environ["GH_PRS"]).get("%s#%s" % (repo, a[2]))
 sys.exit(1) if answer is None else print(answer)
 """
 
-    def _confirmed(self, prs, owners=OWNERS):
+    def _confirmed(self, prs, owners=OWNERS, repo="repo-a"):
         return self._ok("pr_open", self.PR_VIEW,
-                        {"GH_PRS": json.dumps(prs), "REPO": "repo-a", "PR": "7", "BRANCH": "me/ex-1-x"}, owners)
+                        {"GH_PRS": json.dumps(prs), "REPO": repo, "PR": "7", "BRANCH": "me/ex-1-x"}, owners)
 
     def test_shipped_needs_the_pr_open_on_its_branch_under_some_owner(self):
         self.assertTrue(self._confirmed({"acme/repo-a#7": "OPEN me/ex-1-x"}))
         self.assertTrue(self._confirmed({"acme/repo-a#7": "MERGED other", "acme-dev/repo-a#7": "OPEN me/ex-1-x"}))
+        # No owners: gh asks from the unit's checkout, and only that checkout's answer counts.
+        self.assertTrue(self._confirmed({"cwd/repo-a#7": "OPEN me/ex-1-x"}, owners=""))
         self.assertFalse(self._confirmed({"acme/repo-a#7": "OPEN me/ex-1-x"}, owners=""))
+        self.assertFalse(self._confirmed({"cwd/repo-a#7": "MERGED me/ex-1-x"}, owners=""))
+        self.assertFalse(self._confirmed({"cwd/repo-b#7": "OPEN me/ex-1-x"}, owners="", repo="repo-b"))
         self.assertFalse(self._confirmed({}))
         for answer in ("MERGED me/ex-1-x", "CLOSED me/ex-1-x", "OPEN me/ex-2-y"):
             self.assertFalse(self._confirmed({"acme/repo-a#7": answer}), answer)

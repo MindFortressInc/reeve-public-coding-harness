@@ -234,6 +234,11 @@ class FreshnessScriptBehaviour(unittest.TestCase):
                 "EX-32": {"run_id": day + "-sweep2", "verdict": "revise"},
                 # Freshened the same second as the objection: a tie does not show which came first, so held.
                 "EX-33": {"run_id": rid, "verdict": "revise"},
+                "EX-34": {"run_id": rid, "verdict": "Revise"},
+                # A build_ok record whose `at` is missing, null or not a timestamp lifts nothing.
+                "EX-35": {"run_id": rid, "verdict": "revise"},
+                "EX-36": {"run_id": rid, "verdict": "revise"},
+                "EX-37": {"run_id": rid, "verdict": "revise"},
             },
             "uncertain": {
                 "EX-6": {"run_id": rid, "verdict": "uncertain"},
@@ -257,6 +262,9 @@ class FreshnessScriptBehaviour(unittest.TestCase):
             "EX-31": {"at": morning, "build_ok": True, "adjudicated_hold": ["x:adhoc"]},
             "EX-32": {"at": morning, "build_ok": True, "adjudicated_hold": ["x:" + day + "-sweep"]},
             "EX-33": {"at": recent.strftime("%FT%TZ"), "build_ok": True},
+            "EX-35": {"build_ok": True},
+            "EX-36": {"at": None, "build_ok": True},
+            "EX-37": {"at": "zzz", "build_ok": True},
         }
 
     def _ledger(self, scope, body, raw=None):
@@ -290,7 +298,7 @@ class FreshnessScriptBehaviour(unittest.TestCase):
         return {"days": 7, "freshen": self.freshen}
 
     HELD = sorted(["EX-2", "EX-6", "EX-13", "EX-14", "EX-15", "EX-16", "EX-17", "EX-19", "EX-21",
-                   "EX-22", "EX-27", "EX-28", "EX-29", "EX-32", "EX-33"])
+                   "EX-22", "EX-27", "EX-28", "EX-29", "EX-32", "EX-33", "EX-34", "EX-35", "EX-36", "EX-37"])
     FRESH = sorted(["EX-1", "EX-7", "EX-12", "EX-30", "EX-31"])
     # Every in-window build_ok record, when no ledger is there to hold any of them.
     RECORDS = sorted(["EX-7", "EX-12", "EX-19", "EX-27", "EX-28", "EX-29", "EX-30", "EX-31", "EX-32", "EX-33"])

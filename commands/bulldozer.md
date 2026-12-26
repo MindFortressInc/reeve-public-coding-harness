@@ -93,7 +93,7 @@ Dedup set of in-flight ticket refs (skip these — already being worked; `prlaun
 ```bash
 STATE=${BULLDOZER_STATE:-/tmp/bulldozer-state.json}
 P=${LINEAR_BRANCH_PREFIX:-dev}
-devrefs() { grep -oiE "$P-?[0-9]+" | tr 'a-z' 'A-Z' | sed -E 's/^([A-Z]+)-*/\1-/' | sort -u; }
+devrefs() { grep -oiE "$P-?[0-9]+" | tr 'a-z' 'A-Z' | sed -E "s/^(.{${#P}})-?/\\1-/" | sort -u; }
 owners() { printf '%s' "${COLLISION_CHECK_OWN_ORGS:-}" | tr : '\n' | grep -E '^[A-Za-z0-9-]+$'; }
 command -v timeout >/dev/null || timeout() { shift; "$@"; }
 # A re-entry has lost its ledger guard: any open-PR mention, gh error or timeout holds it.
@@ -104,6 +104,7 @@ base_merged() {
   case "$found" in ''|*$'\n'*) return 1 ;; esac
   [ "$(timeout 30 gh pr view "$2" -R "${found%% *}" --json state,baseRefName -q '.state+" "+.baseRefName' 2>/dev/null </dev/null)" = "MERGED ${found##* }" ]
 }
+printf '%s' "${COLLISION_CHECK_OWN_ORGS:-}" | tr : '\n' | grep -vE '^([A-Za-z0-9-]+)?$' | sed 's/^/WARN: ignoring COLLISION_CHECK_OWN_ORGS entry: /' >&2
 MARKED=$(ls ~/.claude/prlaunch-ok/ 2>/dev/null | devrefs)
 # --limit MUST stay above the true open-PR count: `gh search prs` SILENTLY truncates,
 # hiding the OLDEST in-flight PRs. No --author: bots open PRs too. A body counts only
@@ -112,19 +113,20 @@ PR_SCAN_RC=1; PR_REFS=""
 if [ -n "$(owners)" ]; then
   PR_JSON=$(timeout 60 gh search prs $(owners | sed 's/^/--owner=/') --state open --sort created --order desc --json title,body --limit 300 2>/dev/null </dev/null) \
     && PR_REFS=$(printf '%s' "$PR_JSON" | jq -r --arg p "$P" '.[]|.title,(.body // ""|scan("\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[: ]+\\[?" + $p + "-?[0-9]+(?:\\]?(?:, *| and )\\[?" + $p + "-?[0-9]+)*"; "i"))') && PR_SCAN_RC=0
+  [ "$PR_SCAN_RC" = 1 ] || [ "$(printf '%s' "$PR_JSON" | jq length)" -lt 300 ] || { PR_SCAN_RC=1; echo "WARN: open-PR scan filled --limit 300 and may be truncated: no RETRY or REPICK this wake" >&2; }
 else
   echo "WARN: COLLISION_CHECK_OWN_ORGS is unset: no open-PR scan, so no RETRY or REPICK this wake" >&2
 fi
-LIVE=$( (for r in ~/code/*/; do git -C "$r" worktree list 2>/dev/null; done; printf '%s\n' "$PR_REFS") | devrefs)
+LIVE=$( { (for r in ~/code/*/; do git -C "$r" worktree list; done) 2>/dev/null; printf '%s\n' "$PR_REFS"; } | devrefs)
 RETRY=$(jq -r '.actioned | to_entries[] | select(.value | startswith("failed:")) | .key' "$STATE" | sort \
   | comm -23 - <(printf '%s\n' "$LIVE") | while read -r t; do no_open_pr "$t" && echo "$t"; done)
 # An older value's refs come from the full results[].reason: `actioned` reasons are cut at 80
-# characters, so "(#6408)" can survive as "(#64". A cut value with no reason stays parked.
+# characters, so "(#4321)" can survive as "(#43". A cut value with no reason stays parked.
 # A bare `#N` means the ticket's own repo.
 REPICK=$(jq -r '.results as $res | .actioned | to_entries[]
     | select(.value | test("^stacked:|^resolved:(stacked|depends on unmerged)"; "i")) | .key as $t
     | (if (.value | startswith("stacked:")) then .value else ($res[$t].reason // (.value | select(length < 89)) // "") end)
-    | [scan("([A-Za-z0-9._-]+)?#([0-9]+)") | "\(.[0] // $res[$t].repo // "?"):\(.[1])"] | unique
+    | [scan("([A-Za-z0-9._-]+)?#([0-9]+)") | "\(.[0] // ($res[$t].repo | strings | select(test("^[A-Za-z0-9._-]+$"))) // "?"):\(.[1])"] | unique
     | "\($t) \(join(","))"' "$STATE" \
   | while read -r t refs; do
       [ -n "$refs" ] || continue
@@ -136,12 +138,13 @@ printf '%s\n%s\n' "$LIVE" "$MARKED" | sort -u | comm -23 - <(printf '%s\n%s\n' "
 printf '%s\n' "$RETRY" | grep . | sed 's/^/RETRY /'
 printf '%s\n' "$REPICK" | grep . | sed 's/^/REPICK /'
 ```
-The PR scan runs ONCE per wake (rate-limit friendly); if it errors or finds nothing, proceed on the other two sources — it's a belt-and-suspenders layer, not a gate. Only `RETRY`/`REPICK` depend on it: a failed or skipped scan (owners unset) empties them until the next wake.
+The PR scan runs ONCE per wake (rate-limit friendly); if it errors or finds nothing, proceed on the other two sources — it's a belt-and-suspenders layer, not a gate. Only `RETRY`/`REPICK` depend on it: a failed, skipped (owners unset) or full (300 PRs, maybe truncated) scan empties them until the next wake.
 
 Query your tracker for backlog tickets created in the last `days` (for Linear: `list_issues` state:backlog, createdAt:-P<days>D, orderBy:createdAt, generous limit). **Second source — each project's standing "Bulldozer 1-offs" epic:** find the epic per project by exact title `Bulldozer 1-offs` (`list_issues` title match, state Epics — see the README's "Work taxonomy (Linear conventions)" section), then list its open children (`list_issues` parentId:<epic id>, state not Done/Cancelled). These are deliberately-parked CR-deferred 1-offs — not fresh backlog, so the `days` window is the wrong filter for pulling them; pull them regardless of age, and let criterion 1 (Fresh) decide whether each one is buildable this wake or waits for the Step 1b freshen tax. **Third source — the scan's `RETRY` + `REPICK` tickets:** the first two queries can miss them, since a failed worker leaves its ticket In Progress and a parked ticket outlives the `days` window. `get_issue` each with relations, tag it `source:"ledger"` (one the 1-offs query also returned keeps `source:"bulldozer-1offs"`), and drop it unless its state is Backlog, Todo or In Progress (a failed or stacked worker leaves it there). Like a 1-offs child it enters the pool at any age. The combined dump is large — **delegate the parse to a subagent**: have it EXCLUDE every identifier in `state.actioned` + the `DEDUP` lines — **EXCEPT** `RETRY` tickets (lower-ranked retry candidates) and `REPICK` tickets. Before spawning it, write the **reviewed-recently set** to a file it can read. A review makes a ticket fresh only when it said the ticket is buildable as written or as corrected: an `agree` verdict in the `ticket-review` skill's coverage ledger, or a `build_ok` Step 1b record in `state.freshen`. `revise`, `uncertain` and `superseded` verdicts from other reviews do NOT count, because nothing carries their correction to the worker. The same pass writes the **review-held set** (`review_held.txt`, and `review_objections.txt` with one `<TICKET><TAB><scope>:<run_id>` line per held objection): every `revise` or `uncertain` verdict inside the window, unless a `build_ok` Step 1b record provably follows it, by a strictly later timestamp at the run_id's own precision or by listing its key in `adjudicated_hold`. A tie, a same-day date-only verdict or an undated one is lifted only by its key. A held ticket is never fresh, whatever its age or another review's `agree`: its objection never reaches the worker, so it goes to `stale` for the freshen tax to re-review. Both sides fail closed: an `agree` counts only with a UTC-timestamp run_id, a hold reads a `YYYYMMDD` or `YYYY-MM-DD` anywhere in the run_id and counts an undated one as inside the window, a ledger written inside the window that jq cannot read or that has no `reviewed` map goes to `review_unreadable.txt`, and with no computable cutoff nothing is fresh by review and every `revise`/`uncertain` ticket is held:
 ```bash
 SCRATCH="${SCRATCH:?set SCRATCH to your session scratchpad dir}"
-DAYS=$(jq -r '.days // 7' /tmp/bulldozer-state.json)
+STATE=${BULLDOZER_STATE:-/tmp/bulldozer-state.json}
+DAYS=$(jq -r '.days // 7' "$STATE")
 C=$(date -u -v-"${DAYS}"d +%Y%m%dT%H%M%SZ 2>/dev/null || date -u -d "-${DAYS} days" +%Y%m%dT%H%M%SZ 2>/dev/null)
 R="${TICKET_REVIEW_HOME:-$HOME/.claude/ticket-reviews}"
 OK='{}'; U="$SCRATCH/review_unreadable.txt"; : > "$U"
@@ -153,9 +156,10 @@ done; }
 if [ -n "$C" ]; then
   CI=$(date -u -v-"${DAYS}"d +%FT%TZ 2>/dev/null || date -u -d "-${DAYS} days" +%FT%TZ)
   # {TICKET: {t: YYYYMMDDTHHMMSS of its in-window build_ok Step 1b record, h: its adjudicated_hold keys}}
-  OK=$(jq -c --arg c "$CI" '(.freshen//{}) | with_entries(select(.value.build_ok==true and (.value.at|tostring)>=$c)
-       | .value = {t: (.value.at|tostring|gsub("[-:]";"")|.[0:15]),
-                   h: (.value.adjudicated_hold | if type=="array" then map(tostring) else [] end)})' /tmp/bulldozer-state.json)
+  OK=$(jq -c --arg c "$CI" '(.freshen//{}) | with_entries(select(.value.build_ok==true
+         and (.value.at|type=="string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T") and .>=$c))
+       | .value = {t: (.value.at|gsub("[-:]";"")|.[0:15]),
+                   h: (.value.adjudicated_hold | if type=="array" then map(tostring) else [] end)})' "$STATE")
   [ -n "$OK" ] || OK='{}'
 fi
 # Held: an in-window (or undated) revise/uncertain verdict, unless a build_ok record is strictly later at the
@@ -167,7 +171,7 @@ cov 'def rid: (if (.value|type)=="object" then .value.run_id else null end) // "
      def okey: (input_filename|split("/")|.[-2]) + ":" + rid;
      def lifted($d; $k): ($ok[.key] // null) as $f | $f != null and (any($f.h[]; . == $k)
        or ($d != "" and $f.t[0:($d|length)] > $d));
-     ((.reviewed | to_entries[] | select(.value|type=="object") | select(.value.verdict|tostring|test("^(revise|uncertain)"))), ((.uncertain//{}) | to_entries[]))
+     ((.reviewed | to_entries[] | select(.value|type=="object") | select(.value.verdict|tostring|test("^(revise|uncertain)"; "i"))), ((.uncertain//{}) | to_entries[]))
      | stamp as $d | okey as $k | select($d=="" or $d[0:8]>=$c[0:8]) | select(lifted($d; $k)|not) | "\(.key)\t\($k)"' \
   | sort -u > "$SCRATCH/review_objections.txt"
 cut -f1 "$SCRATCH/review_objections.txt" | sort -u > "$SCRATCH/review_held.txt"
@@ -213,12 +217,14 @@ Loop over the shortlist, top-ranked first:
    owners() { printf '%s' "${COLLISION_CHECK_OWN_ORGS:-}" | tr : '\n' | grep -E '^[A-Za-z0-9-]+$'; }
    command -v timeout >/dev/null || timeout() { shift; "$@"; }
    open_prs() { [ -n "$(owners)" ] && timeout 30 gh search prs "$1" --match title,body $(owners | sed 's/^/--owner=/') --state open --json number -q length 2>/dev/null </dev/null; }
-   pr_open() { for owner in $(owners); do [ "$(timeout 30 gh pr view "$PR" -R "$owner/$REPO" --json state,headRefName -q '.state+" "+.headRefName' 2>/dev/null </dev/null)" = "OPEN $BRANCH" ] && return 0; done; return 1; }
+   # No owners: gh infers the repo from the unit's checkout. Any gh error is a no.
+   pr_is() { [ "$(timeout 30 gh pr view "$PR" "$@" --json state,headRefName -q '.state+" "+.headRefName' 2>/dev/null </dev/null)" = "OPEN $BRANCH" ]; }
+   pr_open() { [ -n "$(owners)" ] || { (cd ~/code/"$REPO" 2>/dev/null && pr_is); return; }; for owner in $(owners); do pr_is -R "$owner/$REPO" && return 0; done; return 1; }
    ```
 3. **Spawn ONE fresh subagent** with the `<ticket-subagent-prompt>` below, parameterized for this ticket — it does the entire ticket in its own context and returns the validated JSON result object (`RESULT_SCHEMA` = the RETURN CONTRACT object in that prompt).
    - **PREFERRED — Workflow tool.** Spawn via the Workflow tool as `agent(prompt, {schema: RESULT_SCHEMA})` so JSON validation + retry happen at the tool layer. Gotchas: workflow `args` may arrive as a **string** → coerce/JSON-parse before use; `export const meta` MUST be the first statement in the workflow module. Check Workflow availability **once per wake** and note in the report which path you're on.
    - **FALLBACK — Agent tool** (`subagent_type: general-purpose`) if Workflow is unavailable this session. Require the worker's fenced JSON result object and validate it with `jq -e` on the required keys: `jq -e '(.status|IN("shipped","resolved","failed")) and (.ticket|type=="string" and test("^[A-Z][A-Z0-9]*-[0-9]+$")) and (.status!="shipped" or ((.repo|type=="string" and test("^[A-Za-z0-9._-]+$")) and (.pr|type=="number" and .>0 and floor==.) and (.branch|type=="string" and test("\\S")) and .evidence.verify_cmd and .evidence.verify_result)) and (.status=="shipped" or (.reason|type=="string" and test("\\S"))) and (.status=="resolved" or (.stacked_on // [])==[]) and (.status!="resolved" or (.evidence.still_outstands_proof and ((.stacked_on // []) as $s | ($s|type)=="array" and all($s[]; type=="string" and test("^[A-Za-z0-9._-]+#[0-9]+$")) and (($s|length)>0)==((.reason // "")|test("^(stacked|depends on unmerged)";"i")))))'`. Only `resolved` may carry `stacked_on`, and only with a stacked reason, which needs every base in it as `<repo>#<PR>`: with no ref the ticket is never re-picked, and refs on any other reason would re-pick a finished one. On validation failure, do **ONE** re-ask via **SendMessage** ("return only the JSON object, no prose, per the RETURN CONTRACT") and re-validate; if it still fails, record `failed:malformed` (stays retry-eligible under the existing `failed:` → one-retry escalation) and continue to the next ticket.
-4. **Validate, THEN record** into `/tmp/bulldozer-state.json` immediately (so a crash mid-drain doesn't lose progress and the next wake dedups correctly). The result MUST have passed validation first (Workflow validates at the tool layer, then also runs the `jq -e` gate above, whose stacked rule spans fields) — an unvalidated/invalid result is treated as `failed:malformed`, never recorded as shipped/resolved. The ledger skips a shipped ticket forever, so a `shipped` result also needs GitHub to confirm the PR open on that branch (`$REPO`, `$PR`, `$BRANCH` from the result, then `pr_open` with step 2's helpers); anything else is `failed:pr-not-open`. Then:
+4. **Validate, THEN record** into `/tmp/bulldozer-state.json` immediately (so a crash mid-drain doesn't lose progress and the next wake dedups correctly). The result MUST have passed validation first (Workflow validates at the tool layer, then also runs the `jq -e` gate above, whose stacked rule spans fields) — an unvalidated/invalid result is treated as `failed:malformed`, never recorded as shipped/resolved. The ledger skips a shipped ticket forever, so a `shipped` result also needs GitHub to confirm the PR open on that branch (`$REPO`, `$PR`, `$BRANCH` from the result, then `pr_open` with step 2's helpers, which with no owners set asks from the `~/code/$REPO` checkout); anything else is `failed:pr-not-open`. Then:
    - **Store the full validated result object** under the top-level `results` map, keyed by ticket: `results[<id>] = <the JSON object>` (preserves evidence/pr/branch/memory_id for audit + the ledger).
    - **Update `actioned`** as the quick-skip dedup index (its string conventions UNCHANGED): `status==shipped` → `actioned[<id>]="<repo>#<PR>"`, `shipped += 1`; `status==resolved` → `actioned[<id>]="resolved:<reason>"`, or `actioned[<id>]="stacked:<refs>"` (the result's `stacked_on`, comma-joined and never truncated) when `stacked_on` is non-empty, `resolved_no_pr += 1`; `status==failed` (incl. `failed:malformed`, or the subagent returned null/errored) → **escalate by prior state:** if `actioned[<id>]` already starts with `failed:` (this WAS its one retry) → set `actioned[<id>]="failedx2:<reason>"` (now permanent, never retried again); otherwise → set `actioned[<id>]="failed:<reason>"` (first failure → eligible for exactly one retry on a later wake). Log failures for the report. **Do NOT abort the loop — continue to the next ticket.** One bad ticket never kills the chain.
    - **Append one line per result to the automation ledger IF the helper exists** (degrade silently if absent): `if [ -x ~/.claude/hooks/ledger-append.sh ]; then LEDGER_SKILL=bulldozer ~/.claude/hooks/ledger-append.sh "$RESULT_JSON" || echo "WARN: bulldozer result row REJECTED — <ticket> is missing from the durable record" >&2; fi` — appends one compact JSON line per result to `~/.claude/automation-ledger.jsonl`. The `[ -x … ]` guard keeps this a silent no-op while `ledger-append.sh` is absent, but the `||` hangs off the INVOCATION so a REJECTED payload (the helper exits 1 and writes nothing) is noise rather than a silent gap in the scorecard — say the WARN out loud in the wake report. The emit never gates the drain: continue to the next ticket either way. `LEDGER_SKILL=bulldozer` is load-bearing: `$RESULT_JSON` has no `skill` field of its own, and Step 3's throughput count selects on it.
