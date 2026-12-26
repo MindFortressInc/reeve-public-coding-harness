@@ -20,6 +20,8 @@
 # and stops parallel workers from colliding. Only do this if your CodeRabbit
 # plan and terms allow it for your team.
 #
+# A run the CLI answers from an old checkpoint is retried once with --fresh.
+#
 # (No --plain: CodeRabbit REMOVED that flag, plain text is now the default review
 # mode, and passing it is an argument-parse failure -> exit 71 below.)
 #
@@ -118,7 +120,7 @@ LOCK_STALE=$(num_or "${CR_SEAT_LOCK_STALE:-}" 1800)
 LIMIT_RE='review limit|rate.?limit|limit reached|too many requests|(^|[^0-9:])429([^0-9]|$)'
 LIMIT_LINE_RE='^[^[:alnum:]]*(error:?[[:space:]]*)?((review|rate.?)[[:space:]]?limit(ed)?([[:space:]]+(reached|exceeded|hit))?|limit reached|too many requests)[[:space:]]*([.!:(,-].*)?$'
 limited() { # limited <rc> <stdout-file> <stderr-file>
-  (( $1 != 0 )) || return 1
+  (( $1 != 0 )) && [ -z "$STUCK_REUSE" ] || return 1
   grep -qiE "$LIMIT_RE" "$3" 2>/dev/null && return 0
   grep -qiE "$LIMIT_LINE_RE" "$2" 2>/dev/null
 }
@@ -260,6 +262,24 @@ run_cli() { # run_cli <home|""> <out> <err> [cli args...]
   CLI_PID=""
 }
 
+# run_cli, never accepting a REUSED checkpoint as a review: some CLI versions
+# exit 0 with no findings having reviewed nothing. Matches the --agent envelope
+# or the plain-text line; both are anchored so a finding quoting one (escaped in
+# JSON, indented in plain text) stays a finding.
+REUSED_RE='^[[:space:]]*\{.*"reused"[[:space:]]*:[[:space:]]*true|^No fresh detailed file review was performed'
+reused() { (( CLI_RC == 0 )) && grep -qE "$REUSED_RE" "$1" 2>/dev/null; } # reused <stdout-file>
+run_review() { # run_review <home|""> <out> <err> [cli args...]
+  local h="$1" out="$2" err="$3"; shift 3
+  STUCK_REUSE=""  # set when --fresh is reused too: that rc 1 is ours, so no limit text may make it a skip
+  run_cli "$h" "$out" "$err" "$@"
+  reused "$out" || return 0
+  log "the CLI reused an earlier checkpoint and reviewed nothing -- retrying with --fresh"
+  run_cli "$h" "$out" "$err" --fresh "$@"
+  reused "$out" || return 0
+  log "--fresh was reused too -- no review ran, reporting 1"
+  CLI_RC=1; STUCK_REUSE=1
+}
+
 # The monthly spend cap. Distinct from the hourly seat limit: once a shared
 # CodeRabbit subscription reaches its review cap, EVERY seat fails with
 # "Review failed: Failed to start review. Please try again." and exit 1 -- no
@@ -310,7 +330,7 @@ SPEND_DETAIL=""
 spend_capped() { # spend_capped <rc> <out> <err> <home|"">... -> 0 + SPEND_DETAIL="$S of $C, resets D"
   local rc="$1" out="$2" err="$3" h u uf spend cap left t_end; shift 3
   SPEND_DETAIL=""
-  (( rc != 0 )) || return 1
+  (( rc != 0 )) && [ -z "$STUCK_REUSE" ] || return 1
   grep -qiE "$SPEND_FAIL_RE" "$err" 2>/dev/null \
     || grep -qiE "$SPEND_FAIL_LINE_RE" "$out" 2>/dev/null \
     || grep -iE "$AGENT_EVENT_RE" "$out" 2>/dev/null | grep -qiE "$SPEND_FAIL_AGENT_RE" \
@@ -383,7 +403,7 @@ if (( ${#SEATS[@]} == 0 )); then
   # conflates misconfiguration with a review verdict. Buffer-and-replay matches
   # the seat path below; the streams stay separate, so --agent JSON is unaffected.
   out=$(mktemp "${TMPDIR:-/tmp}/cr-review-out.XXXXXX"); err=$(mktemp "${TMPDIR:-/tmp}/cr-review-err.XXXXXX")
-  run_cli "" "$out" "$err" "$@"
+  run_review "" "$out" "$err" "$@"
   rc=$CLI_RC
   cat "$out"; cat "$err" >&2
   if argparse_failed "$err" "$rc"; then
@@ -644,7 +664,7 @@ while :; do
     # Buffer the two streams separately: `--agent` mode emits JSON lines on stdout and
     # callers parse them, so CLI stderr must never be folded in. Replayed verbatim below.
     out=$(mktemp "${TMPDIR:-/tmp}/cr-review-out.XXXXXX"); err=$(mktemp "${TMPDIR:-/tmp}/cr-review-err.XXXXXX")
-    run_cli "$seat" "$out" "$err" "$@"
+    run_review "$seat" "$out" "$err" "$@"
     rc=$CLI_RC
 
     # Checked BEFORE the limit test and before any rotation. A parse

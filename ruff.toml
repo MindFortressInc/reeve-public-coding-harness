@@ -30,6 +30,7 @@
 # green is the one edit this file exists to make visible in a diff.
 include = [
     "hooks/**/*.py",
+    "bin/worktree-reap-merged",
     "tests/**/*.py",
     "skills/babysit/**/*.py",
     "skills/done-without-evidence/**/*.py",

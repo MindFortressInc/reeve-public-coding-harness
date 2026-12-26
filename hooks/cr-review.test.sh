@@ -706,5 +706,41 @@ if [[ -n "$(ls -d "$SCRATCH/seats"/*/.lock 2>/dev/null)" ]]; then
   echo "  FAIL: left a seat lock held"; fail=$((fail+1)); rm -rf "$SCRATCH/seats"/*/.lock
 else echo "  PASS: released the seat lock"; pass=$((pass+1)); fi
 
+echo
+echo "T33: a REUSED checkpoint is never a review -- retried with --fresh, else exit 1"
+cat > "$SCRATCH/bin/coderabbit" <<'STUB34'
+#!/usr/bin/env bash
+echo "$*" >> "$CALLS"
+if [[ "${1:-}" = usage ]]; then printf 'Your spend    : $50.00\nReview cap    : $50.00 per billing month\n'; exit 0; fi
+if [[ " $* " == *" --fresh "* && "${STUCK:-0}" = 0 ]]; then
+  echo '{"type":"finding","comment":"quotes \"reused\":true"}'
+  echo "  No fresh detailed file review was performed, quoted in a finding"
+  echo "FRESH review"; exit 0
+fi
+[ "${STUCK:-0}" = 1 ] && printf 'Rate limit: 4 of 10 reviews used this hour\nReview failed: Failed to start review. Please try again.\n' >&2  # never a skip
+if [[ " $* " == *" --agent "* ]]; then
+  echo '{"type":"complete","status":"review_completed","findings":0,"outcome":"completed","message":"No fresh detailed file review was performed in this run. To review the selected changes again, rerun your command with --fresh.","reused":true}'
+else
+  echo "Review complete"
+  echo "No fresh detailed file review was performed in this run. To review the selected changes again, rerun your command with --fresh."
+fi
+STUB34
+chmod +x "$SCRATCH/bin/coderabbit"
+for path in seat fallback; do
+  if [[ $path == seat ]]; then seats="$CR_SEATS_DIR"; else seats="$SCRATCH/empty"; fi
+  for mode in "--agent --base main" "--base main"; do
+    reset25
+    # shellcheck disable=SC2086  # $mode is the CLI argument list, one word each
+    o=$(CR_SEATS_DIR="$seats" "$WRAP" $mode 2>/dev/null); rc=$?
+    [[ $rc -eq 0 ]] && { echo "  PASS: $path '$mode' -> exit 0"; pass=$((pass+1)); } || { echo "  FAIL: $path '$mode' -> exit $rc (want 0)"; fail=$((fail+1)); }
+    check "$path '$mode': returns the fresh review" "FRESH review" "$o"
+    [[ "$(cat "$CALLS")" == "review $mode"$'\n'"review --fresh $mode" ]] && { echo "  PASS: $path '$mode': one retry, same arguments"; pass=$((pass+1)); } \
+      || { echo "  FAIL: $path '$mode': CLI calls were: $(cat "$CALLS")"; fail=$((fail+1)); }
+    # shellcheck disable=SC2086
+    STUCK=1 CR_SEATS_DIR="$seats" "$WRAP" $mode >/dev/null 2>&1; rc=$?
+    [[ $rc -eq 1 ]] && { echo "  PASS: $path '$mode' still reused -> exit 1"; pass=$((pass+1)); } || { echo "  FAIL: $path '$mode' still reused -> exit $rc (want 1)"; fail=$((fail+1)); }
+  done
+done
+
 echo; echo "RESULT: $pass passed, $fail failed"
 [[ $fail -eq 0 ]]

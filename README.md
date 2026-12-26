@@ -78,6 +78,8 @@ hooks/bash-stdin-guard.py        # guardrail: restore the </dev/null stdin guard
 hooks/test-admission.py          # guardrail: machine-wide pytest admission — xdist worker cap + one full suite at a time
 hooks/shell-code-only.sh         # helper: code-only projection of a Bash command (heredoc/quote aware) for the Linear gates
 hooks/lib/linear-query.sh        # helper: the one Linear GraphQL transport the Linear hooks share (key via --config, never argv)
+hooks/tmp-reaper.py              # OPT-IN: remove temp dirs this repo's tests leaked into $TMPDIR (dry run unless --apply)
+bin/worktree-reap-merged         # OPT-IN: remove merged, idle, clean worktrees under WORKTREE_REAP_ROOTS (dry run unless --apply)
 skills/skillify/                 # turn a repo's tribal knowledge into a project skill library (discover→map→author→review)
 skills/titles/                   # opt-in hook that re-emits Claude Code's `✳ <topic>` tab titles every turn (survive VS Code reloads)
 tests/ + run-tests.sh            # the safety-hook regression suite (isolated temp-HOME sandboxes; CI-wired)

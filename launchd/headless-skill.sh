@@ -40,6 +40,9 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 
+# Preset, not left unset: zsh imports exported env vars as parameters, so a
+# caller's exported rc=0 would otherwise reach the exit below as success.
+rc=1
 {
   echo "=== $(date '+%F %T %z') [$NAME] fire: $PROMPT"
   # launchd PATH is minimal — give claude the tools its Bash calls expect
@@ -53,3 +56,6 @@ trap 'rmdir "$LOCK" 2>/dev/null' EXIT
   rc=$?
   echo "=== $(date '+%F %T %z') [$NAME] exit=$rc"
 } >>"$LOG" 2>&1
+# The child's real status (a timeout kill stays 124), so launchd sees a failed
+# fire; if the log redirect failed, the group never ran and rc stays 1.
+exit "$rc"
