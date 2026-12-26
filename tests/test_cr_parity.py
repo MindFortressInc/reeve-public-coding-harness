@@ -302,6 +302,14 @@ class SizeDriverTests(unittest.TestCase):
         self.assertIsNone(cp.branches(recs)[("api-service", "me/dev-1-x")]["lines"]["filtered"],
                           "a later review's size is not this one's")
 
+    def test_a_worktree_label_is_folded_once(self):
+        """widget-dev42.dev-1 is the widget-dev42 repo; folding twice would make it widget."""
+        b = cp.branches([row("deep_review", "2026-11-10T01:00:00Z", [], repo="widget-dev42.dev-1")])
+        self.assertEqual(list(b), [("widget-dev42", "me/dev-1-x")])
+        cp.apply_sizes(b, {"widget-dev42": [{"headRefName": "me/dev-1-x", "number": 5, "additions": 3,
+                                              "deletions": 1}]}, [])
+        self.assertEqual(b[("widget-dev42", "me/dev-1-x")]["pr"], 5)
+
     def test_p_sizes_cache_fills_raw_never_filtered(self):
         recs = [row("deep_review", "2026-11-10T01:00:00Z", []),
                 row("cr_cli", "2026-11-10T02:00:00Z", []),

@@ -249,7 +249,7 @@ def branches(records):
         if ts is None or not branch or not isinstance(branch, str):
             continue
         name = norm_repo(r.get("repo"))
-        g = runs[(spelling.setdefault(repo_key(name), name), branch)]
+        g = runs[(spelling.setdefault(cache_key(name), name), branch)]  # name is folded already
         g[gate].append((ts, r.get("findings")))
         g["rows"].append((gate != "deep_review", ts, r))
     out = {}
@@ -341,7 +341,7 @@ def apply_sizes(b, cache, records):
             if n is not None and isinstance(r.get("driver"), str) and r["driver"]:
                 unit_driver[(repo_key(r.get("repo")), n)] = r["driver"]
     for (repo, branch), v in b.items():
-        prs = by_branch.get((repo_key(repo), branch))
+        prs = by_branch.get((cache_key(repo), branch))
         p = pick_pr(prs, v.get("t0"))
         if p:
             v["mixed"] = _mixed(prs, p, v.get("last"))
@@ -349,7 +349,7 @@ def apply_sizes(b, cache, records):
             a, d = p.get("additions"), p.get("deletions")
             if isinstance(a, int) and isinstance(d, int):
                 v["lines"]["raw"] = a + d
-        v["driver"] = v["driver"] or unit_driver.get((repo_key(repo), v["pr"])) or "unknown"
+        v["driver"] = v["driver"] or unit_driver.get((cache_key(repo), v["pr"])) or "unknown"
     return b
 
 
