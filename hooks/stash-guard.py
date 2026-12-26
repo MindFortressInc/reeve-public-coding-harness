@@ -121,9 +121,13 @@ subcommands (`merge -n` is --no-stat, `push -n` is --dry-run). Same parser,
 so a message that merely mentions --no-verify is not a flag. Words expand the
 way bash's do: a quoted part never splits, an unquoted tracked `$VAR`,
 `${VAR:-word}` or `${VAR-word}` splits on whitespace, and a variable the hook
-cannot see is judged both kept and vanished. Known gaps: a persistent
+cannot see is judged both kept and vanished. A `rebase -x/--exec` command is
+judged as the shell script it is. Known gaps: a persistent
 `git config core.hooksPath ...`, git run from a script file, a custom $IFS,
-and a flag in a variable that a step that may not have run set.
+a flag in a variable that a step that may not have run set, a flag produced by
+a `$(...)` or a brace expansion, and hook frameworks' own skip variables
+(`HUSKY=0`, `SKIP=`). An ANSI-C `$'...'` message holding `\'` is mis-split,
+so a later `-n` in it is denied.
 """
 import json
 import os
@@ -2084,7 +2088,9 @@ def hook_why(ws, env, scoped):
     # without it; a count it cannot read counts every key (fail closed).
     count = proc.get("GIT_CONFIG_COUNT")
     if count is not None:
-        count = 0 if count == "" else int(count) if count.isdigit() else float("inf")
+        digits = count.lstrip("0")
+        count = float("inf") if not re.fullmatch(r"[0-9]*", count) or len(digits) > 9 \
+            else int(digits or "0")
     for k, v in proc.items():
         idx = re.fullmatch(r"GIT_CONFIG_KEY_(0|[1-9][0-9]{0,8})", k)
         if k != "GIT_CONFIG_PARAMETERS" and not (idx and count is not None
@@ -2135,6 +2141,24 @@ def hook_why(ws, env, scoped):
     return (sub, f"`{flag}` skips the repo's hooks") if flag else None
 
 
+def rebase_execs(args):
+    """The commands `git rebase -x/--exec <cmd>` runs, as written."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in GIT_OPTS_WITH_VALUE else 1
+    if args[i:i + 1] != ["rebase"]:
+        return []
+    out, rest = [], iter(args[i + 1:])
+    for a in rest:
+        if a == "--":
+            break
+        if a in ("-x", "--exec"):
+            out.append(next(rest, ""))
+        elif a.startswith(("--exec=", "-x")):
+            out.append(a.split("=", 1)[1] if a.startswith("--") else a[2:])
+    return out
+
+
 def hook_reason(args, env, scoped):
     """Deny reason when `git <args>` runs a hooked subcommand with the repo's
     hooks switched off, else None. A var the hook cannot see is judged both
@@ -2169,6 +2193,18 @@ def judge_git(args, cwd, env, scoped=None, depth=0, opaque_cmd=False,
     scoped = scoped or {}
     if not split and not opaque_cmd:
         reason = hook_reason(args, env, scoped)
+        execs = rebase_execs(args)        # each runs in a shell, after every commit
+        if execs and not reason:
+            if depth >= MAX_DEPTH:
+                reason = nested_bar(execs, depth, env)
+            else:
+                try:
+                    body_env = exported_env(env, scoped)
+                except Unresolved as e:
+                    reason = body_unresolved(execs, e)
+                else:
+                    reason = next(filter(None, (judge(b, cwd, dict(body_env), depth + 1)
+                                                for b in execs)), None)
         if reason:
             return reason
     target, git_dir, work_tree, configs, i = cwd, None, None, [], 0

@@ -833,6 +833,11 @@ check "stash in a first pipeline stage"     "git stash pop | cat"             "$
 check "here-string does not hide the next line" $'cat <<< EOF\ngit stash pop'  "$WT" DENY "linked worktree"
 check "here-string in \$(...) keeps scanning" $'x=$(cat <<< EOF\n)\ngit stash pop' "$WT" DENY "linked worktree"
 check "eval cd that may run keeps both dirs" "eval 'ls && cd $SOLO'; git stash pop" "$WT" DENY "working directory is unknown"
+check "rebase -x runs an unhooked commit"   "git rebase -x 'git commit --amend --no-edit --no-verify' main" "$SOLO" DENY "skips the repo's hooks"
+check "rebase --exec= runs an unhooked commit" "git rebase --exec='git commit --amend -n --no-edit' main" "$SOLO" DENY "\`-n\`"
+check "rebase -x runs a stash"              "git rebase -x 'git stash pop' main" "$WT" DENY "linked worktree"
+check "rebase -x running the tests"         "git rebase -x 'make test' main"  "$SOLO" ALLOW
+check "huge GIT_CONFIG_COUNT counts every key" "GIT_CONFIG_COUNT=$(printf '0%.0s' {1..5000})1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x" "$SOLO" DENY "core.hooksPath"
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

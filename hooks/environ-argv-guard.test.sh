@@ -69,6 +69,18 @@ check "quoted substitution of an env file into sudo env" \
   'sudo env "$(cat /etc/app/secrets.env)" python3 probe.py' DENY
 check "xargs -- terminator before env" \
   "sudo xargs -0 -a /tmp/snap -- env -i sudo -u ubuntu --preserve-env python3 task.py" DENY
+check "sudo cluster ending in -u before env" \
+  "sudo xargs -0 -a /tmp/snap sudo -Hu ubuntu env -i python x" DENY
+check "sudo --user with a separate value, then --, before env" \
+  "sudo xargs -0 -a /tmp/snap sudo --user app -- env -i python x" DENY
+check "timeout and nice wrap env" \
+  "sudo xargs -0 -a /tmp/snap timeout 60 nice -n 5 env -i python x" DENY
+check "a .env substitution as an assignment's value" \
+  'sudo -u app env API_KEY=$(grep API_KEY /srv/app/.env | cut -d= -f2) python3 x.py' DENY
+check "a .env substitution as systemd-run's Environment value" \
+  'sudo systemd-run --uid=app -p Environment="$(cat /srv/app/.env | xargs)" /srv/app/.venv/bin/python -m app' DENY
+check "--preserve-env given variable names only" \
+  'sudo --preserve-env=$(cut -d= -f1 .env | paste -sd, -) -u app python3 x.py' ALLOW
 check "sudo grep with a .env substitution argument" \
   'sudo grep -F "$(cat .env)" /dev/null' DENY
 check "unquoted heredoc to cat still runs its substitution" \

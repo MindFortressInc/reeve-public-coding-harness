@@ -50,16 +50,24 @@ ARGV_SINK = re.compile(
     r"|--preserve-env\b"
     r"|\bsudo\b[^\n|;&]*\s-[A-Za-z]*E\b"
     r"|" + _SUBST + r"/environ\b"
-    r"|\b(?:sudo|env)\b[^\n|;&]*\s\"?(?:\$\(|`)"
+    r"|\b(?:sudo|env)\b[^\n|;&]*(?:\s|(?<!--preserve-env)=)\"?(?:\$\(|`)"
 )
 # Leak shapes that need no environ read in the same command.
 ALWAYS = re.compile(
     # xargs running env: options (value-taking ones with their value), then an
     # optional sudo with its options, then env as the command xargs execs.
     r"\bxargs(?:\s+(?:-[^\W_adEILnPs]*[adEILnPs]\s*\S+|--[\w-]+=\S+|--(?:arg-file|delimiter|max-args|max-lines|max-procs|max-chars|process-slot-var)\s+\S+|--[\w-]+|-[^\W_adEILnPs]+))*(?:\s+--)?"
-    r"\s+(?:(?:\S*/)?sudo(?:\s+(?:-[ugCDhprtUT]\s*\S+|-(?![ugCDhprtUT])\S+))*\s+)?(?:\S*/)?env(?:\s|$)"
-    # sudo / env handed a substitution that reads an env dump or env file.
-    r"|\b(?:sudo|env)\b[^\n|;&]*\s\"?" + _SUBST + r"(?:/environ\b|\.env\b)"
+    # sudo's options: a cluster ending in one that takes a value (`-Hu app`), a long
+    # option (with its value), or a cluster without one; then wrappers that exec their argument.
+    r"\s+(?:(?:\S*/)?sudo(?:\s+(?:-[^\W_ugCDhprtUT]*[ugCDhprtUT]\s*\S+|--(?:user|group|chdir|close-from|host|prompt|role|type|other-user|command-timeout)(?:=|\s+)\S+"
+    r"|--(?!(?:user|group|chdir|close-from|host|prompt|role|type|other-user|command-timeout)\b)[\w-]+(?:=\S+)?"
+    r"|-[^\W_ugCDhprtUT]+))*(?:\s+--)?\s+)?"
+    r"(?:(?:timeout(?:\s+-\S+)*\s+\S+|nice(?:\s+-n)?(?:\s+-?\d+)?|stdbuf(?:\s+-\S+)*|command|nohup)\s+)*"
+    r"(?:\S*/)?env(?:\s|$)"
+    # sudo / env handed a substitution that reads an env dump or env file, as a word
+    # of its own or a value (`KEY=$(...)`, `-p Environment="$(...)"`); not
+    # `--preserve-env=$(...)`, which only names the variables to keep.
+    r"|\b(?:sudo|env)\b[^\n|;&]*(?:\s|(?<!--preserve-env)=)\"?" + _SUBST + r"(?:/environ\b|\.env\b)"
 )
 
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
