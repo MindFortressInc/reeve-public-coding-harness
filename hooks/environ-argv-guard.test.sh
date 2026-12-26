@@ -63,6 +63,8 @@ check "combined -0a flags" \
   "sudo xargs -0a /tmp/e env python x" DENY
 check ".env loaded into sudo env's argv" \
   "sudo -u ubuntu env \$(grep -v '^#' .env | xargs) python x" DENY
+check "bash -c with an option before the script" \
+  "bash -c -e 'sudo xargs -0 -a /tmp/snap env -i sudo -u app python3 task.py'" DENY
 check "bash -o pipefail -c payload" \
   "bash -o pipefail -c 'sudo cat /proc/123/environ | xargs -0 env -i python x'" DENY
 check "quoted substitution of an env file into sudo env" \

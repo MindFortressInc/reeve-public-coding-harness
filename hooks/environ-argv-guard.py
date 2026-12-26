@@ -211,16 +211,19 @@ def strip_prefix(toks):
 
 
 def shell_payload(toks):
-    """The -c string of `bash -c '...'` / `bash -lc '...'`, else None."""
-    k = 1
+    """The -c string of `bash -c '...'` / `bash -lc '...'`, else None. Like bash,
+    it is the first word after all the options (`bash -c -e '...'`)."""
+    k, c = 1, False
     while k < len(toks):
         t = toks[k]
-        if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t):
-            return toks[k + 1] if k + 1 < len(toks) else ""
+        if t == "--":
+            k += 1
+            break
         if not t.startswith(("-", "+")):
-            return None
+            break
+        c = c or bool(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t))
         k += 2 if t in SHELL_OPTS_WITH_VALUE else 1
-    return None
+    return (toks[k] if k < len(toks) else "") if c else None
 
 
 def unescape(payload):

@@ -2166,6 +2166,22 @@ def rebase_execs(args):
     return out
 
 
+def exec_cwd(args, cwd, env):
+    """Where `git <options> rebase -x` runs its commands: the folder after each
+    -C, or None (unknown) when --git-dir / --work-tree pick the repo."""
+    i = 0
+    try:
+        while i < len(args) and args[i].startswith("-"):
+            if args[i].partition("=")[0] in ("--git-dir", "--work-tree"):
+                return None
+            if args[i] == "-C" and i + 1 < len(args):
+                cwd = resolve(args[i + 1], cwd, env, physical=True)
+            i += 2 if args[i] in GIT_OPTS_WITH_VALUE else 1
+    except Unresolved:
+        return None
+    return cwd
+
+
 def hook_reason(args, env, scoped):
     """Deny reason when `git <args>` runs a hooked subcommand with the repo's
     hooks switched off, else None. A var the hook cannot see is judged both
@@ -2211,7 +2227,8 @@ def judge_git(args, cwd, env, scoped=None, depth=0, opaque_cmd=False,
                 except Unresolved as e:
                     reason = body_unresolved(execs, e)
                 else:
-                    reason = next(filter(None, (judge(b, cwd, dict(body_env), depth + 1)
+                    run_cwd = exec_cwd(args, cwd, env)
+                    reason = next(filter(None, (judge(b, run_cwd, dict(body_env), depth + 1)
                                                 for b in execs)), None)
         if reason:
             return reason
