@@ -263,6 +263,9 @@ class CleanupSweepTest(unittest.TestCase):
             ("cd - && rm -rf src", None),
             ("sudo rm -rf src", None),
             ("popd; rm -rf src", None),
+            # a change after && may not happen: OLDPWD and the stack are unknown after it
+            ('cd /tmp/a; ls x && cd /tmp/b; rm -rf "$OLDPWD/src"', None),
+            ("pushd /tmp/a; ls x && pushd /tmp/b; popd; rm -rf src", None),
             ("cd /tmp/s || cd /tmp/t; rm -rf src", None),
             ("cd /tmp/s | cat; rm -rf src", None),
             ("f() { cd /tmp/s; }; rm -rf src", None),

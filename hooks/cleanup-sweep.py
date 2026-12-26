@@ -461,7 +461,7 @@ def extract_targets(cmd, base_cwd):
             state['moved'] = True
             local_vars['OLDPWD'] = cwd or '$OLDPWD'
             if name == 'popd':
-                if args or not dirs:
+                if args or not dirs or state.get('stack_unknown'):
                     return False
                 cwd = dirs.pop()
             else:
@@ -477,7 +477,9 @@ def extract_targets(cmd, base_cwd):
                     # a failed cd leaves both alone, and an && after it never runs
                     return 'cd-failed'
             if sep != ';':
-                cwd = None   # after && or || the change may not have happened
+                cwd = None   # after && or || the change may not have happened, so
+                local_vars['OLDPWD'] = '$OLDPWD'   # OLDPWD and the stack are unknown too
+                state['stack_unknown'] = state.get('stack_unknown') or name != 'cd'
             local_vars['PWD'] = cwd or '$PWD'
             return 'cd'
         if os.path.basename(name) == 'rm':
