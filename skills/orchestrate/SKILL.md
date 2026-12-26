@@ -38,11 +38,11 @@ Collect ALL true forks across all units (plus any group tiebreak) into a single 
 - For each surviving unit, `SendMessage` to that unit's worker (by its agent id): `BUILD` + the owner's answers to its forks + any orchestrator corrections to its plan. It keeps its validate-phase context and proceeds straight to build. Do not spawn a fresh builder unless the worker is dead (recovery table).
 - The worker brief's CONSTRAINTS carry the gotcha pack below **verbatim**, from spawn — so it's already in context when BUILD arrives. They also name the PRlaunch driver: "Your driver is `orchestrate`: `LEDGER_DRIVER=orchestrate` inline on PRlaunch's ledger-writing calls". It stays out of the pack because /execute pastes the same pack.
 - Independent units → build in parallel. Same-file/dependent units → send BUILD sequentially, stacked PRs, each pinned to the previous branch's tip SHA (say the new base in the BUILD message).
-- In the build phase the worker owns the whole unit: worktree + `me/dev-NNNN-slug` branch, TDD build, real tests (including the repo's ratchet tests, not just its targeted paths — the bake-off's Sonnet arm broke an allowlist ratchet test by skipping them), full `/PRlaunch`, tracker update. It returns a JSON contract (ticket, status, pr_url, test_cmd, test_result, notes).
+- In the build phase the worker owns the whole unit: worktree + `me/dev-NNNN-slug` branch, TDD build, real tests (including the repo's ratchet tests, not just its targeted paths — the bake-off's Sonnet arm broke an allowlist ratchet test by skipping them), full `/PRlaunch`, tracker update. Before `/PRlaunch` it runs /execute's size check: a unit over 2,000 filtered lines ships as stacked PRs (`~/.claude/skills/execute/stacked-split.md`), and the worker then returns every PR URL in `pr_url`, bottom first. It returns a JSON contract (ticket, status, pr_url, test_cmd, test_result, notes).
 - **The orchestrator never builds inline.** Sole exception: finishing a dead worker's work (recovery table below).
 
 ### 6. Validate the work  ⟵ *the senior-guider half*
-A worker's "shipped" is a claim, not a fact. Before accepting each return: `gh pr view` the PR exists and diff scope matches the ticket, spot-check the claimed test evidence (re-run its `test_cmd` on the worktree tip, or read the PRlaunch gate ledger). Claim without evidence → SendMessage the worker to produce it, or finish/verify it yourself.
+A worker's "shipped" is a claim, not a fact. Before accepting each return: `gh pr view` every URL in `pr_url` (a split unit returns several, and each child's base must be the branch of the child below it) and check that its diff scope matches the ticket, spot-check the claimed test evidence (re-run its `test_cmd` on the worktree tip, or read the PRlaunch gate ledger). Claim without evidence → SendMessage the worker to produce it, or finish/verify it yourself.
 
 ### 7. Report + persist
 - First run `/execute` phase 9 (`skills/execute/trial_merge.py`) for each repo with 2+ open PRs from this group, and put its table in the report. Conflicts and failures are reported, never auto-resolved.
@@ -74,18 +74,51 @@ A worker's "shipped" is a claim, not a fact. Before accepting each return: `gh p
   authorized skip-with-ledger-note; cloud CodeRabbit is the backstop. Do NOT
   sit waiting for the quota window.
 - Stacked unit: fetch your base branch at spawn AND again before finishing —
-  mid-batch merges of the base are real; rebase/retarget accordingly.
+  mid-batch merges of the base are real; restack per
+  ~/.claude/skills/execute/stacked-split.md § 3, never a plain rebase.
 - Run `~/.claude/hooks/collision-check.sh <TICKET>` immediately BEFORE
   `git worktree add`. exit 1 = STOP and report; exit 2 = your argument is wrong;
   exit 3 = a probe could not run, so the result is UNKNOWN — report it, do NOT
   build. Never read a non-zero as "clear". You are NOT your own collision: hits
   that resolve to your own worktree print as `· self` and do not count.
+  Paired-PR second half: once the first half's worktree exists, run it as
+  `COLLISION_CHECK_SELF_DIR="<this unit's first-half worktree>"
+  ~/.claude/hooks/collision-check.sh <TICKET> --repo <second repo>` (or from
+  inside that worktree), or the first half's startwork flip reads as a
+  collision. Never point it at a worktree this unit did not create.
 - NEVER remove a worktree or delete a branch you did not create. If
   `git worktree add` says "branch already exists", or the path is taken, that is
   ANOTHER AGENT'S LIVE WORKSPACE — STOP and report it; do not
   `git worktree remove --force`, do not `git branch -D`. "It has no PR yet"
   means the work is UNPUSHED, i.e. the most destructible state there is, not a
   safe one. (That exact reasoning once destroyed a sibling's commit.)
+- NEVER `git stash` (push/pop/apply/drop/save/clear, or bare). `refs/stash`
+  is ONE stack shared by every worktree of the repo: a pop takes whatever is
+  on top, routinely a parallel sibling's WIP, and a stash on a clean tree
+  saves nothing, so the pop after it is ALWAYS someone else's entry
+  (we measured 13+ cross-agent collisions). To set work aside or test the base,
+  use a scratch commit on your own branch (`git add <only the paths you may
+  change>`, check `git diff --cached --stat`, `git commit -m wip`, later
+  `git reset --soft HEAD~1`; never `git add -A`, which sweeps in files outside
+  your scope), `git worktree add --detach
+  <scratchpad>/<unit>/base <base-sha>`, `git show <sha>:<path>`, or copy files to
+  your scratchpad. `git stash list`/`show` are fine. hooks/stash-guard.py
+  denies the rest in Claude Code; Codex runs no hooks, so there this line is
+  the only guard.
+- Scope every scratch file to this unit: PR bodies, eval harnesses, fixtures,
+  baseline copies, review output and the base worktree all go under
+  <scratchpad>/<unit>/ (mkdir -p it first; unit = <repo>-<ticket id>-<h>, e.g.
+  <repo>-DEV-NNNN-<h>, or <repo>-<pr>; with neither yet, <repo>-<branch>-<h>
+  (each / as -, h = first 8 hex of the full branch name's sha1, so feature/a
+  and feature-a stay apart, and so do two branches shipping one ticket), kept
+  after the PR opens; the repo prefix keeps a paired-PR ticket's two halves
+  apart), never a bare <scratchpad>/<file> or /tmp/<file>. Parallel siblings
+  share one scratchpad, across repos too: an unscoped `pr_body.md` was
+  overwritten mid-run by another ticket's body and nearly opened a PR with the
+  wrong `Closes DEV-NNNN`.
+- Before writing code, read ~/.claude/playbooks/lean.md and follow it: the same
+  feature in the least code, replace a faulty fix instead of adding to it, one
+  test per behaviour.
 ```
 
 ## Recovery playbook (orchestrator side)
@@ -93,10 +126,10 @@ A worker's "shipped" is a claim, not a fact. Before accepting each return: `gh p
 | Symptom | Action |
 |---|---|
 | Worker idle "waiting for background/monitor" | SendMessage: "run everything FOREGROUND, poll to completion in-turn, no run_in_background" — this alone recovered 4+ stalls per batch |
-| Worker dead on session cap | Inspect its worktree (`git status`/`diff`, judge coherence), verify yourself (build/lint/tests), commit, record gates via `~/.claude/hooks/prlaunch-gate.sh` (`deep_review`/`cr_cli --skipped`, `outcome_eval --na`, `tests --cmd`; then `check`), `gh pr create` — the finish-a-dead-builder pattern |
+| Worker dead on session cap | Inspect its worktree (`git status`/`diff`, judge coherence), verify yourself (build/lint/tests), commit, run the size check (`skills/execute/stacked-split.md` § 2; over 2,000 filtered lines it splits), record gates via `REVIEW_TARGET=<target> LEDGER_DRIVER=orchestrate ~/.claude/hooks/prlaunch-gate.sh` (`deep_review`, `invariants` after answering the PRlaunch Phase 1.5 checklist, `cr_cli --skipped`, `outcome_eval --na`, `tests --cmd`; then `check`), `gh pr create` — the finish-a-dead-builder pattern |
 | Worker dead before BUILD arrived | Spawn a fresh `opus-worker` for that unit with the dead worker's complete validation result (`ticket`, `verdict`, `evidence_table`, `forks`, `plan_sketch`), the owner's answers to its forks, and the `origin/main` SHA it validated against in its brief. Tell it to skip Phase A and continue at `BUILD`, so it starts from known facts instead of re-validating from zero |
 | Worker silent, no return | Check its output/transcript; resume via SendMessage with "reconcile with git status first" |
-| Base merged mid-flight under a stacked worker | Tell it to rebase onto main and retarget the PR |
+| Base merged mid-flight under a stacked worker | Tell it to run `stack_split.py restack`, re-gate, push and retarget (`stacked-split.md` § 3) |
 
 ## Common mistakes
 
