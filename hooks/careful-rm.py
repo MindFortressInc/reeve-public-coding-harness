@@ -6,57 +6,262 @@ anything that isn't routine/regenerable. Prints NOTHING when every target is
 safe (virtualenv / build cache / test DB / temp / log) or when there's no
 gated recursive rm. Quote-, comment-, newline-, and redirection-aware, so
 `rm` mentioned inside a quoted argument or after a `#` comment is not treated
-as a real delete.
+as a real delete. A heredoc body may be read by a shell, so an rm in it is
+treated as one, except in the `$(cat <<EOF ...)` text idiom.
 
 Used by check-careful.sh. Kept as a real parser because a bash word-loop
 mis-reads comments, newlines, and quotes.
 """
+import os
+import re
 import sys
 import shlex
 
+ASSIGN = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+BODY = '\x01'   # marks a segment from a heredoc body; a user cannot type it
+LINE = '\x05'   # marks a heredoc line read as a command only if its quoting holds
+QUOTED = {'<': '\x03', '>': '\x04'}
+UNQUOTE = str.maketrans({v: k for k, v in QUOTED.items()})
+OPEN = '\x02'   # last segment when a quote, ( or $( is never closed
+WORD = 'word'    # stack marker: a ( inside a word, not a subshell
+HEREDOC = re.compile(r"<<(-?)[ \t]*([^\s;&|<>()]+)")
+KEYWORDS = {'!', '{', '}', 'do', 'then', 'else', 'elif', 'if', 'while', 'until'}
+SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'su', 'flock'}   # each runs its -c script
+RUNS_TEXT = SHELLS | {'eval', 'trap', 'watch', 'source', '.'}
+FIND_EXEC = {'-exec', '-execdir', '-ok', '-okdir'}
+# a heredoc line that starts with one of these is read as a command, wherever the body goes
+LINE_CMDS = {'rm', 'sudo', 'doas', 'env', 'nohup', 'time', 'command', 'exec', 'xargs', 'find',
+             'nice', 'timeout', 'for', 'if', 'while', 'until'}
+# rm in their arguments is text, or another tool's delete (git rm, aws s3 rm, a remote host's rm)
+NOT_LOCAL_RM = {'git', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'man', 'aws', 'gsutil', 'gcloud', 'ssh'}
 
-def segments(s):
-    """Split into top-level command segments — quote-aware, comments stripped,
-    breaking on unquoted ; & | && || and newlines."""
-    segs, buf = [], []
-    i, n, q = 0, len(s), None
+
+def segments(s, q=None):
+    """Split a command into the simple commands it runs.
+
+    Breaks on unquoted ; & | newlines, parens and backticks, and emits each
+    ( ) && || | & as its own segment. Descends into $( ) and `...` inside
+    double quotes and unquoted heredoc bodies too, where the shell still runs
+    them. Strips comments (a # that starts a word). A heredoc body is parsed as
+    commands, since a shell may read it, except in the $(cat <<EOF ...) idiom,
+    where it is only text. Segments from a body are prefixed with BODY, so
+    rm_calls never reports an rm there as direct.
+    """
+    segs, buf, stack, heredocs = [], [], [], []   # stack: (closer, outer buf, outer quote)
+    braces = 0   # open ${ }, where # is not a comment
+    i, n = 0, len(s)
     while i < n:
         c = s[i]
-        if q:                         # inside a quote: copy until it closes
+        if q == "'":                  # single quotes: copy verbatim until closed
             buf.append(c)
-            if c == q:
-                q = None
+            q = None if c == "'" else q
             i += 1
-            continue
-        if c in ("'", '"'):
-            q = c
+        elif c == '\\':
+            if s[i + 1:i + 2] != '\n':  # backslash-newline joins the lines
+                buf.append(s[i:i + 2])
+            i += 2
+        elif q is None and stack and c == stack[-1][0]:   # closes ( $( or `
+            _, outer, oq = stack.pop()
+            if outer == WORD:   # time (rm ...), f() (rm ...): the group may run, so parse it too
+                segs.append(BODY + ''.join(buf[oq:]))
+                buf.append(c)
+            else:
+                segs += [''.join(buf), ')']
+                buf, q = ([], None) if outer is None else (outer + ['$()'], oq)
+            i += 1
+        elif s.startswith('$(', i) or c == '`':           # command substitution
+            stack.append((c if c == '`' else ')', buf, q))
+            segs.append('(')
+            buf, q = [], None
+            i += 1 if c == '`' else 2
+        elif q:                       # "..." or an unquoted heredoc body ('<<')
+            buf.append(c)
+            q = None if c == q else q
+            i += 1
+        elif s.startswith("$'", i):   # ANSI-C quote, where \' does not close it
+            j = i + 2
+            while j < n and s[j] != "'":
+                j += 2 if s[j] == '\\' else 1
+            buf.append(s[i:j + 1])
+            i = j + 1
+        elif s.startswith('${', i):
+            braces += 1
             buf.append(c)
             i += 1
-            continue
-        if c == '#':                  # unquoted comment -> skip to end of line
+        elif c == '}' and braces:
+            braces -= 1
+            buf.append(c)
+            i += 1
+        elif c == '#' and not braces and (not buf or buf[-1] in (' ', '\t', '\n', '(')):   # comment
             while i < n and s[i] != '\n':
                 i += 1
-            continue
-        if c in ';&|\n':              # command separator
+        elif s[i - 1:i] != '<' and (m := HEREDOC.match(s, i)):   # <<< never matches HEREDOC
+            delim = re.sub(r"[\\'\"]", '', m.group(2))
+            # The body is parsed as commands when a shell, eval or trap reads it: as the
+            # command's input, piped on, or as $(cat <<EOF) run as a command. The commit
+            # idiom X=$(cat <<EOF), git/gh ... "$(cat <<EOF)" is text. Any other body is
+            # text except lines that start like a command (a script written to a file, at,
+            # make, sudo -s ...); an unquoted EOF still runs its $( ).
+            outers = [''.join(o).split() for _, o, _ in stack if isinstance(o, list)]
+            inner = outers[-1] if stack and isinstance(stack[-1][1], list) else None
+            eol = s.find('\n', m.end())
+            line = (''.join(buf) + s[m.end():n if eol < 0 else eol]).replace('"', '').replace("'", '')
+            rest = [w for w in inner or [] if not ASSIGN.match(w)]
+            if ({os.path.basename(w) for w in line.split() + sum(outers, [])} & RUNS_TEXT
+                    or inner == [] or '|' in s[m.end():n if eol < 0 else eol]):
+                mode, lines = None, False
+            else:
+                mode = m.group(2) == delim and '<<'
+                lines = not (line.split()[:1] == ['cat'] and inner is not None
+                             and (not rest or os.path.basename(rest[0]) in ('git', 'gh')))
+            heredocs.append((delim, m.group(1), mode, lines))
+            buf.append(m.group(0))
+            i = m.end()
+        elif c == '(' and not (all(w in KEYWORDS for w in ''.join(buf).split())
+                               or ''.join(buf).rstrip()[-1:] in ('<', '>', '=')):
+            buf.append(c)                 # f(, X[(, zsh glob group dist (src): part of a word
+            stack.append((')', WORD, len(buf)))
+            i += 1
+        elif c == '|' and stack and stack[-1][1] == WORD:   # zsh (a|b)
+            buf.append(c)
+            i += 1
+        elif c == '(' and ''.join(buf).rstrip()[-1:] in ('<', '>'):   # <( ) is read like $( )
+            stack.append((')', buf, q))
+            segs.append('(')
+            buf = []
+            i += 1
+        elif c in '()':
+            segs += [''.join(buf), c]
+            buf = []
+            if c == '(':
+                stack.append((')', None, None))
+            i += 1
+        elif c in '&|' and (s[i - 1:i] in ('<', '>') or s[i + 1:i + 2] == '>'):   # 2>&1 &> >|
+            buf.append(c)
+            i += 1
+        elif c in ';&|\n':
             segs.append(''.join(buf))
             buf = []
-            if c != '\n' and i + 1 < n and s[i + 1] == c:   # && or ||
-                i += 2
+            if c == '\n':
+                for delim, dash, mode, lines in heredocs:   # None: commands, '<<': text with $( ), False: text
+                    body, found = [], False
+                    while i < n:
+                        end = s.find('\n', i + 1)
+                        end = n if end < 0 else end
+                        line, i = s[i + 1:end], end
+                        if line == delim or (dash and line.lstrip('\t') == delim):
+                            found = True
+                            break
+                        body.append(line)
+                    if not found:   # no end line: not a heredoc after all ($((1<<n))), or a lost one
+                        mode = None
+                    if mode is not False:
+                        segs += [BODY + x for x in segments('\n'.join(body), mode)]
+                    if lines and mode is not None:
+                        segs += [LINE + x for x in body
+                                 if os.path.basename((x.lstrip(' \t({').split() or [''])[0])
+                                 in LINE_CMDS | RUNS_TEXT]
+                heredocs = []
             else:
-                i += 1
+                op = c * 2 if s[i + 1:i + 2] == c else c
+                if c != ';':
+                    segs.append(op)
+                i += len(op) - 1
+            i += 1
+        else:
+            if c in '"\'':
+                q = c
+            buf.append(c)
+            i += 1
+    if q != '<<':
+        segs.append(''.join(buf))
+    segs += [''.join(outer) for _, outer, oq in reversed(stack) if outer and outer != WORD and oq != '<<']
+    return segs + [OPEN] if stack or q not in (None, '<<') else segs
+
+
+def words(seg, mark=False):
+    """Shell words of seg. With mark, a quoted < or > comes back as its QUOTED
+    stand-in, so a quoted file name is never read as a redirection."""
+    if mark:
+        out, q = [], None
+        for i, c in enumerate(seg):
+            if q and c in '<>' and not (q == '"' and seg[i - 1] == '\\'):
+                c = QUOTED[c]
+            elif c == q and not (q == '"' and seg[i - 1] == '\\'):
+                q = None
+            elif q is None and c in '"\'' and seg[i - 1:i] != '\\':
+                q = c
+            out.append(c)
+        seg = ''.join(out)
+    try:
+        return shlex.split(seg, posix=True)
+    except ValueError:
+        return seg.split()
+
+
+def rm_calls(cmd, direct=True):
+    """Yield (args, direct) for every rm the command runs.
+
+    rm is matched by basename (/bin/rm) anywhere in a segment, which covers
+    wrappers (sudo, env, xargs, find -exec, ...) without modelling their
+    options. A shell's -c script, a trap action and eval's or watch's arguments
+    are parsed too. direct is False unless rm is the segment's own command,
+    outside any wrapper or nested shell.
+    """
+    for seg in segments(cmd):
+        if seg.startswith(LINE):   # a heredoc line: lost quoting there means it was prose
+            yield from (c for c in rm_calls(seg[1:], False) if c[0] != [OPEN])
             continue
-        buf.append(c)
-        i += 1
-    segs.append(''.join(buf))
-    return segs
+        if seg == OPEN:   # the quoting was lost: what follows cannot be accounted for
+            yield [OPEN], False
+            continue
+        if seg.startswith(BODY):   # a heredoc body line: a shell may run it, but not here
+            yield from rm_calls(seg[1:], False)
+            continue
+        toks = words(seg)
+        j = 0
+        while j < len(toks) and (toks[j] in KEYWORDS or ASSIGN.match(toks[j])):
+            j += 1
+        if j < len(toks) and os.path.basename(toks[j]) in NOT_LOCAL_RM:
+            continue
+        for k in range(j, len(toks)):
+            name = os.path.basename(toks[k].lstrip('{').lstrip('='))   # zsh {rm -rf x}, =rm
+            if name == 'rm':
+                end = next((x for x in range(k + 1, len(toks)) if toks[x] in (';', '+')), len(toks))
+                # xargs git rm / env X=1 aws s3 rm: that tool's rm (but not sudo -u git rm)
+                if not any(toks[x] in NOT_LOCAL_RM and not toks[x - 1].startswith('-')
+                           and not FIND_EXEC & set(toks[x + 1:k]) for x in range(j + 1, k)):
+                    marked = words(seg, True)
+                    args = marked[k + 1:end] if len(marked) == len(toks) else toks[k + 1:end]
+                    yield args, direct and k == j   # find -exec rm ... ; stops at ;
+                break
+            if name in ('eval', 'watch'):
+                yield from rm_calls(' '.join(toks[k + 1:]), False)
+                break
+            if name == 'trap':
+                action = next((t for t in toks[k + 1:] if not t.startswith('-')), None)
+                if action is not None:
+                    yield from rm_calls(action, False)
+                break
+            if name in SHELLS:
+                c = next((x for x in range(k + 1, len(toks))
+                          if re.fullmatch(r'-[A-Za-z]*c[A-Za-z]*', toks[x])), None)
+                script = next((t for t in toks[c + 1:] if not t.startswith('-')), None) if c else None
+                if script is not None:
+                    yield from rm_calls(script, False)
+                    break
 
 
 def classify(t):
     """Return (is_safe, plain_label) for one rm target."""
+    # /tmp/../srv, /x/link/../../tmp/y, /tmp/$X and /tmp/{a,..} are not temp paths
+    if (t.startswith(('/tmp/', '/private/tmp/', '/var/folders/'))
+            and '..' not in t.split('/') and not set('$`{') & set(t)
+            and os.path.normpath(t) not in ('/tmp', '/private/tmp', '/var/folders')):
+        return True, "temp file"
+    t = os.path.normpath(t)
     base = t.rsplit('/', 1)[-1]
     low = t.lower()
-    if t.startswith(('/tmp/', '/private/tmp/', '/var/folders/')):
-        return True, "temp file"
     if base in ('venv', 'virtualenv') or base.startswith('.venv'):
         return True, "Python virtualenv (regenerable)"
     artifacts = {'node_modules', '.next', 'dist', 'build', '__pycache__',
@@ -77,9 +282,10 @@ def classify(t):
 
 def is_recursive(args):
     for a in args:
-        if a == '--recursive':
-            return True
-        if a.startswith('-') and not a.startswith('--') and 'r' in a:
+        if a.startswith('--'):
+            if len(a) > 2 and '--recursive'.startswith(a):
+                return True
+        elif a.startswith('-') and ('r' in a or 'R' in a):
             return True
     return False
 
@@ -93,34 +299,31 @@ def rm_targets(args):
             continue
         if a.startswith('-'):
             continue
-        if '>' in a or '<' in a:               # a redirection, not a target
-            if a.endswith(('>', '<')):         # bare operator -> file is next token
+        if '>' in a or '<' in a:               # a redirection: any target is glued before it
+            head = re.split('[<>]', a, 1)[0].rstrip('&')
+            if head and not head.isdigit():
+                yield head.translate(UNQUOTE)
+            if a.endswith(('>', '<')) or re.fullmatch(r'[0-9&]*>[|!&]', a):   # operator -> file is next
                 skip_next = True
             continue
-        yield a
+        yield a.translate(UNQUOTE)
 
 
 def main():
-    cmd = sys.stdin.read()
-    lines, any_unsafe = [], False
-    for seg in segments(cmd):
-        try:
-            toks = shlex.split(seg, posix=True)
-        except ValueError:
-            toks = seg.split()
-        if not toks:
+    lines, any_unsafe, cmd = [], False, sys.stdin.read()
+    for args, _ in rm_calls(cmd):
+        if args == [OPEN]:
+            if re.search(r'rm\s+(-\S+\s+)*(-[a-zA-Z]*[rR]|--recursive)', cmd):
+                any_unsafe = True
+                lines.append("  ⚠ quoting the parser could not follow — cannot be checked")
             continue
-        # skip leading VAR=val environment assignments
-        j = 0
-        while (j < len(toks) and '=' in toks[j] and not toks[j].startswith('-')
-               and '/' not in toks[j].split('=', 1)[0]):
-            j += 1
-        if j >= len(toks) or toks[j] != 'rm':
-            continue
-        args = toks[j + 1:]
         if not is_recursive(args):
             continue
-        for t in rm_targets(args):
+        targets = list(rm_targets(args))
+        if not targets:               # xargs / find supply the paths at run time
+            any_unsafe = True
+            lines.append("  ⚠ paths supplied at run time — cannot be checked")
+        for t in targets:
             safe, label = classify(t)
             any_unsafe = any_unsafe or not safe
             lines.append(f"  {'✓' if safe else '⚠'} {t} — {label}")
