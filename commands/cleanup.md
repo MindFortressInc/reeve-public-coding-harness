@@ -38,6 +38,8 @@ Summarize the pending deletes and ask which to run. Show each entry's `runnable`
 ```bash
 python3 ~/.claude/hooks/cleanup-sweep.py --run <i>
 ```
+Run several approved entries in descending index order: a successful run drops its entry and shifts every later index down by one. It replays only the deletes, never the commands around them: in `tar czf d.tgz d && rm -rf d` it deletes `d` and makes no archive. When a command before the rm saves or checks something, tell the user before they approve.
+
 It prints each target as `✓ deleted` / `· already gone` / `⚠ skipped` (unresolved shell var, or a catastrophic path, checked again after glob expansion). If anything is skipped or errors, the entry is KEPT for manual handling. To action the whole queue at once (descending, so indices stay valid):
 ```bash
 python3 ~/.claude/hooks/cleanup-sweep.py --run-all
