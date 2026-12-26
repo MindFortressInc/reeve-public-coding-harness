@@ -49,7 +49,9 @@ elif a[:2] == ["pr", "view"]:
 elif a[:2] == ["repo", "view"]:
     repo = fx["repos"].get(a[2])
     if repo is None:
-        sys.exit(1)
+        sys.exit("GraphQL: Could not resolve to a Repository with the name '%s'. (repository)" % a[2])
+    if repo == "error":
+        sys.exit("HTTP 502: Bad Gateway")
     print(repo)
 else:
     sys.exit(2)
@@ -68,6 +70,9 @@ REPOS = {
     # Two different repos share this name, and a PR number means nothing without the owner.
     "acme/repo-both": "acme/repo-both main",
     "acme-dev/repo-both": "acme-dev/repo-both main",
+    # One owner's lookup fails (not "not found"), so the other's answer is not the only one.
+    "acme/repo-flaky": "error",
+    "acme-dev/repo-flaky": "acme-dev/repo-flaky main",
 }
 PRS = {"acme/" + ref: state for ref, state in {
     "repo-a#11": "MERGED main", "repo-a#12": "MERGED main", "repo-b#21": "MERGED develop",
@@ -82,7 +87,7 @@ PRS = {"acme/" + ref: state for ref, state in {
     "repo-moved#2": "MERGED main", "repo-both#1": "MERGED main",
 }.items()} | {
     "acme-dev/repo-personal#1": "MERGED main", "acme-dev/repo-personal#2": "OPEN main",
-    "acme-dev/repo-both#1": "MERGED main",
+    "acme-dev/repo-both#1": "MERGED main", "acme-dev/repo-flaky#1": "MERGED main",
 }
 
 # A reason cut at the ledger's 80 characters: every ref left in it is merged, while
@@ -113,6 +118,7 @@ LEDGER = {
     "EX-141": ("stacked:repo-moved#2", None),
     "EX-142": ("stacked:repo-personal#2", None),
     "EX-143": ("stacked:repo-both#1", None),
+    "EX-144": ("stacked:repo-flaky#1", None),
     "EX-120": ("resolved:Stacked on #11", "Stacked on #11"),
     "EX-121": ("stacked:repo-a#11", None),
     "EX-122": ("stacked:repo-a#11", None),
