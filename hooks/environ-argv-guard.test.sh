@@ -28,7 +28,7 @@ NL=$'\n'
 
 # --- denied: a process env expanded into argv
 check "the original leak shape (dump, then xargs into env -i + --preserve-env)" \
-  "sudo cat /proc/1505232/environ > /tmp/env_dump && sudo xargs -0 -a /tmp/env_dump env -i PATH=/usr/bin:/bin HOME=/home/ubuntu sudo -u ubuntu --preserve-env .venv/bin/python -m scripts.task" DENY
+  "sudo cat /proc/12345/environ > /tmp/env_dump && sudo xargs -0 -a /tmp/env_dump env -i PATH=/usr/bin:/bin HOME=/srv sudo -u ubuntu --preserve-env .venv/bin/python -m scripts.task" DENY
 check "second half alone (dump written by an earlier call)" \
   "cd ~/app && sudo xargs -0 -a /tmp/env_dump env -i sudo -u ubuntu --preserve-env .venv/bin/python -m scripts.task" DENY
 check "ssh-wrapped, single quotes, process substitution" \
@@ -95,9 +95,9 @@ check "backslashed env executable after xargs" \
 
 # --- allowed
 check "systemd-run with EnvironmentFile paths" \
-  "sudo systemd-run --quiet --uid=ubuntu --pipe --wait --collect -p WorkingDirectory=/home/ubuntu/app -p EnvironmentFile=/home/ubuntu/app/.env -p EnvironmentFile=-/run/app-secrets/app.env /home/ubuntu/app/.venv/bin/python -m scripts.x" ALLOW
+  "sudo systemd-run --quiet --uid=ubuntu --pipe --wait --collect -p WorkingDirectory=/srv/app -p EnvironmentFile=/srv/app/.env -p EnvironmentFile=-/run/app-secrets/app.env /srv/app/.venv/bin/python -m scripts.x" ALLOW
 check "systemd-run over ssh" \
-  "ssh prod-host 'sudo systemd-run --pipe --wait --collect -p EnvironmentFile=/home/ubuntu/app/.env /home/ubuntu/app/.venv/bin/python -m scripts.x'" ALLOW
+  "ssh prod-host 'sudo systemd-run --pipe --wait --collect -p EnvironmentFile=/srv/app/.env /srv/app/.venv/bin/python -m scripts.x'" ALLOW
 check "systemctl show -p EnvironmentFiles" \
   "systemctl show -p EnvironmentFiles -p WorkingDirectory -p User app" ALLOW
 check "grep -c on the journal over ssh" \
