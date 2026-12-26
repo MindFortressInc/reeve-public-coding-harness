@@ -740,6 +740,66 @@ absent "the unreachable clone is not itself reported as a branch hit" "remote br
 rm -f "$SCRATCH/bin/git-remote-flaky"
 
 echo
+echo "T28b: probe D skips a third-party GitHub remote once own orgs are set, as probe E does"
+# GIT_ALLOW_PROTOCOL=file makes git refuse https before any network call, so an
+# ls-remote that IS attempted fails like an unreachable remote and degrades.
+mkdir -p "$SCRATCH/tp-clones/repo-x" "$SCRATCH/own-clones/repo-own"
+for c in "$SCRATCH/tp-clones/repo-x:thirdparty" "$SCRATCH/own-clones/repo-own:acme"; do
+  git init -q -b main "${c%:*}"
+  git -C "${c%:*}" remote add origin "https://github.com/${c##*:}/$(basename "${c%:*}").git"
+done
+o=$(GIT_ALLOW_PROTOCOL=file COLLISION_CHECK_ROOTS="$SCRATCH/tp-clones" COLLISION_CHECK_SKIP_REMOTE= \
+    "$SCRIPT" ENG-9999 2>&1); rc=$?
+[[ $rc -eq 0 ]] && ok "unreachable third-party remote -> exit 0" || bad "expected exit 0, got $rc" "$o"
+check "names the skipped remote" "remote branches in thirdparty/repo-x: skipped (not an own-org remote)" "$o"
+o=$(GIT_ALLOW_PROTOCOL=file COLLISION_CHECK_ROOTS="$SCRATCH/own-clones" COLLISION_CHECK_SKIP_REMOTE= \
+    "$SCRIPT" ENG-9999 2>&1); rc=$?
+[[ $rc -eq 3 ]] && ok "unreachable own-org remote -> exit 3 DEGRADED" || bad "expected exit 3, got $rc" "$o"
+check "names the own-org clone it could not reach" "remote-branch probe (could not reach: repo-own" "$o"
+o=$(GIT_ALLOW_PROTOCOL=file COLLISION_CHECK_ROOTS="$SCRATCH/tp-clones" COLLISION_CHECK_SKIP_REMOTE= \
+    COLLISION_CHECK_OWN_ORGS= COLLISION_CHECK_SKIP_PRS=1 "$SCRIPT" ENG-9999 2>&1); rc=$?
+[[ $rc -eq 3 ]] && ok "own orgs unset -> every remote is still probed" || bad "expected exit 3, got $rc" "$o"
+check "the third-party clone was probed" "remote-branch probe (could not reach: repo-x" "$o"
+
+echo
+echo "T28e: probe D skips a DECLARED-retired clone only when GitHub says it is gone"
+# git runs the https helper from GIT_EXEC_PATH, so a stub there stands in for
+# GitHub without touching the network, while the origin stays a real GitHub URL.
+mkdir -p "$SCRATCH/gone-exec" "$SCRATCH/gone-clones/repo-gone"
+cat > "$SCRATCH/gone-exec/git-remote-https" <<'STUB'
+#!/usr/bin/env bash
+case "$HTTPS_STUB" in
+  gone)  echo "remote: Repository not found." >&2; exit 128 ;;
+  reset) echo "fatal: unable to access remote: connection reset by peer" >&2; exit 128 ;;
+esac
+while IFS= read -r line; do
+  case "$line" in
+    capabilities) printf 'fetch\n\n' ;;
+    list)         printf '0000000000000000000000000000000000000000 refs/heads/me/eng-9999-revived\n\n' ;;
+    *)            exit 0 ;;
+  esac
+done
+STUB
+chmod +x "$SCRATCH/gone-exec/git-remote-https"
+git init -q -b main "$SCRATCH/gone-clones/repo-gone"
+git -C "$SCRATCH/gone-clones/repo-gone" remote add origin https://github.com/acme/repo-gone.git
+run_gone() { # run_gone <stub-mode> <retired-list>
+  HTTPS_STUB="$1" COLLISION_CHECK_RETIRED_REMOTES="$2" GIT_EXEC_PATH="$SCRATCH/gone-exec" \
+    COLLISION_CHECK_ROOTS="$SCRATCH/gone-clones" COLLISION_CHECK_SKIP_REMOTE= "$SCRIPT" ENG-9999 2>&1; }
+o=$(run_gone gone acme/other:acme/repo-gone); rc=$?
+[[ $rc -eq 0 ]] && ok "declared + not found -> exit 0 CLEAR" || bad "expected exit 0, got $rc" "$o"
+absent "no DEGRADED for a declared deleted repo" "DEGRADED" "$o"
+o=$(run_gone gone acme/other); rc=$?
+[[ $rc -eq 3 ]] && ok "undeclared + not found -> exit 3 DEGRADED" || bad "expected exit 3, got $rc" "$o"
+check "names the clone and the escape hatch" \
+  "could not reach: repo-gone; if a remote is retired, add its owner/name to COLLISION_CHECK_RETIRED_REMOTES" "$o"
+o=$(run_gone reset acme/repo-gone); rc=$?
+[[ $rc -eq 3 ]] && ok "declared + connection error -> exit 3 DEGRADED" || bad "expected exit 3, got $rc" "$o"
+o=$(run_gone up acme/repo-gone); rc=$?
+[[ $rc -eq 1 ]] && ok "declared + reachable with a matching branch -> exit 1" || bad "expected exit 1, got $rc" "$o"
+check "reports the branch" "remote branch 'me/eng-9999-revived' on repo-gone" "$o"
+
+echo
 # --- --repo scope for paired-PR (two-repo) tickets ----------------
 # One ticket, one gitBranchName, two repos: the second repo's worker sees the
 # FIRST repo's worktree and cannot tell its own sibling from a competitor.
@@ -1037,6 +1097,39 @@ o=$(COLLISION_CHECK_ROOTS="$SCRATCH/hx-clones" COLLISION_CHECK_SKIP_REMOTE= LINE
 [[ $rc -eq 0 ]] && ok "sha containing the token is not a hit -> exit 0" || bad "expected exit 0, got $rc" "$o"
 absent "main is not reported" "remote branch 'main'" "$o"
 rm -f "$SCRATCH/bin/git-remote-fixture"
+
+echo
+echo "T37: paired-PR second half -- the first half's startwork flip"
+echo "     (In Progress, assigned, no attachments) is self only for its own unit"
+mkdir -p "$SCRATCH/pp-clones"
+PAPI="$SCRATCH/pp-clones/repo-api"
+PWEB="$SCRATCH/pp-clones/repo-web"
+for c in "$PAPI" "$PWEB"; do
+  git init -q -b main "$c"
+  git -C "$c" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+done
+PAIRWT="$SCRATCH/repo-api.eng-6620"
+git -C "$PAPI" worktree add -q -b me/eng-6620-pair "$PAIRWT" main
+cat > "$SCRATCH/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+echo '{"data":{"issues":{"nodes":[{"identifier":"ENG-6620","state":{"name":"In Progress","type":"started"},"assignee":{"displayName":"A Person"},"attachments":{"nodes":[]}}]}}}'
+STUB
+chmod +x "$SCRATCH/bin/curl"
+pairrun() { COLLISION_CHECK_ROOTS="$SCRATCH/pp-clones" COLLISION_CHECK_SELF_DIR="$1" COLLISION_CHECK_SKIP_LINEAR='' \
+            LINEAR_API_KEY=stub LINEAR_DEV_TEAM_ID=team-fixture-id "$SCRIPT" ENG-6620 --repo repo-web 2>&1; }
+o=$(pairrun "$SCRATCH"); rc=$?
+[[ $rc -eq 1 ]] && ok "unidentified caller with --repo -> exit 1" || bad "expected exit 1, got $rc" "$o"
+check "says COLLISION" "COLLISION —" "$o"
+o=$(pairrun "$PAIRWT"); rc=$?
+[[ $rc -eq 0 ]] && ok "first-half SELF_DIR -> exit 0" || bad "expected exit 0, got $rc" "$o"
+check  "the verdict names it as self" "SELF —" "$o"
+check  "and clears"                   "CLEAR" "$o"
+absent "no collision"                 "COLLISION —" "$o"
+git -C "$PWEB" worktree add -q -b me/eng-6620-stranger "$SCRATCH/repo-web.eng-6620" main
+o=$(pairrun "$PAIRWT"); rc=$?
+[[ $rc -eq 1 ]] && ok "foreign worktree in the target clone -> exit 1" || bad "expected exit 1, got $rc" "$o"
+check "names the foreign worktree" "repo-web.eng-6620" "$o"
+rm -f "$SCRATCH/bin/curl"
 
 echo
 echo "collision-check: $pass passed, $fail failed"

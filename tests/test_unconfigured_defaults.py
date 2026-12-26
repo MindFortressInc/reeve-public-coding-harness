@@ -11,6 +11,9 @@ Each optional lane in the PRlaunch stack is opt-in:
                               codex-review.sh wrapper is installed; no model id
                               is ever defaulted.
 
+The Linear hooks follow the same rule: with no team id they make no request,
+exit 0, and say on stderr what they skipped.
+
 These tests run the real hooks in a sandbox HOME with every one of those knobs
 scrubbed from the environment, so an ambient export on the developer's machine
 cannot make the default path look configured.
@@ -196,6 +199,46 @@ class CodexLaneOffByDefaultTest(unittest.TestCase):
                         if pat.search(line):
                             hits.append("%s:%d" % (os.path.relpath(path, REPO_ROOT), i))
         self.assertEqual(hits, [], "model ids / defaulted model: %r" % hits)
+
+
+LINEAR_VARS = ("LINEAR_API_KEY", "LINEAR_KEY_FILE", "LINEAR_DEV_TEAM_ID",
+               "LINEAR_DEPLOYED_STATE_ID", "LINEAR_ADVANCE_FROM_STATE_IDS",
+               "LINEAR_BRANCH_PREFIX", "RECONCILE_DEPLOY_HEALTH")
+
+CURL_LOG_STUB = r"""#!/bin/bash
+printf '%s\n' "$*" >> "$CURL_STUB_LOG"
+"""
+
+
+class LinearHooksOffByDefaultTest(unittest.TestCase):
+    def setUp(self):
+        self.sbx = HookSandbox()
+        self.sbx.add_shim("curl", CURL_LOG_STUB)
+        self.log = os.path.join(self.sbx.dir, "curl-calls.log")
+
+    def tearDown(self):
+        self.sbx.close()
+
+    def _run(self, hook, stdin=None, args=()):
+        env = _clean_env(self.sbx, {"CURL_STUB_LOG": self.log})
+        for k in LINEAR_VARS:
+            env.pop(k, None)
+        return subprocess.run(["bash", os.path.join(REAL_HOOKS, hook), *args],
+                              input=stdin, capture_output=True, text=True, env=env)
+
+    def test_each_hook_exits_clean_names_its_skip_and_sends_nothing(self):
+        create = '{"tool_input":{"command":"git checkout -b me/dev-12-x"}}'
+        for hook, stdin, args, said in (
+            ("branch-name-gate.sh", create, (), "LINEAR_DEV_TEAM_ID unset"),
+            ("linear-startwork.sh", create, (), "LINEAR_DEV_TEAM_ID unset"),
+            ("reconcile-ticket.sh", None, ("dev-12",), "LINEAR_DEPLOYED_STATE_ID unset"),
+        ):
+            with self.subTest(hook=hook):
+                p = self._run(hook, stdin, args)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertNotIn("deny", p.stdout)
+                self.assertIn(said, p.stderr)
+        self.assertEqual(_lines(self.log), [], "an unconfigured hook made a request")
 
 
 if __name__ == "__main__":
