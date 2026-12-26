@@ -46,6 +46,7 @@ class CheckCarefulTest(unittest.TestCase):
             "pnpm rm -r lodash",
             "docker exec web rm -rf /app/cache",
             "kubectl exec pod -- rm -rf /data/cache",
+            "docker compose exec web rm -rf /app/tmp",
             "git ls-files -ci --exclude-standard | xargs git rm -r --cached",
             "find . -name '*.pyc' -exec rm {} \\; -print",
             "echo ${#arr} # rm -rf /srv",
@@ -63,6 +64,8 @@ class CheckCarefulTest(unittest.TestCase):
         # Each of these used to get no decision, so the delete ran.
         for cmd in (
             "rm -Rf /srv/project",
+            "npm exec -- rm -rf /srv/project",
+            'docker run --rm -v "$PWD":/w alpine rm -rf /w/src',
             "sudo rm -rf /srv/project",
             "/bin/rm -rf /srv/project",
             "for d in a b; do rm -rf /srv/$d; done",

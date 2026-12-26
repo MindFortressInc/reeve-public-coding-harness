@@ -32,10 +32,13 @@ FIND_EXEC = {'-exec', '-execdir', '-ok', '-okdir'}
 # a heredoc line that starts with one of these is read as a command, wherever the body goes
 LINE_CMDS = {'rm', 'sudo', 'doas', 'env', 'nohup', 'time', 'command', 'exec', 'xargs', 'find',
              'nice', 'timeout', 'for', 'if', 'while', 'until'}
-# rm in their arguments is text, or another tool's delete (git rm, aws s3 rm, pnpm rm), or
-# runs somewhere else (a remote host's rm, a container's)
-NOT_LOCAL_RM = {'git', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'man', 'aws', 'gsutil', 'gcloud', 'ssh',
-                'docker', 'podman', 'kubectl', 'npm', 'pnpm', 'yarn'}
+# rm in their arguments is text, or another tool's delete (git rm, aws s3 rm, a remote host's rm)
+NOT_LOCAL_RM = {'git', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'man', 'aws', 'gsutil', 'gcloud', 'ssh'}
+# ... and these subcommands: a running container's rm, a package manager's remove. Not
+# `docker run` (a bind mount is local) or `npm exec rm` (that is the host's rm).
+NOT_LOCAL_SUB = {'docker': {'exec'}, 'podman': {'exec'}, 'kubectl': {'exec'},
+                 'npm': {'rm', 'r', 'remove', 'uninstall', 'un'}, 'pnpm': {'rm', 'remove', 'uninstall', 'un'},
+                 'yarn': {'remove'}}
 
 
 def segments(s, q=None):
@@ -224,7 +227,9 @@ def rm_calls(cmd, direct=True):
         j = 0
         while j < len(toks) and (toks[j] in KEYWORDS or ASSIGN.match(toks[j])):
             j += 1
-        if j < len(toks) and os.path.basename(toks[j]) in NOT_LOCAL_RM:
+        head = os.path.basename(toks[j]) if j < len(toks) else ''
+        sub = toks[j + 1:j + 3] if head == 'docker' and toks[j + 1:j + 2] == ['compose'] else toks[j + 1:j + 2]
+        if head in NOT_LOCAL_RM or NOT_LOCAL_SUB.get(head, set()) & set(sub[-1:]):
             continue
         for k in range(j, len(toks)):
             name = os.path.basename(toks[k].lstrip('{').lstrip('='))   # zsh {rm -rf x}, =rm
