@@ -14,6 +14,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import HookSandbox, REPO_ROOT, make_worktree, set_remote  # noqa: E402
@@ -226,7 +227,7 @@ class Scan:
 
 
 class ScanCases:
-    SHELL = None
+    SHELL: Optional[str] = None
 
     @classmethod
     def setUpClass(cls):
@@ -380,7 +381,7 @@ class ShortlistGate(unittest.TestCase):
 
 class GhBlockCases:
     """Step 2's two per-ticket `gh` checks: only a positive answer lets the drain go on."""
-    SHELL = None
+    SHELL: Optional[str] = None
 
     @classmethod
     def setUpClass(cls):
