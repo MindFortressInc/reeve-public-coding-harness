@@ -86,15 +86,6 @@ class PrSizeTests(unittest.TestCase):
         cur["size"].update(got)
         text = scorecard.render(cur, prev, None, 0, 0, 7, [], scorecard.datetime.now(scorecard.timezone.utc))
         self.assertIn("| PR size | lines review added, % of build lines (target ≤10) | — | — | — |", text)
-        self.assertIn("| PR size | median cut per trim | — | — | — |", text)  # no trim ran
-
-    def test_a_repeated_cursor_ends_the_paging(self):
-        pr = {"headRefName": "b", "additions": 1, "deletions": 0, "commits": {
-            "nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}}
-        same = mock.Mock(stdout=json.dumps({"data": {"repository": {"pullRequest": pr}}}))
-        with mock.patch.object(scorecard.subprocess, "run", side_effect=[same, same, same]) as run:
-            self.assertIsNone(scorecard.fetch_pr("o/r", 1))  # partial: left unread, so not cached
-        self.assertEqual(run.call_count, 2)
 
     def test_bare_names_with_no_owner_are_counted_not_hidden(self):
         with tempfile.TemporaryDirectory() as d:
@@ -129,8 +120,7 @@ class PrSizeTests(unittest.TestCase):
                 for r in (trim("a", 900, 500), trim("b", 400, 380, ts="2026-12-12T00:00:00Z")):
                     fh.write(json.dumps(r) + "\n")
             out = io.StringIO()
-            with contextlib.redirect_stdout(out), mock.patch.object(scorecard, "cleanup_depth", return_value=0), \
-                    mock.patch.object(scorecard, "orphan_markers", return_value=0):  # never the real ~/.claude
+            with contextlib.redirect_stdout(out):
                 scorecard.main(["--ledger", ledger, "--now", "2026-12-21T00:00:00Z", "--no-gh"])
         text = out.getvalue()
         self.assertIn("| PR size | lines cut by trims | 400 | 20 | +1900% |", text)

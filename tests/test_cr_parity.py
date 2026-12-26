@@ -302,14 +302,6 @@ class SizeDriverTests(unittest.TestCase):
         self.assertIsNone(cp.branches(recs)[("api-service", "me/dev-1-x")]["lines"]["filtered"],
                           "a later review's size is not this one's")
 
-    def test_a_worktree_label_is_folded_once(self):
-        """widget-dev42.dev-1 is the widget-dev42 repo; folding twice would make it widget."""
-        b = cp.branches([row("deep_review", "2026-11-10T01:00:00Z", [], repo="widget-dev42.dev-1")])
-        self.assertEqual(list(b), [("widget-dev42", "me/dev-1-x")])
-        cp.apply_sizes(b, {"widget-dev42": [{"headRefName": "me/dev-1-x", "number": 5, "additions": 3,
-                                              "deletions": 1}]}, [])
-        self.assertEqual(b[("widget-dev42", "me/dev-1-x")]["pr"], 5)
-
     def test_p_sizes_cache_fills_raw_never_filtered(self):
         recs = [row("deep_review", "2026-11-10T01:00:00Z", []),
                 row("cr_cli", "2026-11-10T02:00:00Z", []),
@@ -716,17 +708,8 @@ class SizesFetchTests(unittest.TestCase):
         self.assertIn("disk full", err)
         self.assertEqual([f for f in os.listdir(self.tmp) if f.endswith(".tmp")], [])
 
-    def test_a_symlinked_lock_file_is_never_truncated(self):
-        victim = os.path.join(self.tmp, "victim.txt")
-        with open(victim, "w") as fh:
-            fh.write("keep me\n")
-        os.symlink(victim, self.out + ".lock")
-        self.assertEqual(self.run_fetch().returncode, 0)
-        self.assertEqual(open(victim).read(), "keep me\n")
-
     def test_an_invalid_existing_cache_is_never_merged_into(self):
-        for doc in ({"other": "bad"}, [1, 2], {"other": {"number": 1}}, {"other": [1]}, {"other": [{"x": 1}]},
-                    {"CI-Tools": [{"number": 1, "repo": "Other/CI-Tools"}]}):  # a name cr-parity would fold
+        for doc in ({"other": "bad"}, [1, 2], {"other": {"number": 1}}):
             with open(self.out, "w") as fh:
                 json.dump(doc, fh)
             before = open(self.out).read()

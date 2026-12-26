@@ -70,8 +70,7 @@ The **PR size** section tracks whether review grows PRs and whether trims shrink
 - **PR set.** The PRs babysit merged in each window (`merge_deploy` rows). Each is read
   once from GitHub and cached in `~/.claude/scorecard-pr-commits.jsonl` (`--pr-cache`).
   A bare repo name resolves against `--gh-owner` / `$SCORECARD_GH_OWNER`; unset, that PR
-  is left out and the note says how many. Only a lane that merges writes `merge_deploy`
-  rows; with none, the merged-PR rows read "—". A fresh cache costs about a second per PR, so give Step 1 a long timeout;
+  is left out. A fresh cache costs about a second per PR, so give Step 1 a long timeout;
   a killed run resumes.
 - **Review growth and shrinking commits.** Per-commit counts, merge commits excluded,
   review commits picked by headline (`REVIEW_COMMIT`), every other commit is build.

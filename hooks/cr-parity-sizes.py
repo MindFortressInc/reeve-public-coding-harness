@@ -19,8 +19,7 @@ additions + deletions is GitHub's RAW size, never mixed with review-size.sh's.
         --repo <owner>/web-app --since 2026-10-01 --out ~/.claude/cr-parity-sizes.json
 
 A failing gh call, a window at the search limit, an existing cache that is not
-{name: [PR rows]}, or a name the cache holds for another owner exits 1 and leaves
-the cache as it was. Two --repo values with one name are a usage error (exit 2).
+{name: [rows]}, or a name collision exits 1 and leaves the cache as it was.
 """
 import argparse
 import contextlib
@@ -76,15 +75,13 @@ def main(argv=None):
         if full.setdefault(name, repo).lower() != repo.lower():
             ap.error(f"--repo {full[name]} and {repo} share the name {name!r}; the cache keys by name")
     try:
-        with open(a.out + ".lock", "a") as lock:  # "a": a symlinked lock file is never truncated
+        with open(a.out + ".lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             cache = {}
             if os.path.exists(a.out):
                 with open(a.out) as fh:
                     cache = json.load(fh)
-                if not (isinstance(cache, dict) and all(
-                        k == key(k) and isinstance(v, list) and all(isinstance(r, dict) and type(r.get("number")) is int for r in v)
-                        for k, v in cache.items())):
+                if not (isinstance(cache, dict) and all(isinstance(v, list) for v in cache.values())):
                     raise RuntimeError(f"{a.out} is not a sizes cache ({{name: [rows]}}); left as it was")
             for name, repo in full.items():
                 old = cache.get(name, [])

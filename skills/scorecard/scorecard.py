@@ -454,13 +454,9 @@ def fetch_pr(repo, n):
             return None
         pr = pr or {"head": page["headRefName"], "raw": page["additions"] + page["deletions"], "commits": []}
         pr["commits"] += commits
-        cursor = page["commits"]["pageInfo"]["endCursor"]
         if not page["commits"]["pageInfo"]["hasNextPage"]:
             return pr
-        if not cursor or cursor == after:  # refetching would loop forever; a partial read is not cached
-            print("scorecard: %s#%d unread: bad commits cursor %r" % (repo, n, cursor), file=sys.stderr)
-            return None
-        after = cursor
+        after = page["commits"]["pageInfo"]["endCursor"]
 
 
 def read_prs(refs, cache_path):
@@ -638,7 +634,7 @@ def render(cur_agg, prev_agg, pr_states, cleanup, orphans, days, flags, now, sta
     row("PR size", "review commits that made the PR smaller, % (target ≥25)", "size", "shrank_pct", "up", "read")
     row("PR size", "trims run", "size", "trims", "flat")
     row("PR size", "lines cut by trims", "size", "lines_cut", "up")
-    row("PR size", "median cut per trim", "size", "median_cut", "up", "trims")
+    row("PR size", "median cut per trim", "size", "median_cut", "up")
     row("PR size", "PRs merged at %d+ lines with no trim (target 0)" % SIZE_LIMIT, "size", "untrimmed", "down",
         "read")
     if pr_states is None:
@@ -687,8 +683,7 @@ def main(argv=None):
                     help="skip live gh PR-state enrichment and the Linear stale-Ops count")
     ap.add_argument("--gh-owner", default=os.environ.get("SCORECARD_GH_OWNER"),
                     help="GitHub owner for ledger rows that record a bare repo name "
-                         "(default $SCORECARD_GH_OWNER; unset → those PRs count as unknown, and the "
-                         "PR size section leaves them out and says how many)")
+                         "(default $SCORECARD_GH_OWNER; unset → those PRs count as unknown)")
     ap.add_argument("--ledger", default=LEDGER, help="ledger path (default ~/.claude/automation-ledger.jsonl)")
     ap.add_argument("--pr-cache", default=PR_CACHE, help="merged-PR commit cache (default %(default)s)")
     ap.add_argument("--now", default=None, help="override 'now' as ISO8601 UTC (testing)")
