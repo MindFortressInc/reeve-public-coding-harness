@@ -1,0 +1,4 @@
+This repo declares no Python requirements on purpose (run-tests.sh: "Requires zero pip installs").
+A tool that checks for a matching virtualenv before running these tests can use the system python3.
+Only this file's presence counts, not its text, and only while the root has no requirements file,
+pyproject.toml, setup.py or the like.
