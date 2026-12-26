@@ -243,7 +243,8 @@ def rm_calls(cmd, direct=True):
                 end = next((x for x in range(k + 1, len(toks)) if toks[x] in (';', '+')), len(toks))
                 # xargs git rm / env X=1 aws s3 rm: that tool's rm (but not sudo -u git rm, or
                 # docker exec git rm: a container of that name)
-                if not any(toks[x] in NOT_LOCAL_RM and not toks[x - 1].startswith('-') and toks[x - 1] != 'exec'
+                if not any(toks[x] in NOT_LOCAL_RM and not toks[x - 1].startswith('-')
+                           and (toks[x - 1] != 'exec' or x == j + 1)   # the shell's own exec
                            and not FIND_EXEC & set(toks[x + 1:k]) for x in range(j + 1, k)):
                     marked = words(seg, True)
                     args = marked[k + 1:end] if len(marked) == len(toks) else toks[k + 1:end]

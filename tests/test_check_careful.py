@@ -47,6 +47,7 @@ class CheckCarefulTest(unittest.TestCase):
             "docker exec web rm -rf /app/node_modules",
             "docker exec web rm -f /app/server.pid",
             "docker compose exec web git rm -r --cached old",
+            "exec git rm -r --cached old",
             "docker compose rm -fsv web",
             "git ls-files -ci --exclude-standard | xargs git rm -r --cached",
             "find . -name '*.pyc' -exec rm {} \\; -print",
