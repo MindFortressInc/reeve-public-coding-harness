@@ -535,13 +535,11 @@ check "no seat put on cooldown" "0" "$(ls "$SCRATCH/seats"/*/.limited_until 2>/d
 echo "T24b: an --agent rate-limit EVENT earns 75; an object that only quotes the phrase does not"
 cat > "$SCRATCH/bin/coderabbit" <<'STUB24B'
 #!/usr/bin/env bash
-echo "$EVENT"
+printf '%s\n' "$EVENT"
 exit 1
 STUB24B
 chmod +x "$SCRATCH/bin/coderabbit"
-# <want> <event>: the CLI's own refusal, then the phrase beside a nested error,
-# inside a nested error, inside an error's details, at the end and at the start of
-# a longer message, and in a progress note.
+# <want> <event>: genuine refusals, then malformed events and quoted phrases.
 while read -r want event; do
   for path in seat fallback; do
     if [[ $path == seat ]]; then seats="$CR_SEATS_DIR"; else seats="$SCRATCH/empty"; fi
@@ -553,13 +551,19 @@ while read -r want event; do
 done <<'EVENTS'
 75 {"type":"error","errorType":"rate_limit","message":"Rate limit exceeded","recoverable":true,"details":{},"metadata":{"waitTime":"9 minutes"}}
 75 {"type":"error","message":"Rate limit exceeded. Try again in 15 minutes"}
+75 {"message":"Rate limit exceeded","details":{},"type":"error"}
+1 {"type":"error","message":"Rate limit exceeded"
 1 {"type":"finding","message":"Rate limit: never retried","meta":{"type":"error"}}
 1 {"type":"finding","meta":{"type":"error","message":"Rate limit exceeded"}}
 1 {"type":"error","message":"Review failed: bad diff","details":{"message":"Rate limit exceeded"}}
 1 {"type":"error","message":"Review failed: could not check the rate limit"}
 1 {"type":"error","message":"Rate limit check returns too early"}
+1 {"type":"error","message":"Review failed:\nRate limit exceeded"}
 1 {"type":"status","phase":"analyzing","status":"reviewing","message":"Rate limited, retrying in 5s"}
 EVENTS
+EVENT='{"type":"error","message":"Rate limit exceeded"}' \
+  CR_SEATS_DIR="$SCRATCH/empty" "$WRAP" --base main >/dev/null 2>&1; rc=$?
+check "JSON-looking plain stdout keeps the CLI's exit 1" "[1]" "[$rc]"
 
 echo "T25: the monthly spend cap exits 75 at once, without rotating seats"
 # Real shape: every seat fails "Failed to start review" with exit 1, and only an
