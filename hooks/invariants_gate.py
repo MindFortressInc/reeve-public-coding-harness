@@ -33,10 +33,11 @@ Ratchets: every tracked `test_*.py` whose name contains `ratchet` or
 PYTEST_ADDOPTS / PY_COLORS / FORCE_COLOR dropped (some suites refuse to start
 while a DB URL points at a production host) under a hard timeout
 (RATCHET_TIMEOUT, default 300s), with `-n 2` when pytest-xdist is importable.
-A real test failure ("N failed" or a FAILED line) blocks, and so does an exit 1
-with no parseable output (fail closed). pytest
-missing, setup errors with no failures, nothing executed (all skipped), or a
-timeout is recorded as NOT RUNNABLE / TIMED OUT -- CI on the PR is the backstop.
+A real test failure ("N failed" or a FAILED line) blocks, even one reported
+before a timeout, and so does an exit 1 with no parseable output (fail
+closed). pytest missing, setup errors with no failures, nothing executed (all
+skipped), or a timeout with no failure reported is recorded as NOT RUNNABLE /
+TIMED OUT -- CI on the PR is the backstop.
 Ratchets on the default branch but gone at HEAD are listed as REMOVED, and
 RATCHET_PYTHON / RATCHET_TIMEOUT overrides are written into the checklist.
 Output written to the checklist is redacted of URL credentials and key=value
@@ -69,7 +70,8 @@ CHECKLIST_HEADER = "## Review Invariants checklist"
 RATCHETS = "Ratchets"
 UNRESOLVED = "default branch not resolvable -- rules deleted by this diff are not checked"
 
-REF_RE = re.compile(r"(?<![\w/.-])((?:\.{1,2}/)*[\w.-]+(?:/[\w.-]+)*\.[A-Za-z0-9]+):(\d+)\b")
+# ( ) [ ] only after the first segment: Next.js routes match, "(a/b.py:1)" still reads a/b.py.
+REF_RE = re.compile(r"(?<![\w/.-])((?:\.{1,2}/)*[\w.-]+(?:/[\w.()\[\]-]+)*\.[A-Za-z0-9]+):(\d+)\b")
 # Tolerates list bullets, numbering, quotes and bold: `- `, `1. `, `> `, `**N/A because**`.
 NA_RE = re.compile(r"^\s*(?:[-*>]\s*|\d+[.)]\s*)*(?:\*\*|__)?N/A because(?:\*\*|__)?\s+(.+)$",
                    re.I | re.M)
@@ -172,16 +174,20 @@ def redact(text):
 
 def expected_invariants(top):
     """The working tree's invariants plus any the default branch still has, so a
-    diff cannot shrink its own checklist by deleting rules from CLAUDE.md."""
-    for name in ("CLAUDE.md", "AGENTS.md"):
-        found = []
-        for text in (read(os.path.join(top, name)), base_text(top, name)):
-            for inv in (headings(text, SECTION) or []) if text else []:
-                if inv not in found:
-                    found.append(inv)
-        if found:
-            return found, "`%s` § Review Invariants (%d, %s)" % (
-                name, len(found), "this branch + the default branch" if base_ref(top) else UNRESOLVED)
+    diff cannot shrink its own checklist by deleting or moving rules. Each
+    revision picks CLAUDE.md, then AGENTS.md, on its own."""
+    found, names = [], []
+    for get in (lambda n: read(os.path.join(top, n)), lambda n: base_text(top, n)):
+        for name in ("CLAUDE.md", "AGENTS.md"):
+            invs = headings(get(name) or "", SECTION)
+            if invs:
+                found += [i for i in dict.fromkeys(invs) if i not in found]
+                names += [] if name in names else [name]
+                break
+    if found:
+        return found, "%s § Review Invariants (%d, %s)" % (
+            " + ".join("`%s`" % n for n in names), len(found),
+            "this branch + the default branch" if base_ref(top) else UNRESOLVED)
     found, src = None, "built-in"
     for cand in (os.environ.get("COMMONLY_MISSED_SOURCE", ""), LENS_CACHE):
         if cand and "://" not in cand:
@@ -318,10 +324,14 @@ def run_ratchets(top):
     # output parseable.
     cmd = [py, "-m", "pytest", "-rfE", "--color=no", "-p", "no:cacheprovider",
            "--continue-on-collection-errors"]
-    xdist = subprocess.run([py, "-c", "import xdist"], cwd=top, env=env, capture_output=True)
+    try:
+        xdist = subprocess.run([py, "-c", "import xdist"], cwd=top, env=env, capture_output=True,
+                               timeout=60).returncode == 0
+    except subprocess.TimeoutExpired:
+        xdist = False
     # `-n` only exists when the plugin autoloads; with autoload disabled it is a
     # usage error that would turn every run into NOT RUNNABLE.
-    if xdist.returncode == 0 and not env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"):
+    if xdist and not env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"):
         # 2 workers: a shared or small sandbox must not be swamped. loadfile keeps
         # each file on one worker; some conftests refuse -n without it.
         cmd += ["-n", "2", "--dist", "loadfile"]
@@ -339,10 +349,12 @@ def run_ratchets(top):
             except OSError:
                 proc.kill()
             proc.wait(timeout=30)
-            return "TIMED OUT", "after %ds over %d files" % (timeout, len(files)), ""
+            rc = None
         log.seek(0)
         out = redact(log.read())
     summ = summary(out)
+    if rc is None and not failed(out, summ):  # a failure reported before the stall still blocks
+        return "TIMED OUT", "after %ds over %d files" % (timeout, len(files)), ""
     shown = "%d files, `%s -m pytest <ratchets>` with DB URLs blanked" % (len(files), os.path.basename(py))
     if rc != 0 and failed(out, summ):  # an interrupt after a failure exits 2, the failure still counts
         return "FAIL", "%s (%s)" % (summ or "FAILED tests reported", shown), out
