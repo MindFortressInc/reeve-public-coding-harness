@@ -104,7 +104,14 @@ def classify(files):
             matches = stems.get(stem(f["path"]), set()) - {"other"}
             out[f["path"]] = (max(matches, key=SEAMS.index) if matches
                               else seam_of(TEST_DIR.sub(r"\1", f["path"]), by_dir_only=True))
-    return out
+    # A path and the paths under it (a file that became a directory, or the reverse) ship in one
+    # child: neither patch applies without the other, and the path's pathspec matches them all.
+    lead = {}
+    for f in files:
+        parts = f["path"].split("/")
+        f["anchor"] = a = next(d for d in ("/".join(parts[:k]) for k in range(1, len(parts) + 1)) if d in out)
+        lead[a] = min(lead.get(a, out[f["path"]]), out[f["path"]], key=SEAMS.index)
+    return {f["path"]: lead[f["anchor"]] for f in files}
 
 
 def lines(f):
@@ -117,8 +124,9 @@ def chunk(files, seam, threshold):
         return [([seam], files)]
     out, cur = [], []
     # a test sorts right after its source, so the two land in one child; a 0-line file never opens a child
-    for f in sorted(files, key=lambda f: (os.path.dirname(f["path"]), stem(f["path"]), is_test(f["path"]), f["path"])):
-        if cur and lines(f) and sum(map(lines, cur)) + lines(f) > threshold:
+    for f in sorted(files, key=lambda f: (os.path.dirname(f["anchor"]), stem(f["anchor"]), is_test(f["anchor"]),
+                                         f["anchor"], f["path"])):
+        if cur and lines(f) and f["anchor"] != cur[-1]["anchor"] and sum(map(lines, cur)) + lines(f) > threshold:
             out.append(([seam], cur))
             cur = []
         cur.append(f)
@@ -194,6 +202,8 @@ def blocked(top, path, tracked):
         d = "/".join(parts[:k])
         full = os.path.join(top, d)
         if k == len(parts) or not os.path.isdir(full) or os.path.islink(full):
+            if os.path.isdir(full) and not os.path.islink(full):  # a directory <onto> makes a file
+                return bool(git(top, "--literal-pathspecs", "ls-files", "-z", "--others", "--", d).stdout)
             return os.path.lexists(full) and d not in tracked
     return False
 
