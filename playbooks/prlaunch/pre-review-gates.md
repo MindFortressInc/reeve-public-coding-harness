@@ -17,7 +17,7 @@ Run it from inside the repo. Scope is the files changed since the merge-base of 
 | Lane | What runs |
 | --- | --- |
 | Python | The repo's `scripts/lint_ratchet.py` when it tracks one, so local and CI run one command. Otherwise `ruff check` and `mypy` on the changed `.py` files, from the repo's `.venv/bin` or PATH, with the repo's own config. |
-| TypeScript | Per package (nearest `package.json`) that holds a changed, deleted or moved-away `.ts(x)`/`.js(x)` file, or a changed `tsconfig*.json`/`package.json` inside that package: `tsc --noEmit` when it has a `tsconfig.json`, `eslint` on the changed files, and `vitest run` on the package's `no-*.test.ts(x)` and `*guard*.test.ts(x)` files. Tools come from `node_modules/.bin` or PATH. |
+| TypeScript | Per package (nearest `package.json`) that holds a changed, deleted or moved-away `.ts(x)`/`.js(x)` file or `tsconfig*.json`/`package.json`: `tsc --noEmit` when it has a `tsconfig.json`, `eslint` on the changed files, and `vitest run` on the package's `no-*.test.ts(x)` and `*guard*.test.ts(x)` files. Tools come from `node_modules/.bin` or PATH. |
 | Ratchets | Every tracked `test_*ratchet*.py` / `test_*allowlist*.py`, through `invariants_gate.py`'s runner: one pytest call, DB URLs blanked, `-n 2 --dist loadfile` when the interpreter imports xdist and `PYTEST_DISABLE_PLUGIN_AUTOLOAD` is unset (one process otherwise), `RATCHET_TIMEOUT` (300 s) cap. |
 
 **Nothing to configure.** Every lane is optional: a repo with no Python, no `package.json` or no ratchet tests skips that lane, and a tool that is not installed reports `WARN <tool> not found -- not checked` by name instead of failing.

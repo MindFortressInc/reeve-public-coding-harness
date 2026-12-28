@@ -449,7 +449,8 @@ def check_eslint(top, pkg, base_tree, files):
 def check_vitest(top, pkg):
     name = "vitest guards (%s)" % (pkg or ".")
     prefix = (pkg + "/") if pkg else ""
-    guards = [f[len(prefix):] for f in git(top, "ls-files", "-z", "--", pkg or ".").split("\0")
+    guards = [f[len(prefix):] for f in git(top, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                                              "--", pkg or ".").split("\0")
               if f.startswith(prefix) and GUARD_RE.search(f) and package_of(top, f) == pkg]
     if not guards:
         return Result(name, "SKIP", "no no-*.test.ts(x) / *guard*.test.ts(x) in the package")
@@ -519,7 +520,7 @@ def main():
     py = [f for f in changed if f.endswith(PY_EXT)]
     lint = [f for f in changed if f.endswith(LINT_EXT)]
     # A project config change re-types the whole package even with no source edit.
-    ts_cfg = [f for f in changed if TS_CFG_RE.search(f)]
+    ts_cfg = [f for f in changed + deleted + list(RENAMES.values()) if TS_CFG_RE.search(f)]
     print("mechanical-pass: base %s, %d changed file(s) (%d .py, %d ts/js)"
           % (base[:8], len(changed), len(py), len(lint)))
     # A deleted source still needs its package checked (tsc for .ts, the guards

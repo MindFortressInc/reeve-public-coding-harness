@@ -765,6 +765,20 @@ class MechanicalPassTest(unittest.TestCase):
         self.assertRegex(out, r"tsc \(web\)\s+PASS")
         self.assertNotRegex(out, r"eslint \(web\)\s+(PASS|FAIL)")  # no source to lint
 
+    def test_deleting_an_extended_config_runs_tsc(self):
+        self.tools("eslint")
+        tsc = FAKE_TSC.replace("rc = 0\n", "rc = 0\nimport json\next = json.load(open('tsconfig.json')).get('extends')\n"
+                               "if ext and not os.path.isfile(ext):\n"
+                               "    print(\"error TS5083: Cannot read file '%s'.\" % ext); sys.exit(2)\n", 1)
+        self.sbx.add_shim("tsc", tsc)
+        base = self._ts_project({"web/tsconfig.base.json": "{}\n",
+                                 "web/tsconfig.json": '{"extends": "./tsconfig.base.json"}\n'})
+        os.unlink(os.path.join(self.repo, "web/tsconfig.base.json"))  # the only change
+        rc, out = self.run_pass(base=base)
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"tsc \(web\)\s+FAIL")
+        self.assertIn("TS5083", out)
+
     def test_unreadable_ruff_output_warns_and_the_rest_still_report(self):
         self.tools("mypy")
         self.sbx.add_shim("ruff", "#!/bin/bash\necho 'ruff 9.9 -- a new version is available'\necho '[]'\n")
@@ -836,6 +850,15 @@ class MechanicalPassTest(unittest.TestCase):
         rc, out = self.run_pass(base=base)
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, r"vitest guards \(web\)\s+PASS")
+
+    def test_an_untracked_guard_file_runs(self):
+        self.tools("tsc", "eslint", "vitest")
+        base = self._ts_project()
+        with open(os.path.join(self.repo, "web", "src", "no-x.test.ts"), "w") as fh:
+            fh.write("x\n")
+        rc, out = self.run_pass(base=base)
+        self.assertRegex(out, r"vitest guards \(web\)\s+PASS")
+        self.assertIn("vitest run src/no-x.test.ts", self.tool_log())
 
     # -- ratchets (via invariants_gate.py) ------------------------------------
     def test_failing_ratchet_fails_the_pass(self):
