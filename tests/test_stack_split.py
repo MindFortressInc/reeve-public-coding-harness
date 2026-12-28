@@ -166,6 +166,17 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(files_of(p), [["api/services/a/x.py", "api/services/a/y.py"],
                                        ["api/services/b/z.py"]])
 
+    def test_a_file_replaced_by_a_directory_stays_in_one_child(self):
+        git(self.r.d, "checkout", "-q", "main")
+        self.r.commit({"db": 300}, tag="old")
+        git(self.r.d, "push", "-q", "origin", "main")
+        git(self.r.d, "checkout", "-q", "feature")
+        git(self.r.d, "merge", "-q", "--ff-only", "origin/main")
+        git(self.r.d, "rm", "-q", "db")
+        self.r.commit({"db/schema.sql": 1500, "web/components/A.tsx": 1000})
+        p = self.r.plan("main")
+        self.assertEqual(files_of(p), [["db", "db/schema.sql"], ["web/components/A.tsx"]])
+
     def test_one_file_over_the_threshold_is_unsplittable(self):
         self.r.commit({"api/services/huge.py": 2600, "web/pnpm-lock.yaml": 100})  # a 0-line file opens no child
         p = self.r.plan("main")
@@ -338,6 +349,25 @@ class RestackTests(unittest.TestCase):
         self.assertIn("cache", res["detail"])
         with open(os.path.join(self.r.d, "cache/.env")) as fh:
             self.assertEqual(fh.read(), "SECRET 0\n")
+
+    def test_restacks_onto_a_file_that_replaced_a_tracked_directory(self):
+        wt = os.path.join(self.r.tmp, "mainline")
+        git(self.r.d, "worktree", "add", "-q", "--detach", wt, "origin/main")
+        write(wt, "cache/data.txt", 1)
+        git(wt, "add", "-A")
+        git(wt, "commit", "-q", "-m", "cache dir")
+        git(wt, "push", "-q", "origin", "HEAD:main")
+        git(self.r.d, "fetch", "-q", "origin")
+        git(self.r.d, "merge", "-q", "--no-edit", "origin/main")  # the child tracks cache/data.txt
+        git(wt, "rm", "-q", "-r", "cache")
+        write(wt, "cache", 1)
+        git(wt, "add", "-A")
+        git(wt, "commit", "-q", "-m", "cache becomes a file")
+        git(wt, "push", "-q", "origin", "HEAD:main")
+        squash_merge(self.r, "parent")
+        rc, res, err = self.restack()
+        self.assertEqual((rc, res["status"]), (0, "restacked"), err)
+        self.assertTrue(os.path.isfile(os.path.join(self.r.d, "cache")))
 
     def test_a_main_change_the_child_merged_and_main_reverted_stays_reverted(self):
         wt = os.path.join(self.r.tmp, "mainline")
