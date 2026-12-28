@@ -219,9 +219,9 @@ SH_ASSIGN = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=\"?\$\(.*?\bmktemp\b")
 
 def shell_leaks(src):
     leaks = []
-    code_only = "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
-    for i, line in enumerate(src.splitlines(), 1):
-        code = line.split("#", 1)[0] if not line.lstrip().startswith("#") else ""
+    codes = [ln.split("#", 1)[0] for ln in src.splitlines()]  # comments, inline ones too, are not code
+    code_only = "\n".join(codes)
+    for i, (line, code) in enumerate(zip(src.splitlines(), codes), 1):
         if PRAGMA in line or not SH_BARE.search(code):
             continue
         m = SH_ASSIGN.search(code)
@@ -354,6 +354,7 @@ class CheckerSelfTest(unittest.TestCase):
             self.assertEqual(len(shell_leaks(f'T=$(mktemp {spelling})\necho "$T"\n')), 1, spelling)
         self.assertEqual(len(shell_leaks('T=$(mktemp -d)\nrm -rf "$T/sub"\n')), 1)
         self.assertEqual(len(shell_leaks('T=$(mktemp -d)\n# rm -rf "$T"\n')), 1)
+        self.assertEqual(len(shell_leaks('T=$(mktemp -d)  # rm -rf "$T"\n')), 1)
         self.assertEqual(shell_leaks('T=$(mktemp "$D/x.XXXX")\n'), [])  # a file, not a dir
 
     def test_scope_covers_test_files_only(self):

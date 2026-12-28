@@ -98,15 +98,16 @@ def lsof_paths():
                               text=True, errors="replace", timeout=300)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    # Only a clean exit counts. Exit 1 means some process could not be read,
-    # a signal or crash means a truncated listing, and a listing without this
-    # very process is not a full one either: all of them fail closed. ($TMPDIR
-    # is 0700, so the processes that matter are this user's own, which lsof
-    # reads in full: lsof -w exits 0 for them.)
+    # Only a clean, complete listing counts: a nonzero exit, a signal or crash
+    # (truncated), a listing without this very process, or a file lsof could
+    # not read (a name like "cwd|rtd info error: ...", printed with exit 0) all
+    # fail closed. Other users' processes are skipped silently, still with exit
+    # 0; $TMPDIR is 0700, so the processes that matter are this user's own.
     lines = proc.stdout.splitlines()
-    if proc.returncode != 0 or f"p{os.getpid()}" not in lines:
+    names = [ln[1:] for ln in lines if ln.startswith("n")]
+    if proc.returncode != 0 or f"p{os.getpid()}" not in lines or any(" info error: " in x for x in names):
         return None
-    return [ln[1:] for ln in lines if ln.startswith("n")]
+    return names
 
 
 def chrome_starts():

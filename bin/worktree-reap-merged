@@ -25,7 +25,7 @@ It handles only the zero-judgment case, so it can run every few hours:
   then        delete the local branch.
 
 A check that fails or times out keeps the worktree and makes the run exit 1. If some
-repo's worktrees cannot be listed at all, nothing is removed. Needs git, gh and lsof.
+repo's worktrees cannot be listed at all, the run stops there. Needs git, gh and lsof.
 
 Usage: worktree-reap-merged [--apply] [--root DIR]...
 """
@@ -72,7 +72,7 @@ def worktrees(roots):
         try:
             listing = run("git", "worktree", "list", "--porcelain", "-z", cwd=d)
         except sp.SubprocessError as e:
-            sys.exit(f"ABORT, nothing removed: cannot list the worktrees of {d}: {e} {e.stderr}")
+            sys.exit(f"ABORT, nothing more removed: cannot list the worktrees of {d}: {e} {e.stderr}")
         for block in listing.strip("\0").split("\0\0"):
             w = dict(line.partition(" ")[::2] for line in block.split("\0"))
             if os.path.isdir(w["worktree"]):
@@ -188,9 +188,11 @@ def borrowed_paths(paths):
 def open_paths():
     """Every path any process has open, its cwd included. Raises unless the list is complete."""
     lines = run("lsof", "-nP", "-w", "-Fpn").split("\n")
-    if f"p{os.getpid()}" not in lines:
-        raise ValueError("lsof did not list this process")
-    return [ln[1:] for ln in lines if ln.startswith("n")]
+    names = [ln[1:] for ln in lines if ln.startswith("n")]
+    # A file lsof could not read is a name like "cwd|rtd info error: ...", and it still exits 0.
+    if f"p{os.getpid()}" not in lines or any(" info error: " in x for x in names):
+        raise ValueError("lsof did not list every process in full")
+    return names
 
 
 def still_needed(w, borrowed):
@@ -228,7 +230,8 @@ def main(dry, roots):
         return passed
 
     def remove(w):
-        why = still_needed(w, borrowed)
+        # Listed again for each: a worktree added or linked during an earlier removal counts too.
+        why = still_needed(w, borrowed_paths([x["path"] for x in worktrees(roots)]))
         if why:
             return why
         print(f"{'WOULD REMOVE' if dry else 'REMOVE'} {w['path']} [{w['branch']}]")
@@ -236,15 +239,19 @@ def main(dry, roots):
             # No --force: git checks for uncommitted changes once more and refuses.
             run("git", "worktree", "remove", w["path"], cwd=w["repo"], t=1800)
         stats["removed"] += 1
-        # A commit made during the removal is now only on the branch, so check before deleting it.
-        if not dry and run("git", "rev-parse", "refs/heads/" + w["branch"], cwd=w["repo"]) == w["head"]:
-            run("git", "branch", "-D", w["branch"], cwd=w["repo"])
+        ref, repo = "refs/heads/" + w["branch"], w["repo"]
+        if dry or f"branch {ref}" in run("git", "worktree", "list", "--porcelain", cwd=repo).splitlines():
+            return
+        # A commit made during the removal is only on the branch: delete it only if it is still at
+        # the checked head, in one step.
+        if not sp.run(["git", "update-ref", "-d", ref, w["head"]], cwd=repo, capture_output=True, timeout=300).returncode:
+            sp.run(["git", "config", "--remove-section", "branch." + w["branch"]], cwd=repo, capture_output=True,
+                   timeout=300)
             stats["branches"] += 1
 
     linked = [w for w in known if any(inside(w["path"], r) for r in roots)
               and os.path.isfile(w["path"] + "/.git")]
     finished = each(linked, not_finished)
-    borrowed = borrowed_paths([w["path"] for w in known]) if finished else []
     each(finished, remove)
     print(f"=== {time.strftime('%F %T')} {'dry-run ' if dry else ''}{dict(stats)} "
           f"kept={sum(kept.values())} {dict(kept.most_common())}")

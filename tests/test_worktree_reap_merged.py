@@ -150,6 +150,15 @@ class WorktreeReapMerged(unittest.TestCase):
         self.assertReaped(path, self.reap("--apply"))
         self.assertNotIn("feat", self.branches())
 
+    def test_branch_moved_just_before_its_deletion_is_kept(self):
+        path = self.merged()
+        late = self.git(self.main, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "late")
+        # Another process moves the branch right before the reaper deletes it.
+        self.shim("git", 'case " $* " in *" update-ref -d "*|*" branch -D "*) '
+                         '"$REAL" update-ref refs/heads/feat "$LATE";; esac\nexec "$REAL" "$@"')
+        self.assertReaped(path, self.run_script("--apply", LATE=late).stdout)
+        self.assertEqual(self.git(self.main, "rev-parse", "refs/heads/feat"), late)
+
     def test_squash_merged_branch_deleted_on_github_is_removed(self):
         path = self.merged()
         self.git(self.origin, "update-ref", "-d", "refs/heads/feat")  # as GitHub does after a squash merge
@@ -236,10 +245,22 @@ class WorktreeReapMerged(unittest.TestCase):
 
     def test_incomplete_process_list_removes_nothing(self):
         path = self.merged()
-        for name, body in (("failed", "exit 1"), ("missing us", "echo p1; echo n/")):
+        for name, body in (("failed", "exit 1"), ("missing us", "echo p1; echo n/"),
+                           ("one unread", "\"$REAL\" \"$@\"; echo p1; echo 'ncwd|rtd info error: Operation not permitted'")):
             with self.subTest(name):
                 self.shim("lsof", body)
                 self.assertKept(path, self.run_script("--apply").stdout)
+
+    def test_dependency_link_made_during_the_run_keeps_its_lender(self):
+        a, b = self.merged("a"), self.merged("b", number=2)
+        os.makedirs(os.path.join(a, "node_modules"))
+        os.makedirs(os.path.join(b, ".venv"))
+        # Links into both appear during the first removal; the second candidate must see its own.
+        self.shim("lsof", f'[ -L "{self.main}/.venv" ] || {{ ln -s "{a}/node_modules" "{self.main}/node_modules"; '
+                          f'ln -s "{b}/.venv" "{self.main}/.venv"; }}\nexec "$REAL" "$@"')
+        out = self.reap("--apply")
+        self.assertEqual(os.path.exists(a) + os.path.exists(b), 1, out)
+        self.assertIn(": lends its dependencies\n", out)
 
     def test_open_or_missing_pr_is_kept(self):
         opened = self.worktree("open")

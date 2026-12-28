@@ -164,9 +164,14 @@ class CliTests(Base):
         fake = os.path.join(self.root, "fake-lsof")  # killed mid-listing
         with open(fake, "w") as fh:
             fh.write("#!/bin/sh\necho p1\necho n/usr/lib/dyld\nkill -9 $$\n")
-        os.chmod(fake, 0o755)
+        unread = os.path.join(self.root, "unread-lsof")  # exit 0, but one process unread
+        with open(unread, "w") as fh:
+            fh.write("#!/bin/sh\necho p$PPID\necho n/usr/lib/dyld\necho p1\necho 'ncwd|rtd info error: Operation not permitted'\n")
+        for f in (fake, unread):
+            os.chmod(f, 0o755)
         for args, env, rc in ((["--apply"], {"TMP_REAPER_LSOF": "/nonexistent/lsof"}, 3),
                               (["--apply"], {"TMP_REAPER_LSOF": fake}, 3),
+                              (["--apply"], {"TMP_REAPER_LSOF": unread}, 3),
                               (["--apply", "--min-age-hours", "0"], {}, 2),
                               (["--apply", "--min-age-hours", "nan"], {}, 2)):
             with self.subTest(args=args, env=env):
