@@ -36,8 +36,8 @@
 # else clears it: no commit message or PR-body explanation counts.
 #
 # Rows go through ledger-append.sh, keyed by repo (prlaunch-gate.sh path
-# --repo) + branch; a row whose head is already in origin/HEAD is an earlier
-# PR's on a reused branch name and does not count (squash merges excepted).
+# --repo) + branch; a row whose head is already in the review base is an
+# earlier PR's on a reused branch name and does not count (squash merges excepted).
 # Sizes come from review-size.sh only, against $REVIEW_TARGET (a range:
 # <its base>...<rev>; else its default base). When it cannot measure, this says
 # so and never blocks: round and gate exit 0, trim exits 3 writing nothing.
@@ -85,7 +85,11 @@ if not (repo and branch and head):
     die(f"cannot resolve repo, branch and HEAD in {wd}", 3)
 
 
+BASE = ""  # the review base's commit, set by every size() that measures
+
+
 def size(rev):
+    global BASE
     t = os.environ.get("REVIEW_TARGET", "")
     rng = [re.split(r"\.\.\.?", t)[0] + "..." + rev] if ".." in t else ["--head", rev, *([t] if t else [])]
     rc, out, err = run("bash", f"{HOOKS}/review-size.sh", "-C", wd, "--json", *rng)
@@ -93,17 +97,15 @@ def size(rev):
         print(f"trim-check: cannot measure {rev[:12]} ({err or 'review-size.sh failed'})", file=sys.stderr)
         return None
     j = json.loads(out)
+    BASE = re.split(r"\.\.\.?", j["range"])[0]
     return {"raw": j["raw"], "filtered": j["filtered"],
             "tests": sum(f["lines"] for f in j["files"] if not f["excluded"] and TESTS.search(f["path"]))}
 
 
-MAIN = run("git", "-C", wd, "rev-parse", "--verify", "-q", "origin/HEAD")[1]
-
-
 def merged(h):
-    """A row at a head already in the default branch is an earlier PR's on a reused branch name."""
-    return bool(MAIN) and type(h) is str and h.isalnum() \
-        and run("git", "-C", wd, "merge-base", "--is-ancestor", h, MAIN)[0] == 0
+    """A row at a head already in the review base is an earlier PR's on a reused branch name."""
+    return bool(BASE) and type(h) is str and h.isalnum() \
+        and run("git", "-C", wd, "merge-base", "--is-ancestor", h, BASE)[0] == 0
 
 
 def rows():
@@ -161,7 +163,7 @@ if cmd == "round":
     print("trim-check: " + (DUE.format(reason) if reason else "no trim due"))
     sys.exit(10 if reason else 0)
 elif cmd == "trim":
-    n, skipped, rs, b, a = args.n, args.skipped, rows(), size(args.before), size("HEAD")
+    n, skipped, b, a, rs = args.n, args.skipped, size(args.before), size("HEAD"), rows()
     if not (a and b):
         die("cannot measure, so no trim row was written", 3)
     if skipped and n == 2 and a["filtered"] >= LIMIT:
@@ -198,6 +200,7 @@ elif cmd == "gate":
         die(f"deep_review refused -- {now['filtered']} filtered lines and no trim recorded. Run PRlaunch 0.7, then "
             "`trim-check.sh trim 1 --before <pre-trim head>` (a mechanical diff: `trim 1 --skipped \"<reason>\"`).", 10)
 else:
+    size("HEAD")  # sets BASE for rows()
     trims = [r for r in rows() if r["event"] == "trim"]
     if trims:
         print(json.dumps(trims[-1]))

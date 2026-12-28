@@ -65,6 +65,17 @@ class TrimCheckTest(unittest.TestCase):
         self.r.commit({"app/b.py": 400})
         self.assertIn("400 filtered lines and no trim recorded", self.record("deep_review")[1])
         self.assertEqual(self.tc("last")[1], "", "nor is its trim this PR's")
+        git(self.r.d, "remote", "set-head", "origin", "-d")
+        self.assertEqual(self.tc("last")[1], "", "with no origin/HEAD either")
+
+    def test_a_branch_at_main_that_targets_a_release_branch_keeps_its_own_trim(self):
+        git(self.r.d, "push", "-q", "origin", "HEAD:release")
+        self.r.commit({"app/a.py": 400})
+        git(self.r.d, "push", "-q", "origin", "HEAD:main")
+        git(self.r.d, "fetch", "-q")
+        self.assertEqual(self.tc("trim", "1", "--skipped", "generated", REVIEW_TARGET="release")[0], 0)
+        rc, out = self.record("deep_review", REVIEW_TARGET="release")
+        self.assertEqual(rc, 0, out)
 
     def test_growth_past_the_limit_stops_patching_until_a_second_trim(self):
         self.r.commit({"app/a.py": 1000})
