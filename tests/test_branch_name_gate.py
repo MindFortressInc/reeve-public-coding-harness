@@ -282,7 +282,7 @@ class BranchNameGateTest(unittest.TestCase):
 
     def test_the_creates_own_repo_is_checked(self):
         # `git -C` / `cd` before the create decide the repo, not the session cwd,
-        # the first -C on the line, or a cd that comes after the create.
+        # the first -C on the line, a cd that comes after the create, or a subshell's cd.
         self.sbx = HookSandbox()
         dirty = self._repo(diverge=True)
         clean = os.path.join(self.sbx.dir, "clean")
@@ -293,6 +293,11 @@ class BranchNameGateTest(unittest.TestCase):
             ("cd %s && git checkout -b me/eng-2242-x" % dirty, "deny"),
             ("git -C %s fetch && git -C %s checkout -b me/eng-2242-x" % (dirty, clean), None),
             ("git checkout -b me/eng-2242-x && cd %s" % dirty, None),
+            # every -C applies in order; a subshell's cd stays in the subshell
+            ("git -C %s -C . checkout -b me/eng-2242-x main" % dirty, "deny"),
+            ("(cd %s && git status) && git checkout -b me/eng-2242-x main" % dirty, None),
+            ("cd %s && (cd %s) && git checkout -b me/eng-2242-x main" % (dirty, clean), "deny"),
+            ("(cd %s && git checkout -b me/eng-2242-x main)" % dirty, "deny"),
         )
         for cmd, want in cases:
             with self.subTest(cmd=cmd):
