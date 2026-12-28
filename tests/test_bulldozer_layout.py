@@ -86,6 +86,7 @@ class BulldozerLayout(unittest.TestCase):
         report = _section(self.text, "## Step 3", "</process>")
         self.assertIn("With freshen off, `S` counts only review-held 1-offs", report)
         self.assertIn("`<F>/<quota>` reads `off`", report)
+        self.assertIn("while `review_unreadable.txt` is not empty, every pass is stale, so `S` counts every eligible 1-off", report)
         step1 = _section(self.text, "## Step 1 ", "## Step 1b")
         self.assertIn("`FRESHEN=on` or `FRESHEN=off`", step1)
         self.assertIn("append any it returned to the end of `shortlist`", step1)
@@ -95,6 +96,12 @@ class BulldozerLayout(unittest.TestCase):
     def test_a_close_that_keeps_failing_cannot_wedge_the_heartbeat(self):
         step = _section(self.text, "## Step 1b", "## Step 2")
         self.assertIn("on the third failure drop it from `pending_close`", step)
+
+    def test_a_new_freshen_record_keeps_the_keys_the_old_one_settled(self):
+        # An undated objection is lifted only by its key, so dropping the key holds the ticket again.
+        step = _section(self.text, "## Step 1b", "## Step 2")
+        self.assertIn("with every key the record it replaces already lists there", step)
+        self.assertIn("a `failed` record keeps the old list too", step)
 
     def test_ledger_rows_carry_the_skill_the_count_selects_on(self):
         step2 = _section(self.text, "## Step 2", "## Step 3")

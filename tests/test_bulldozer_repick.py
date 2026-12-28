@@ -34,7 +34,8 @@ if a[:2] == ["search", "prs"]:
         if fx["pr_scan"] is None:
             sys.exit(1)
         fields = a[a.index("--json") + 1].split(",")
-        print(json.dumps([{f: pr[f] for f in fields} for pr in fx["pr_scan"]]))
+        prs = [{f: pr[f] for f in fields} for pr in fx["pr_scan"]]
+        print(json.dumps(prs[:int(a[a.index("--limit") + 1])]))
         sys.exit(0)
     assert a[2].startswith("EX-"), a
     assert a[a.index("--match") + 1] == "title,body", a
@@ -233,6 +234,8 @@ class ScanCases:
     def setUpClass(cls):
         if not shutil.which(cls.SHELL):
             raise unittest.SkipTest("%s not installed" % cls.SHELL)
+        if not shutil.which("jq"):
+            raise unittest.SkipTest("jq not installed")
         cls.scan = Scan(cls.SHELL)
         cls.addClassCleanup(cls.scan.close)
         cls.out = cls.scan.out
@@ -254,6 +257,7 @@ class ZshScan(ScanCases, unittest.TestCase):
     SHELL = "zsh"
 
 
+@unittest.skipUnless(shutil.which("jq"), "jq not installed")
 class PrScanOutcome(unittest.TestCase):
     """A failed scan, no owners, and a scan that found nothing are different facts."""
 
@@ -283,6 +287,16 @@ class PrScanOutcome(unittest.TestCase):
                                             "REPICK": REPICK | {"EX-121"}})
                 self.assertEqual(scan.proc.stderr, "")
 
+    def test_pr_scan_that_fills_its_limit_fails_loudly(self):
+        # GitHub search stops at 1000, newest first, so a full page may be missing old PRs.
+        many = OPEN_PRS + [{"title": "chore: filler %d" % i, "body": ""} for i in range(1000)]
+        for shell in filter(shutil.which, ("bash", "zsh")):
+            with self.subTest(shell=shell):
+                scan = self.run_scan(shell, pr_scan=many)
+                self.assertIn("WARN: PR scan hit its 1000-PR limit", scan.proc.stderr)
+                self.assertEqual((scan.out["RETRY"], scan.out["REPICK"]), (set(), set()))
+                self.assertTrue({"EX-122", "EX-300"} <= scan.out["DEDUP"])
+
     def test_successful_empty_pr_scan_runs_the_per_ticket_checks(self):
         for shell in filter(shutil.which, ("bash", "zsh")):
             with self.subTest(shell=shell):
@@ -301,8 +315,8 @@ class SkillRules(unittest.TestCase):
         self.assertIn('actioned[<id>]="stacked:<refs>"', text)
 
 
-def _jq_accepts(gate, doc):
-    return subprocess.run(["jq", "-e", gate], input=json.dumps(doc), capture_output=True,
+def _jq_accepts(gate, doc, args=()):
+    return subprocess.run(["jq", "-e", *args, gate], input=json.dumps(doc), capture_output=True,
                           text=True, timeout=30).returncode == 0
 
 
@@ -316,10 +330,12 @@ class ResultGate(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         with open(SKILL) as fh:
-            cls.gate = re.search(r"required keys: `jq -e '([^']+)'`", fh.read()).group(1)
+            cls.gate = re.search(r"""required keys, .*?`jq -e --arg id "\$T" --arg repo "\$T_REPO" '([^']+)'`""",
+                                 fh.read()).group(1)
 
     def _accepts(self, **fields):
-        return _jq_accepts(self.gate, dict({"status": "resolved", "ticket": "EX-1", "evidence": self.EVIDENCE}, **fields))
+        return _jq_accepts(self.gate, dict({"status": "resolved", "ticket": "EX-1", "evidence": self.EVIDENCE}, **fields),
+                           ("--arg", "id", "EX-1", "--arg", "repo", "repo-a"))
 
     def test_stacked_on_is_tied_to_a_stacked_reason_both_ways(self):
         self.assertTrue(self._accepts(reason="Stacked on a#1", stacked_on=["a#1", "b.c-d_e#22"]))
@@ -335,17 +351,21 @@ class ResultGate(unittest.TestCase):
     def test_status_ticket_and_reason_follow_the_contract(self):
         for status in ("merged", "SHIPPED", "", None, 1):
             self.assertFalse(self._accepts(status=status, reason="x"), status)
-        for ticket in ("1", "ex-1", "EX-", "", None, 1):
+        # Only the ticket it was spawned for.
+        for ticket in ("EX-2", "1", "ex-1", "EX-", "", None, 1):
             self.assertFalse(self._accepts(reason="x", ticket=ticket), ticket)
         for status in ("resolved", "failed"):
             for reason in (None, "", "  ", 1):
                 self.assertFalse(self._accepts(status=status, reason=reason), (status, reason))
         self.assertTrue(self._accepts(status="failed", reason="Stacked on nothing", evidence={}))
+        for proof in ("", " ", None, 1):
+            self.assertFalse(self._accepts(reason="Already fixed", evidence={"still_outstands_proof": proof}), proof)
 
     def test_shipped_needs_repo_pr_branch_and_evidence(self):
         self.assertTrue(self._accepts(**self.SHIPPED))
-        for field, bad in (("repo", (None, "", "owner/repo", "a b")), ("pr", (None, 0, 1.5, "1", True)),
-                           ("branch", (None, "", " ")), ("evidence", ({}, {"verify_cmd": "x"}))):
+        for field, bad in (("repo", (None, "", "owner/repo", "a b", "repo-b")), ("pr", (None, 0, 1.5, "1", True)),
+                           ("branch", (None, "", " ")), ("evidence", ({}, {"verify_cmd": "x"}, {"verify_cmd": "", "verify_result": "y"},
+                                                  {"verify_cmd": "x", "verify_result": " "}))):
             for value in bad:
                 self.assertFalse(self._accepts(**dict(self.SHIPPED, **{field: value})), (field, value))
 
