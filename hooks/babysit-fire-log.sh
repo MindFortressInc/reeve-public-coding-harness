@@ -246,8 +246,10 @@ case "${1:-}" in
     esac
     ;;
   preflight)
-    # The host Claude Code itself talks to: a gateway when one is set.
-    url="${ANTHROPIC_BASE_URL:-https://api.anthropic.com/}"
+    # The host Claude Code itself talks to: a gateway when one is set, and a
+    # settings.json `env` value wins over a shell export there.
+    url="$(jq -r '.env.ANTHROPIC_BASE_URL // empty' "$HOME/.claude/settings.json" 2>/dev/null)" || url=""
+    url="${url:-${ANTHROPIC_BASE_URL:-https://api.anthropic.com/}}"
     gap="${BABYSIT_PREFLIGHT_GAP_S:-3}"
     # `|| crc=$?` keeps `set -e` from killing the hook on curl's non-zero
     # exit, which is the very signal being read.

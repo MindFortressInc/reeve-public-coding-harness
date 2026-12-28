@@ -559,16 +559,28 @@ class PreflightTest(unittest.TestCase):
     def test_probes_the_gateway_claude_code_uses(self):
         """With ANTHROPIC_BASE_URL set, probing the public host instead would
         skip every sweep on a network that only reaches the gateway."""
-        with open(self.seq, "w") as fh:
-            fh.write("0 0.010000\n")
-        env = self.sbx.env({"CURL_SEQ": self.seq, "BABYSIT_PREFLIGHT_GAP_S": "0",
-                            "ANTHROPIC_BASE_URL": "https://gateway.example.invalid/"},
-                           shim_path=True)
-        r = subprocess.run(["bash", FIRE_LOG_HOOK, "preflight"],
-                           capture_output=True, text=True, env=env, timeout=30)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        with open(self.seq + ".args") as fh:
-            self.assertIn("https://gateway.example.invalid/", fh.read().split())
+        shell, settings = "https://shell.example.invalid/", "https://settings.example.invalid/"
+        # Claude Code applies a settings.json `env` value over a shell export.
+        for exported, body, probed in (
+                (shell, None, shell),
+                (None, '{"env": {"ANTHROPIC_BASE_URL": "%s"}}' % settings, settings),
+                (shell, '{"env": {"ANTHROPIC_BASE_URL": "%s"}}' % settings, settings),
+                (shell, "not json", shell)):
+            with open(self.seq, "w") as fh:
+                fh.write("0 0.010000\n")
+            if body:
+                with open(os.path.join(self.sbx.claude, "settings.json"), "w") as fh:
+                    fh.write(body)
+            env = self.sbx.env({"CURL_SEQ": self.seq, "BABYSIT_PREFLIGHT_GAP_S": "0"},
+                               shim_path=True)
+            env.pop("ANTHROPIC_BASE_URL", None)
+            if exported:
+                env["ANTHROPIC_BASE_URL"] = exported
+            r = subprocess.run(["bash", FIRE_LOG_HOOK, "preflight"],
+                               capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(self.seq + ".args") as fh:
+                self.assertIn(probed, fh.read().split())
 
     def test_offline_only_when_two_probes_never_connect(self):
         for rc in ("6", "7", "28"):
