@@ -151,17 +151,18 @@ repo_dir=$(jq -r '.cwd // ""' <<<"$input" 2>/dev/null)
 prefix=${scan%%"$create_seg"*}
 # An earlier checkout/switch/reset moves HEAD before the create runs.
 grep -qE '(checkout|switch|reset)( |$)' <<<"$prefix" && start_unknown=1
-while read -r d; do
-  [ -n "$d" ] && repo_dir=$(resolve_dir "$d" "$repo_dir")
-done < <(grep -oE '(^|[;&|(] *)cd +[^ ;&|)]+' <<<"$prefix" | awk '{print $NF}')
+# A closed `( … )` or `$( … )` ran in a subshell: its `cd` never reaches the create.
+prefix=$(sed -E -e ':a' -e 's/\([^()]*\)//' -e 'ta' <<<"$prefix")
 # The create's own git invocation: text after the last `git ` with no command
 # separator in between (`git -C X worktree add`, `git -C X checkout -b`).
 # (Last command of the prefix, then after its FIRST `git ` -- a longest match
 # on `*git ` would eat a `-C .../legit` path.)
 inv=${prefix##*[;&|$'\n']}
 case "$inv" in *git\ *) inv=${inv#*git } ;; *) inv= ;; esac
-c_dir=$(grep -oE '(^| )-C +[^ ]+' <<<" $inv" | tail -1 | awk '{print $NF}')
-[ -n "$c_dir" ] && repo_dir=$(resolve_dir "$c_dir" "$repo_dir")
+while read -r d; do
+  [ -n "$d" ] && repo_dir=$(resolve_dir "$d" "$repo_dir")
+done < <(grep -oE '(^|[;&|(] *)cd +[^ ;&|)]+' <<<"$prefix" | awk '{print $NF}'
+         grep -oE '(^| )-C +[^ ]+' <<<" $inv" | awk '{print $NF}')
 if [ -z "$start_unknown" ] && [ -d "$repo_dir" ] && command -v git >/dev/null 2>&1; then
   g() { git -C "$repo_dir" "$@" 2>/dev/null; }
   # `main`, `@`, implicit HEAD all resolve to refs/heads/<b>; a SHA, `main~0`
