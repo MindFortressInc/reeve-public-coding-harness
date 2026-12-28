@@ -66,6 +66,7 @@ fi
 # A detached grandchild that inherits stdout and outlives pytest.
 [[ -z "${FAKE_DAEMON:-}" ]] || python3 -c 'import subprocess; subprocess.Popen(["sleep", "30"], start_new_session=True)'
 printf '%s\\n' "${FAKE_SUMMARY-3 passed in 0.10s}"
+[[ -z "${FAKE_STALL:-}" ]] || sleep "$FAKE_STALL"
 [[ -z "${FAKE_TRAILER:-}" ]] || printf '%s\\n' "$FAKE_TRAILER" >&2
 exit "${FAKE_PYTEST_RC:-0}"
 """
@@ -169,6 +170,16 @@ class InvariantsGateTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         text = self.read_answers()
         for title in ("1. Tenancy scoping", "2. Fail closed", "3. Brand new rule"):
+            self.assertIn("### " + title, text)
+        # Moving the rules to AGENTS.md: each revision picks its own file.
+        commit_files(self.repo, env, {
+            "CLAUDE.md": "# moved\n",
+            "AGENTS.md": "## Review Invariants\n\n### 4. Agents rule\n",
+        })
+        rc, out = self.run_gate("template", "-o", self.answers, "--force")
+        self.assertEqual(rc, 0, out)
+        text = self.read_answers()
+        for title in ("1. Tenancy scoping", "2. Fail closed", "4. Agents rule"):
             self.assertIn("### " + title, text)
 
     def test_template_refuses_to_clobber_answers(self):
@@ -313,6 +324,11 @@ class InvariantsGateTest(unittest.TestCase):
                                 env={"FAKE_SLEEP": "20", "RATCHET_TIMEOUT": "1"})
         self.assertEqual(rc, 0, out)
         self.assertIn("TIMED OUT", self.read_answers())
+        # A failure reported before pytest stalls on shutdown still blocks.
+        rc, out = self.run_gate("check", self.answers, env={
+            "FAKE_STALL": "20", "RATCHET_TIMEOUT": "1", "FAKE_SUMMARY": "1 failed, 2 passed in 0.2s"})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 failed", out)
 
     def test_setup_errors_without_failures_are_not_runnable(self):
         # Fixture/DB setup errors are the environment, not a ratchet verdict.
@@ -399,6 +415,19 @@ class InvariantsGateTest(unittest.TestCase):
         rc, out = self.run_gate("check", self.answers)
         self.assertEqual(rc, 1)
         self.assertIn("proof.txt", out)
+
+    def test_evidence_under_nextjs_route_segments_is_checked(self):
+        # Route groups `(app)` and dynamic segments `[id]` are real paths.
+        commit_files(self.repo, self.sbx.env(), {"src/app/(app)/x.tsx": "export default 1\n",
+                                                 "src/app/[id]/page.tsx": "export default 1\n"})
+        for ref, rc_want in (("src/app/(app)/x.tsx:1", 0), ("src/app/[id]/page.tsx:1", 0),
+                             ("(src/app/(app)/x.tsx:1)", 0), ("[x](src/app/[id]/page.tsx:1)", 0),
+                             ("src/app/(app)/x.tsx:2", 1), ("src/app/[id]/nope.tsx:1", 1)):
+            self.write_answers(GOOD_ANSWERS.replace("api/query.py:2", ref))
+            rc, out = self.run_gate("check", self.answers)
+            self.assertEqual(rc, rc_want, ref + "\n" + out)
+            if rc_want:
+                self.assertIn(ref.split(":")[0], out)
 
     def test_evidence_under_dot_git_is_refused(self):
         self.write_answers(GOOD_ANSWERS.replace("api/query.py:2", ".git/hooks/pre-commit.sample:5"))
