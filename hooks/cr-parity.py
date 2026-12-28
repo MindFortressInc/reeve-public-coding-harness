@@ -36,9 +36,10 @@ lines on one basis, never mixed: `raw` is GitHub additions+deletions from the
 optional --sizes cache (hooks/cr-parity-sizes.py fills it; this script stays
 offline), `filtered` the lines_filtered prlaunch-gate.sh stamps on the first
 deep_review row. No size is `unknown`. The driver is the gate rows' `driver`,
-else the PRlaunch unit row joined through the cache's PR number. A branch name
-a later PR reused after a stamp is left out of both tables: gate rows carry no
-PR number to split the stamps.
+else the PRlaunch unit row joined through the cache's PR number. A branch whose
+stamps another same-named PR may own (a later one, or an earlier one not
+provably closed by t0) is left out of both tables: gate rows carry no PR
+number to split the stamps.
 
     hooks/cr-parity.py                       # weekly trend + repo x class table
     hooks/cr-parity.py --since 2026-09-01 --json
@@ -321,12 +322,17 @@ def pick_pr(prs, t0):
     return min(after, key=lambda x: x[0])[1] if after else max(created, key=lambda x: x[0])[1]
 
 
-def _mixed(prs, p, last):
-    """A later PR reused the name and a stamp after p opened, while p was not
-    provably open, may be the later PR's: keep the branch out of per-PR tables."""
+def _mixed(prs, p, t0, last):
+    """Stamps that may be another PR's keep the branch out of per-PR tables: a
+    later PR reused the name and a stamp came after p opened while p was not
+    provably open, or every stamp predates p and an earlier PR may still have
+    been open at t0."""
     opened = parse_ts({"ts": p.get("createdAt")})
-    if opened is None or last is None or last <= opened or _closed_after(p, last):
+    if opened is None or last is None or (last > opened and _closed_after(p, last)):
         return False
+    if last <= opened:
+        return any((parse_ts({"ts": q.get("createdAt")}) or opened) < opened
+                   and (_closed_after(q, t0) or not isinstance(q.get("closedAt"), str)) for q in prs)
     return any((parse_ts({"ts": q.get("createdAt")}) or opened) > opened for q in prs)
 
 
@@ -344,7 +350,7 @@ def apply_sizes(b, cache, records):
         prs = by_branch.get((repo_key(repo), branch))
         p = pick_pr(prs, v.get("t0"))
         if p:
-            v["mixed"] = _mixed(prs, p, v.get("last"))
+            v["mixed"] = _mixed(prs, p, v.get("t0"), v.get("last"))
             v["pr"] = _pr_num(p.get("number"))
             a, d = p.get("additions"), p.get("deletions")
             if isinstance(a, int) and isinstance(d, int):

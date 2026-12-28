@@ -338,7 +338,7 @@ class SizeDriverTests(unittest.TestCase):
     def test_p9_a_later_prs_stamps_never_land_in_the_picked_prs_size_or_driver(self):
         cache = {"api-service": [
             {"headRefName": "feat", "number": 5, "additions": 100, "deletions": 0,
-             "createdAt": "2026-11-10T03:00:00Z"},
+             "createdAt": "2026-11-10T03:00:00Z", "closedAt": "2026-11-15T00:00:00Z"},
             {"headRefName": "feat", "number": 30, "additions": 5000, "deletions": 0,
              "createdAt": "2026-11-20T03:00:00Z"}]}
         pr5 = [row("deep_review", "2026-11-10T01:00:00Z", [], branch="feat", driver="execute"),
@@ -357,7 +357,7 @@ class SizeDriverTests(unittest.TestCase):
                          "no stamp after PR 5 opened: nothing to split, PR 5 keeps its row")
         b = cp.apply_sizes(cp.branches(pr30), cache, [])
         self.assertEqual(b[("api-service", "feat")]["pr"], 30)
-        self.assertEqual(len(cp.driver_table(b, eras)), 1, "the newest PR has no later PR to leak from")
+        self.assertEqual(len(cp.driver_table(b, eras)), 1, "PR 5 closed before it: nothing to leak in")
 
     def test_p9b_a_pr_open_at_the_first_stamp_owns_it(self):
         """PR 5 opened with no stamp the ledger kept; its first review lands while it is open, before PR 30
@@ -374,11 +374,12 @@ class SizeDriverTests(unittest.TestCase):
         legacy = {"api-service": [{k: x for k, x in p.items() if k != "closedAt"}
                                      for p in cache["api-service"]]}
         v = cp.apply_sizes(cp.branches(recs), legacy, [])[("api-service", "feat")]
-        self.assertEqual(v["pr"], 30, "no closedAt cached: the PRlaunch rule (first PR after t0) stands")
+        self.assertEqual((v["pr"], v["mixed"]), (30, True),
+                         "no closedAt cached: PR 30 is picked, but PR 5 may own the stamps, so no per-PR row")
         pre_open = [row("deep_review", "2026-11-18T01:00:00Z", [], branch="feat")]
         v = cp.apply_sizes(cp.branches(pre_open), cache, [])[("api-service", "feat")]
         self.assertEqual(v["pr"], 30, "PR 5 had closed by then: the review is PR 30's, before it opened")
-        self.assertTrue(cp._mixed(cache["api-service"], cache["api-service"][0],
+        self.assertTrue(cp._mixed(cache["api-service"], cache["api-service"][0], cp.parse_ts({"ts": "2026-11-12T01:00:00Z"}),
                                   cp.parse_ts({"ts": "2026-11-16T00:00:00Z"})),
                         "a stamp after PR 5 closed may be PR 30's")
 
