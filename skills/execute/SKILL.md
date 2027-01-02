@@ -87,18 +87,19 @@ Everything else you decide yourself and keep moving:
 **If there are no true forks and execution is clear, do NOT pause for approval — go straight to build.** Bundle any forks into a single batched ask; don't drip them one message at a time.
 
 ### 6. Reuse existing substrate
-Build ON what exists. The phase-2 discovery already found the relevant substrate — use it (extend the service, the component, the endpoint pattern) rather than inventing a parallel mechanism. Only build from scratch after discovery genuinely came back empty (rule #6). Match the surrounding code's style, naming, and idioms.
+Build ON what exists. The phase-2 discovery already found the relevant substrate — use it (extend the service, the component, the endpoint pattern) rather than inventing a parallel mechanism. Only build from scratch after discovery genuinely came back empty (rule #6). Match the surrounding code's style, naming, and idioms. Read `~/.claude/playbooks/lean.md` before writing code, and name it in every build brief.
 
 ### 7. Build
 - Create the **isolated worktree + feature branch** (`superpowers:using-git-worktrees`); branch name `me/dev-NNNN-slug` so the `linear-startwork` hook flips the ticket to In Progress.
-- **Run `~/.claude/hooks/collision-check.sh <TICKET>` immediately before creating the worktree** (`--repo <name>` for one half of a paired-PR ticket). Exit 1 = another agent is building it: STOP and report. Exit 3 = a probe could not run, so the answer is UNKNOWN: report it, do not build. Hits that resolve to your own worktree print as `· self` and do not count. Phases 2–6 take real time, so an earlier check can be stale by now; this re-check closes that window.
+- **Run `~/.claude/hooks/collision-check.sh <TICKET>` immediately before creating the worktree** (`--repo <name>` for one half of a paired-PR ticket). For the second half, once the first half's worktree exists, set `COLLISION_CHECK_SELF_DIR` to that worktree's absolute path (or run the check from inside it): the first half's startwork flip has already moved the ticket to In Progress, and without that identity the check reads the flip as a collision and exits 1. Never point it at a worktree this unit did not create. Exit 1 = another agent is building it: STOP and report. Exit 3 = a probe could not run, so the answer is UNKNOWN: report it, do not build. Hits that resolve to your own worktree print as `· self` and do not count. Phases 2–6 take real time, so an earlier check can be stale by now; this re-check closes that window.
 - **If `git worktree add` fails with "branch already exists", or the path is taken — STOP.** That is another agent's live workspace. Report it. Clearing the way by force is how a sibling agent's unpushed commit once ended up as an unreferenced object; there is no version of "it's only a local branch" that makes deletion safe.
 - Implement with `superpowers:test-driven-development` (test → red → minimal code → green → refactor).
 - For a plan with independent tasks, use `superpowers:subagent-driven-development` / `superpowers:executing-plans`.
-- Hit a bug? `superpowers:systematic-debugging` — find root cause before patching. Never gut complexity to dodge a bug (rule #2: move forward, never regress).
+- Hit a bug? `superpowers:systematic-debugging` — find root cause before patching. Never drop a feature to dodge a bug (rule #2).
 
 ### 8. Test, then ship
 - Run the REAL tests/build and read the output. `superpowers:verification-before-completion` — evidence before any "it works" claim (rule #1: never hallucinate; verify before asserting).
+- **Size check at the hand-off:** Commit the unit's implementation first (`plan` measures only committed work), then run `python3 -I ~/.claude/skills/execute/stack_split.py plan <target>`. Over 2,000 filtered changed lines, the unit ships as stacked PRs, one per seam, each PRlaunched against its parent branch. A mechanical diff can ship whole with a `split_waived` reason. The procedure, and the rebase-and-retarget step after a parent merges, are in `~/.claude/skills/execute/stacked-split.md`. If the phase 4 plan already estimates over 2,000, split it there into sibling tickets (same file, § 1).
 - Then invoke **`/PRlaunch`**, which runs the three local quality gates (deep-review → CR CLI → outcome eval), opens the PR, and wraps up. `/execute` ends where `/PRlaunch` begins — don't duplicate its gates here. Its driver is `execute`: `LEDGER_DRIVER=execute` inline on its ledger-writing calls, unless your brief names another driver.
 
 ### 9. Batch only: trial-merge the open PRs together, then report
@@ -147,7 +148,7 @@ digraph execute_stop {
 | 5 Forks | Ask only true forks, batched | `AskUserQuestion` |
 | 6 Reuse | Build on existing substrate | rule #6 |
 | 7 Build | Isolated worktree, TDD | `using-git-worktrees`, `test-driven-development`, `systematic-debugging` |
-| 8 Ship | Verify, then PR + wrap | `verification-before-completion`, `/PRlaunch` |
+| 8 Ship | Verify, size-check (split over 2,000), then PR + wrap | `verification-before-completion`, `stack_split.py`, `/PRlaunch` |
 | 9 Trial merge | Batch only: merge the open PRs together, run their tests, report | `skills/execute/trial_merge.py` |
 
 ## Common mistakes

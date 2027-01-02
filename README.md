@@ -28,6 +28,8 @@ The third wave was about making the pipeline cheaper to run and harder to fool. 
 CLAUDE.md (+ AGENTS.md symlink)  # the global rules every skill assumes: core rules, work taxonomy, code style
 skills/execute/                  # 0. ORCHESTRATE — one command, whole lifecycle: read→validate→scope→plan→build→test→ship
 skills/execute/trial_merge.py    #    batch step 9: merge the batch's open PRs together in a scratch worktree, run their tests (read-only)
+skills/execute/stack_split.py    #    step 8 size check: split a unit over 2,000 filtered lines into stacked PRs; restack a child after its parent merges
+skills/execute/stacked-split.md  #    the split, waiver and restack procedure stack_split.py drives
 skills/orchestrate/              #    …or point it at a PROJECT and let it pick the next group itself
 skills/epicbuilder/              #    …or, if that project's backlog is a loose pile, structure it into epics first
 skills/sequencing-for-launch/    #    …and ORDER it: depth over breadth, no shims, dependency-sequenced go-live chunks
