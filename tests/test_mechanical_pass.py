@@ -925,6 +925,13 @@ class MechanicalPassTest(unittest.TestCase):
             rc, out = self.run_pass(base=base)
             self.assertEqual(rc, 0, out)
             self.assertRegex(out, r"vitest guards \(web\)\s+WARN\s.*" + why)
+        # A guard that fails with such a message of its own still fails the pass.
+        for text in ("Error: No test files found for src/pay.ts",
+                     "No test files found, exiting with code 1\n Test Files  1 failed (1)"):
+            self.sbx.add_shim("vitest", "#!/bin/bash\necho '%s'; exit 1\n" % text)
+            rc, out = self.run_pass(base=base)
+            self.assertEqual(rc, 1, out)
+            self.assertRegex(out, r"vitest guards \(web\)\s+FAIL")
 
     def test_an_untracked_guard_file_runs(self):
         self.tools("tsc", "eslint", "vitest")

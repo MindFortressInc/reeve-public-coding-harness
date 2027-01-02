@@ -335,7 +335,7 @@ def extract_base(top, base, dest):
     archive honours export-ignore/export-subst, and its tar can't be extracted
     safely when the repo commits a symlink pointing out of the tree.
     (About 2s on a 16k-file repo.)"""
-    tree = os.path.join(dest, "base")
+    tree = os.path.join(dest, "merge-base-tree")  # a name no repo excludes: ruff tests it too
     os.makedirs(tree)
     env = dict(os.environ, GIT_INDEX_FILE=os.path.join(dest, "index"))
     subprocess.run(["git", "-C", top, "read-tree", base], env=env, check=True, capture_output=True)
@@ -477,12 +477,13 @@ def check_vitest(top, pkg):
                       % len(guards))
     rc, out, err = run([vitest, "run", *guards], os.path.join(top, pkg))
     why = no_verdict(rc, err)
-    if rc and "No test files found" in out + err:  # the repo's vitest `include` leaves them out
+    text = out + err  # with a "Test Files" summary a guard ran, and the message is its own
+    if rc and "No test files found, exiting with code" in text and "Test Files" not in text:
         why = "vitest's config includes none of the %d guard file(s)" % len(guards)
     if why is not None:
         return Result(name, "WARN", why)
     return Result(name, "PASS" if rc == 0 else "FAIL", "%d guard file(s), exit %d" % (len(guards), rc),
-                  [] if rc == 0 else tail(out + err))
+                  [] if rc == 0 else tail(text))
 
 
 # ---- ratchets -------------------------------------------------------------
