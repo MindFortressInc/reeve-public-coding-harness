@@ -269,14 +269,14 @@ class PrScanOutcome(unittest.TestCase):
 
     def test_pr_scan_error_or_no_owners_holds_every_re_entry_and_keeps_the_rest_of_dedup(self):
         for shell in filter(shutil.which, ("bash", "zsh")):
-            for kwargs in ({"pr_scan": None}, {"owners": ""}):
+            for kwargs, warning in (({"pr_scan": None}, "WARN: PR scan failed"),
+                                    ({"owners": ""}, "WARN: COLLISION_CHECK_OWN_ORGS is unset")):
                 with self.subTest(shell=shell, **kwargs):
                     scan = self.run_scan(shell, **kwargs)
                     self.assertEqual((scan.out["RETRY"], scan.out["REPICK"]), (set(), set()))
                     # Markers and worktrees still dedup, including the held retry's own marker.
                     self.assertTrue({"EX-200", "EX-210", "EX-300"} <= scan.out["DEDUP"])
-                    if "owners" in kwargs:
-                        self.assertIn("COLLISION_CHECK_OWN_ORGS is unset", scan.proc.stderr)
+                    self.assertIn(warning, scan.proc.stderr)
 
     def test_no_checkout_root_keeps_the_pr_refs(self):
         # zsh aborts on the unmatched ~/code/*/ glob; the open-PR refs must survive it.
