@@ -86,7 +86,7 @@ SECRET_RES = (
     (re.compile(r"(\b[a-z][\w+.-]*://)[^\s/]*@", re.I), r"\1***@"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]+"), r"\1 ***"),
     (re.compile(r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|dsn)(\w*[\"']?\s*[=:]\s*)"
-                r"(?:\"[^\"]*\"|'[^']*'|\S+)"), r"\1\2***"),
+                r"(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|\S+)"), r"\1\2***"),
 )
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CREDENTIAL_VALUE_RE = re.compile(r"\b[a-z][\w+.-]*://[^\s/]*:[^\s/]*@", re.I)
@@ -337,9 +337,9 @@ def run_ratchets(top):
         probe = subprocess.run([py, "-c", "import pytest"], cwd=top, env=env,
                                capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return "NOT RUNNABLE", "%s could not start: %s" % (py, exc), ""
+        return "NOT RUNNABLE", "%s could not start: %s" % (os.path.basename(py), type(exc).__name__), ""
     if probe.returncode != 0:
-        return "NOT RUNNABLE", "pytest is not importable by %s" % py, probe.stderr
+        return "NOT RUNNABLE", "pytest is not importable by %s" % os.path.basename(py), probe.stderr
     timeout = max(1, int(os.environ.get("RATCHET_TIMEOUT", "300")))  # 0 would turn a FAIL into TIMED OUT
     # --continue-on-collection-errors: one ratchet that cannot import must not
     # stop the run and hide a real failure in another.
@@ -407,8 +407,13 @@ def run_ratchets(top):
     return "NOT RUNNABLE", "pytest exit %d: %s" % (rc, summ or (tail[-1] if tail else "no output")), out
 
 
+def no_local_paths(top, text):
+    """The checklist goes into the PR as it is, so no login or folder name may stay in it."""
+    return text.replace(top, ".").replace(os.path.expanduser("~"), "~")
+
+
 def overrides():
-    return ["%s=%s" % (k, os.environ[k]) for k in ("RATCHET_PYTHON", "RATCHET_TIMEOUT")
+    return ["%s=%s" % (k, os.path.basename(os.environ[k])) for k in ("RATCHET_PYTHON", "RATCHET_TIMEOUT")
             if os.environ.get(k)]
 
 
@@ -492,7 +497,7 @@ def cmd_check(args):
     blocked(path, validate(top, text))
     files = ratchet_files(top)
     status, detail, output = run_ratchets(top)
-    write_ratchets(path, text, status, redact(detail), removed_ratchets(top, files), overrides())
+    write_ratchets(path, text, status, no_local_paths(top, redact(detail)), removed_ratchets(top, files), overrides())
     if status == "FAIL":
         blocked(path, ["ratchets FAILED: %s\n%s" % (detail, "\n".join(output.splitlines()[-30:]))])
     print("invariants-gate: OK -- every invariant answered; ratchets %s (%s)" % (status, path))

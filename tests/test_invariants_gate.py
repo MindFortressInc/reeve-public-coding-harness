@@ -501,6 +501,20 @@ class InvariantsGateTest(unittest.TestCase):
         self.assertIn("RATCHET_TIMEOUT=45", self.read_answers())
         self.assertIn("RATCHET_PYTHON=", self.read_answers())  # the shim itself is an override
 
+    def test_no_local_path_reaches_the_checklist(self):
+        """It is pasted into the PR, where a path shows the author's login and folders."""
+        self._add_ratchets()
+        top, home = os.path.realpath(self.repo), self.sbx.env()["HOME"]
+        for env in ({"FAKE_PYTEST_RC": "4", "FAKE_SUMMARY": "rootdir: %s, plugins: %s/x" % (top, home)},
+                    {"FAKE_NO_PYTEST": "1"}):
+            self.write_answers(GOOD_ANSWERS)
+            rc, out = self.run_gate("check", self.answers, env=env)
+            self.assertEqual(rc, 0, out)
+            text = self.read_answers()
+            self.assertIn("RATCHET_PYTHON=%s" % os.path.basename(self.fakepy), text)
+            for path in (top, home, os.path.dirname(self.fakepy)):
+                self.assertNotIn(path, text)
+
     def test_detached_grandchild_does_not_hang_the_gate(self):
         import time
         self._add_ratchets()
@@ -625,6 +639,7 @@ class InvariantsGateTest(unittest.TestCase):
             "dsn=admin/S3cret@db": "S3cret",
             "api_key: abc123def": "abc123def",
             '{"password": "Hunter2FromConfig"}': "Hunter2FromConfig",
+            r'{"password": "a\"AfterTheQuote"}': "AfterTheQuote",
             "{'x-api-key': 'sk_live_JSONKEY'}": "sk_live_JSONKEY",
             "pass\x1b[0mword=ANSIhidden": "ANSIhidden",
         }
