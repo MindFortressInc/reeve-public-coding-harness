@@ -2078,10 +2078,11 @@ def hook_why(ws, env, scoped):
             i += 1
         if name in ("-c", "--config-env") and value is not None and not why:
             key = value.split("=", 1)[0]
-            if doubt and ("=" not in value or re.search(r"[$`]", key)):
-                why = f"`{name} {value}` cannot be resolved"
+            lit = re.split(r"[$`]", key)[0].strip().lower()   # the value is never shown: it can hold a token
+            if doubt and ("=" not in value or lit != key.strip().lower()) and "core.hookspath".startswith(lit):
+                why = f"the key given to `{name}` cannot be resolved"
             elif key.strip().lower() == "core.hookspath":
-                why = f"`{name} {value}` overrides core.hooksPath"
+                why = f"`{name}` overrides core.hooksPath"
     if i >= len(ws) or ws[i][0] not in HOOKED:
         return None
     sub = ws[i][0]
