@@ -12,6 +12,7 @@ treated as one, except in the `$(cat <<EOF ...)` text idiom.
 Used by check-careful.sh. Kept as a real parser because a bash word-loop
 mis-reads comments, newlines, and quotes.
 """
+import functools
 import os
 import re
 import sys
@@ -41,10 +42,11 @@ PKG_REMOVE = {'npm': {'rm', 'r', 'remove', 'uninstall', 'un'}, 'pnpm': {'rm', 'r
 ROOT = ''   # the whole command, set by main()
 
 
-def _redefined(name):
+@functools.lru_cache(maxsize=None)
+def _redefined(name, root):
     """A function or alias of that name in the command runs whatever it was given."""
     n = re.escape(name)
-    return re.search(r'(^|[\s;&|(){}])%s\s*\(\s*\)|function\s+%s\b|alias\s+(?:[^;&|\n]*[\s\'"])?[\'"]?%s=' % (n, n, n), ROOT)
+    return re.search(r'(^|[\s;&|(){}])%s\s*\(\s*\)|function\s+%s\b|alias\s+(?:[^;&|\n]*[\s\'"])?[\'"]?%s=' % (n, n, n), root)
 
 
 def segments(s, q=None):
@@ -222,8 +224,10 @@ def _other_tool(toks, j, x):
     if toks[x - 1].startswith('-') or (toks[x - 1] == 'exec' and x != j + 1):   # j + 1: the shell's own exec
         return False
     # docker exec -it web pnpm rm; but in docker exec -u root pnpm rm, pnpm is the container
-    return toks[x] in NOT_LOCAL_RM or (pkg and 'exec' in toks[j + 1:x - 1]
-                                       and bool(re.match(r'[^-]|-[itdT]+$', toks[x - 2])))
+    ran = 'exec' in toks[j + 1:x - 1]
+    if ran and not re.match(r'[^-]|-[itdT]+$', toks[x - 2]):
+        return False
+    return toks[x] in NOT_LOCAL_RM or (pkg and ran)
 
 
 def rm_calls(cmd, direct=True):
@@ -251,7 +255,7 @@ def rm_calls(cmd, direct=True):
             j += 1
         head = os.path.basename(toks[j]) if j < len(toks) else ''
         if (head in NOT_LOCAL_RM or toks[j + 1:j + 2] and toks[j + 1] in PKG_REMOVE.get(head, ())) \
-                and not _redefined(toks[j]):   # /usr/bin/git is never the function git
+                and not _redefined(toks[j], ROOT):   # /usr/bin/git is never the function git
             continue
         for k in range(j, len(toks)):
             name = os.path.basename(toks[k].lstrip('{').lstrip('='))   # zsh {rm -rf x}, =rm

@@ -84,6 +84,8 @@ class CheckCarefulTest(unittest.TestCase):
             "docker exec -it -- git rm -rf /app/src",
             "docker exec pnpm rm -rf /app/src",
             "docker exec -u root pnpm rm -rf /app/src",
+            "docker exec -u root git rm -rf /app/src",
+            "kubectl exec -n prod git -- rm -rf /data",
             "sudo docker exec web rm -rf /app/src",
             "sudo -nu deploy podman exec web rm -rf /app/src",
             "docker compose -f dc.yml exec web rm -rf /app/src",
