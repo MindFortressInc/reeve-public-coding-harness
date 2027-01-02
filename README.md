@@ -51,6 +51,7 @@ skills/bulldozer-reconcile/      #    closes Bulldozer 1-offs whose premise is p
 commands/cleanup.md              #    resolve cleanup debt — deletes the careful hook deferred during loops
 skills/scorecard/                #    weekly fleet quality report off the automation ledger — flags >20% window-over-window regressions
 hooks/cr-parity.py               #    the escape-rate scoreboard: deep-review → CodeRabbit misses per week and per repo × class
+hooks/cr-parity-sizes.py         #    fills cr-parity's optional PR size cache from GitHub (the one network step; cr-parity stays offline)
 skills/flushdeployed/            # 6. AUDIT — is each "Deployed" ticket REALLY live? validate against main + the deploy box
 skills/done-without-evidence/    #    standing sweep: tickets marked Done with no started state, PR, or commit (report-only)
 skills/ticket-review/            #    review open tickets or a fresh epic against code + goals; comment only on material disagreements
