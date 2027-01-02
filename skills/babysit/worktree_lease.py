@@ -89,6 +89,8 @@ CLI (for bash callers, e.g. a detached CR-CLI launcher script):
     worktree_lease.py reap
 """
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import signal
@@ -120,9 +122,32 @@ def _lease_path(key, lease_dir=None):
 def _read(path):
     try:
         with open(path) as f:
-            return json.load(f)
+            record = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
+    # Valid JSON that isn't an object is as unusable as a corrupt file.
+    return record if isinstance(record, dict) else None
+
+
+@contextlib.contextmanager
+def _record_lock(path):
+    """Serialize every check-then-mutate of an EXISTING lease file, so a
+    heartbeat daemon cannot write back a lease a reap or release just removed.
+
+    A sidecar (`<lease>.json.lock`), because the lease's inode changes on
+    every os.replace; never unlinked, or two processes could lock two inodes.
+    A missing lease dir holds no lease, so the caller runs unlocked."""
+    try:
+        fd = os.open(path + ".lock", os.O_RDONLY | os.O_CREAT, 0o666)
+    except FileNotFoundError:
+        fd = None
+    try:
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _write_atomic(path, record):
@@ -194,34 +219,29 @@ def _reap_stale_record(path, seen, ttl=None, max_age=None):
     Anything else is someone's live lease: it is linked back (link() is
     exclusive, so it never clobbers) and reported "live".
 
-    Residual window: between the rename and the link-back the path is absent.
-    A reader there sees "not leased", and a THIRD party that create-exclusives
-    a lease in exactly that window displaces the moved live lease -- the
-    link-back then finds the path taken and leaves the newcomer in place
-    rather than clobbering it, so two workers can believe they hold the key.
-    That needs a stale read, a fresh acquire, and a second acquire on one key
-    within microseconds. Closing it fully needs a lock that every acquirer
-    takes; the heartbeat daemon tolerates the window itself (see
-    _heartbeat_daemon_loop)."""
+    The rename-to-link-back runs under _record_lock, so the owner's heartbeat
+    daemon never sees the gap. Residual window: an unlocked acquirer that
+    create-exclusives a lease in that gap displaces the moved live lease (the
+    link-back leaves the newcomer in place rather than clobbering it). That
+    needs a stale read and two acquires on one key within microseconds."""
     d = os.path.dirname(path) or "."
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".lease-reap-")
     os.close(fd)
     try:
-        try:
-            os.rename(path, tmp)
-        except FileNotFoundError:
-            return "gone"
-        moved = _read(tmp)
-        if moved is None or (_same_lease(moved, seen) and is_stale(moved, ttl, max_age=max_age)):
-            return "reaped"
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            # Either the live owner's daemon re-wrote it (os.replace) during
-            # the window -- the same lease, nothing lost -- or a third party
-            # took the path (the residual window above). Never clobber either.
-            pass
-        return "live"
+        with _record_lock(path):
+            try:
+                os.rename(path, tmp)
+            except FileNotFoundError:
+                return "gone"
+            moved = _read(tmp)
+            if moved is None or (_same_lease(moved, seen)
+                                 and is_stale(moved, ttl, max_age=max_age)):
+                return "reaped"
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                pass  # a third party took the path (the window above): never clobber it
+            return "live"
     finally:
         try:
             os.unlink(tmp)
@@ -322,21 +342,17 @@ def _default_watch_pid(max_depth=12):
 def _heartbeat_daemon_loop(key, owner, lease_dir, ttl, heartbeat_interval, watch_pid):
     path = _lease_path(key, lease_dir)
     while _pid_alive(watch_pid):
-        record = _read(path)
-        if not record:
-            # A reaper acting on a stale read moves a LIVE lease aside for an
-            # instant before linking it back (_reap_stale_record). One re-read
-            # tells that window apart from a real release/reap; stopping on
-            # it would strand a live holder's heartbeat.
-            time.sleep(0.1)
+        # The owner check and the write share one _record_lock hold, which
+        # also hides a reaper's move-aside gap: an absent file is a release.
+        with _record_lock(path):
             record = _read(path)
-        if not record or record.get("owner") != owner:
-            return  # released, stolen, or reaped out from under us -- stop
-        record["heartbeat"] = _now()
-        # Recorded so a separate `release` process can stop THIS daemon
-        # before it unlinks (see _stop_heartbeat_daemon).
-        record["daemon_pid"] = os.getpid()
-        _write_atomic(path, record)
+            if not record or record.get("owner") != owner:
+                return  # released, stolen, or reaped out from under us -- stop
+            record["heartbeat"] = _now()
+            # Recorded so a separate `release` process can stop THIS daemon
+            # before it unlinks (see _stop_heartbeat_daemon).
+            record["daemon_pid"] = os.getpid()
+            _write_atomic(path, record)
         time.sleep(heartbeat_interval)
     # watch_pid confirmed dead: stop WITHOUT writing again. A stray write
     # here would "resurrect" a lease is_leased() may already have reaped.
@@ -413,11 +429,16 @@ class WorktreeLease:
         if self._create_exclusive(record):
             return self._finish_acquire(watch_pid)
 
-        existing = _read(self.path)
-        if existing and existing.get("owner") == self.owner:
-            # re-entrant acquire by the same owner -- not a race target,
-            # a plain overwrite is fine.
-            _write_atomic(self.path, record)
+        with _record_lock(self.path):
+            existing = _read(self.path)
+            reentrant = bool(existing) and existing.get("owner") == self.owner
+            if reentrant:
+                # re-entrant acquire by the same owner -- not a race target,
+                # a plain overwrite is fine. held_since keeps status's
+                # held_for continuous; `started` (MAX_AGE) still resets.
+                record["held_since"] = existing.get("held_since") or existing.get("started")
+                _write_atomic(self.path, record)
+        if reentrant:
             return self._finish_acquire(watch_pid)
         if existing and not is_stale(existing, self.ttl, max_age=self.max_age):
             return False  # genuinely held live by someone else
@@ -475,21 +496,23 @@ class WorktreeLease:
         # Stamp the daemon pid now rather than waiting for its first
         # heartbeat, so a `release` that lands before that write can still
         # stop it first.
-        record = _read(self.path)
-        if self._daemon_pid and record and record.get("owner") == self.owner:
-            record["daemon_pid"] = self._daemon_pid
-            _write_atomic(self.path, record)
+        with _record_lock(self.path):
+            record = _read(self.path)
+            if self._daemon_pid and record and record.get("owner") == self.owner:
+                record["daemon_pid"] = self._daemon_pid
+                _write_atomic(self.path, record)
         return True
 
     def refresh(self):
         """Manual refresh. Not required for correctness (the daemon already
         refreshes continuously) -- exposed for callers/tests that want an
         immediate bump."""
-        record = _read(self.path)
-        if not record or record.get("owner") != self.owner:
-            return False
-        record["heartbeat"] = _now()
-        _write_atomic(self.path, record)
+        with _record_lock(self.path):
+            record = _read(self.path)
+            if not record or record.get("owner") != self.owner:
+                return False
+            record["heartbeat"] = _now()
+            _write_atomic(self.path, record)
         return True
 
     def release(self):
@@ -503,11 +526,13 @@ class WorktreeLease:
         for pid in pids - {None}:
             _stop_heartbeat_daemon(pid, self.key)
         self._daemon_pid = None
-        if mine:
-            try:
-                os.unlink(self.path)
-            except FileNotFoundError:
-                pass
+        with _record_lock(self.path):
+            record = _read(self.path)
+            if record and record.get("owner") == self.owner:
+                try:
+                    os.unlink(self.path)
+                except FileNotFoundError:
+                    pass
         self._held = False
 
     def __enter__(self):
@@ -593,11 +618,9 @@ def reap_stale(lease_dir=None, ttl=None, max_age=None):
 
 # ---------------------------------------------------------------- CLI ----
 def main(argv=None):
-    # --lease-dir/--ttl are given AFTER the subcommand by every caller here
-    # (e.g. `acquire <key> --lease-dir ...`), so they must be declared on
-    # each subparser, not just the top-level parser -- argparse only lets a
-    # top-level optional appear BEFORE the subcommand token. A `parents=`
-    # common-options parser keeps that from being duplicated five times.
+    # --lease-dir/--ttl/--max-age go AFTER the subcommand, so they live on
+    # each subparser only. On the top-level parser the subparser's default
+    # None would silently overwrite a value given before the subcommand.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--lease-dir", default=None)
     common.add_argument("--ttl", type=int, default=None)
@@ -606,7 +629,7 @@ def main(argv=None):
                              "heartbeating (default BABYSIT_LEASE_MAX_AGE / 7200; "
                              "<=0 disables)")
 
-    p = argparse.ArgumentParser(prog="worktree_lease.py", parents=[common])
+    p = argparse.ArgumentParser(prog="worktree_lease.py")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     a = sub.add_parser("acquire", parents=[common],
@@ -703,10 +726,18 @@ def main(argv=None):
         # first (verified by command line, never a bare pid), then unlink.
         if record.get("host") == socket.gethostname():
             _stop_heartbeat_daemon(record.get("daemon_pid"), args.key)
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
+        # Same lock as the daemon, so one not stopped cannot write it back;
+        # re-read under it, so a lease taken over meanwhile is left alone.
+        with _record_lock(path):
+            now_held = _read(path)
+            if now_held and now_held.get("owner") != record.get("owner"):
+                print("NOT-OWNER key=%s owner=%s (taken over; left intact)"
+                      % (args.key, now_held.get("owner")))
+                return 3
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
         print("RELEASED key=%s owner=%s" % (args.key, record.get("owner")))
         return 0
 
@@ -728,9 +759,14 @@ def main(argv=None):
             print("UNLEASED (no active leases)")
             return 0
         for r in leases:
-            age = int(_now() - (r.get("heartbeat") or 0))
-            print("%s owner=%s pid=%s worktree=%s heartbeat_age=%ds"
-                  % (r.get("key"), r.get("owner"), r.get("pid"), r.get("worktree") or "-", age))
+            now = _now()
+            age = int(now - (r.get("heartbeat") or 0))
+            # held_for exposes a keepalive-pinned strand: its heartbeat stays
+            # fresh while the hold keeps ageing.
+            since = r.get("held_since") or r.get("started")
+            held = "%ds" % int(now - since) if since else "-"
+            print("%s owner=%s pid=%s worktree=%s heartbeat_age=%ds held_for=%s"
+                  % (r.get("key"), r.get("owner"), r.get("pid"), r.get("worktree") or "-", age, held))
         return 0
 
     if args.cmd == "reap":
