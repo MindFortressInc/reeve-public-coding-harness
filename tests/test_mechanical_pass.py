@@ -11,6 +11,7 @@ Markers: a line `# RUFF <code> <message>` is a ruff diagnostic, `# MYPY
 `// LINT <rule> <message>` an eslint error.
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -84,7 +85,8 @@ for root, dirs, names in os.walk("."):
                         print("%s(%d,1): error TS2307: Cannot find module './%s'." % (path, n, dep)); rc = 2
                 if "// TSERR " in line:
                     code, msg = line.split("// TSERR ", 1)[1].split(" ", 1)
-                    msg = msg.replace("{cwd}", os.getcwd())  # tsc names some files by absolute path
+                    # tsc names some files by absolute path, a sibling package's too
+                    msg = msg.replace("{cwd}", os.getcwd()).replace("{up}", os.path.dirname(os.getcwd()))
                     print("%s(%d,1): error %s: %s" % (path, n, code, msg)); rc = 2
 sys.exit(rc)
 '''
@@ -264,6 +266,8 @@ class MechanicalPassTest(unittest.TestCase):
         rc, out = self.run_pass(base=base)
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, r"mypy\s+PASS")
+        caches = re.findall(r"--cache-dir (\S+)", self.tool_log())
+        self.assertEqual(caches[1:], [os.path.join(caches[0], "merge-base")])  # shared, a new error reads as old
 
     def _raw_mypy(self, out, rc=1):
         self.sbx.add_shim("mypy", "#!/bin/bash\ncat <<'X'\n%s\nX\nexit %d\n" % (out, rc))
@@ -400,7 +404,8 @@ class MechanicalPassTest(unittest.TestCase):
     def test_preexisting_tsc_error_elsewhere_passes_and_cleans_up(self):
         self.tools("tsc", "eslint")
         base = self._ts_project({"web/src/old.ts": "// TSERR TS7006 Parameter 'x' implicitly has an 'any' type\n",
-                                 "web/src/abs.ts": "// TSERR TS6059 File '{cwd}/x.ts' is not under 'rootDir'\n"})
+                                 "web/src/abs.ts": "// TSERR TS6059 File '{cwd}/x.ts' is not under 'rootDir'\n",
+                                 "web/src/up.ts": "// TSERR TS2339 No 'y' on 'import(\"{up}/shared/x\")'\n"})
         self.commit({"web/src/a.ts": "export const a = 2;\n"})
         rc, out = self.run_pass(base=base)
         self.assertEqual(rc, 0, out)
@@ -906,6 +911,7 @@ class MechanicalPassTest(unittest.TestCase):
         self.assertIn("src/auth-guard.test.tsx", line)
         self.assertNotIn("plain.test.ts", line)
         self.assertNotIn("other/", line)
+        self.assertIn("--reporter=default", line)  # a config's junit or json has none of the text we read
 
     def test_guard_tests_passing(self):
         self.tools("tsc", "eslint", "vitest")

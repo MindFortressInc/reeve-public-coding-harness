@@ -290,6 +290,8 @@ def check_mypy(top, base_tree, files):
     olds = [o for o in moved if os.path.isfile(os.path.join(base_tree, o))]
     old = []
     if olds:
+        # Its own cache: the paths are the same, and mypy trusts an entry whose size and second match.
+        cmd[-1] = os.path.join(cmd[-1], "merge-base")
         rc, out, err = run(cmd + ["--"] + olds, base_tree)
         if rc not in (0, 1):  # None = timeout, <0 = killed by a signal
             return Result("mypy", "WARN", "mypy failed on the base versions", tail(out + err))
@@ -375,17 +377,18 @@ def tsc_ids(out):
     return ids
 
 
-def same_names(ids, tree, head_pkg):
+def same_names(ids, tree, head_pkg, repos):
     """Make the two runs' identities comparable: a file (the base tree's linked
     node_modules resolve into the head package) relative to whichever root holds
-    it, and either root's absolute path dropped from the message."""
+    it, and the absolute path of either root, or of either repo (a sibling
+    package), dropped from the message."""
     roots = [os.path.realpath(head_pkg), os.path.realpath(tree), tree, head_pkg]
     out = []
     for f, code, msg in ids:
         real = os.path.realpath(f if os.path.isabs(f) else os.path.join(tree, f))
         if f != "<project>":
             f = next((os.path.relpath(real, r) for r in roots[:2] if real.startswith(r + os.sep)), f)
-        for r in roots:
+        for r in (*roots, *repos):
             msg = msg.replace(r + os.sep, "")
         out.append((f, code, msg))
     return out
@@ -397,6 +400,7 @@ def check_tsc(top, pkg, base_tree):
     if not tsc:
         return Result(name, "WARN", "tsc not found (node_modules/.bin or PATH) -- not checked")
     cmd = [tsc, "--noEmit", "-p", "tsconfig.json", "--pretty", "false"]
+    repos = [p for r in (top, base_tree) for p in (os.path.realpath(r), r)]
     results = []
     for tree in (os.path.join(top, pkg), os.path.join(base_tree, pkg)):
         if not os.path.isfile(os.path.join(tree, "tsconfig.json")):  # project is new on this branch
@@ -405,7 +409,7 @@ def check_tsc(top, pkg, base_tree):
         rc, out, err = run(cmd, tree)
         if rc is None:
             return Result(name, "WARN", "timed out after %ds" % TIMEOUT)
-        ids = same_names(tsc_ids(out), tree, os.path.join(top, pkg))
+        ids = same_names(tsc_ids(out), tree, os.path.join(top, pkg), repos)
         if rc != 0 and not ids:
             return Result(name, "WARN", "tsc exit %d with no parseable errors" % rc, tail(out + err))
         results.append(ids)
@@ -475,7 +479,8 @@ def check_vitest(top, pkg):
     if not vitest:
         return Result(name, "WARN", "vitest not found (node_modules/.bin or PATH) -- %d guard file(s) not run"
                       % len(guards))
-    rc, out, err = run([vitest, "run", *guards], os.path.join(top, pkg))
+    # The repo's config may name another reporter; the lines below are the default one's.
+    rc, out, err = run([vitest, "run", *guards, "--reporter=default"], os.path.join(top, pkg))
     why = no_verdict(rc, err)
     text = out + err  # with a "Test Files" summary a guard ran, and the message is its own
     if rc and "No test files found, exiting with code" in text and "Test Files" not in text:
