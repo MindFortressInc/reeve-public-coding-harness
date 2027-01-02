@@ -116,8 +116,30 @@ check "partly quoted env executable after xargs" \
   "sudo xargs -0 -a /tmp/snap sudo -u 'ubuntu' e'nv' -i python3 probe.py" DENY
 check "backslashed env executable after xargs" \
   "xargs -0 -a /tmp/snap \\env -i python3 probe.py" DENY
+check "heredoc closed inside \$(...), then the leak on a later line" \
+  "MSG=\$(cat <<'EOF'${NL}note${NL}EOF${NL})${NL}sudo xargs -0 -a /tmp/snap env -i python3 probe.py" DENY
+check "heredoc delimiter and ) on one line, then the leak" \
+  "echo \$(cat <<'EOF'${NL}note${NL}EOF)${NL}sudo xargs -0 -a /tmp/snap env -i python3 probe.py" DENY
+check "escaped single quote does not hide a later substitution" \
+  "echo don\\'t \$(sudo env \$(cat .env) true)" DENY
+check "escaped backslash, then a quoted word, then the substitution" \
+  "echo \\\\'a' \$(sudo env \$(cat .env) true)" DENY
+check "quoted heredoc piped into ssh" \
+  "cat <<'EOF' | ssh prod-host bash${NL}sudo cat /proc/1/environ | xargs -0 env -i python x${NL}EOF" DENY
+check "quoted heredoc piped through tee into a shell on the next line" \
+  "cat <<'EOF' | tee run.log |${NL}sudo cat /proc/1/environ | xargs -0 env -i python x${NL}EOF${NL}sudo bash -s" DENY
+check "env file read by a process substitution inside \$(...)" \
+  "sudo env \$(cat <(grep -v '^#' .env)) python3 x.py" DENY
+check "environ read into an array by a process substitution, then sudo env" \
+  "mapfile -d '' -t E < <(sudo cat /proc/1/environ); sudo env \"\${E[@]}\" python3 x.py" DENY
 
 # --- allowed
+check "docker --env-file from a process substitution is a path" \
+  "docker run --env-file <(grep -v '^#' .env) img" ALLOW
+check "environ key names only, through a process substitution" \
+  "sort <(tr '\\0' '\\n' < /proc/1/environ | cut -d= -f1)" ALLOW
+check "quoted heredoc piped into a command that is not a shell" \
+  "cat <<'EOF' | tee notes.md || bash${NL}sudo cat /proc/1/environ | xargs -0 env -i python x${NL}EOF" ALLOW
 check "systemd-run with EnvironmentFile paths" \
   "sudo systemd-run --quiet --uid=ubuntu --pipe --wait --collect -p WorkingDirectory=/srv/app -p EnvironmentFile=/srv/app/.env -p EnvironmentFile=-/run/app-secrets/app.env /srv/app/.venv/bin/python -m scripts.x" ALLOW
 check "systemd-run over ssh" \

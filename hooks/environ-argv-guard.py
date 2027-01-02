@@ -8,7 +8,8 @@ logs its whole command line to journald, so every production secret landed in
 the system journal. The fix was a journal purge and a full secret rotation.
 
 Denied, anywhere in the command, after unwrapping `ssh host '...'` (single or
-double quotes), `bash -c '...'` and heredocs fed to ssh or a shell:
+double quotes), `bash -c '...'` and heredocs fed to ssh or a shell, directly or
+through a pipe (`cat <<'EOF' | ssh host bash`):
   * `xargs [opts] [sudo [opts]] env ...`: whatever xargs reads (a NUL-separated
     environ dump, a `.env` file, stdin), it becomes env's argv. This catches the
     second half of that shape when the dump was written by an earlier
@@ -31,8 +32,10 @@ in a later segment of a names-only environ read is denied too; that errs toward
 denying, and the `&&`-split leak shape needs the whole-command view.
 
 Known gaps: a leak split across two calls where the second names neither environ,
-an env file nor `xargs ... env` (e.g. `sudo env -i $(cat /tmp/snap) ...`), and a
-substitution nested inside a data command's argument. A crash falls back to
+an env file nor `xargs ... env` (e.g. `sudo env -i $(cat /tmp/snap) ...`), a
+substitution nested inside a data command's argument, a heredoc inside a `( )` or
+`{ }` group that is piped as a whole, and a `$(...)` that reads an env file from
+a `< <(...)` outside it. A crash falls back to
 scanning the raw command without unwrapping, which can only deny more.
 """
 import json
@@ -43,13 +46,17 @@ import sys
 # Mutually exclusive alternatives (here and in ALWAYS's xargs options), so a
 # long word with no match cannot backtrack exponentially.
 ENVIRON = re.compile(r"/proc/(?:\$\([^)]*\)|\$\{[^}]*\}|\$(?![({])|[^\s/$])+/environ\b")
-_SUBST = r"(?:\$\(|`|<\()(?:[^()`]|\([^()]*\))*"
+_BODY = r"(?:[^()`]|\([^()]*\))*"
+# `<(...)` passes a /dev/fd path, not the contents, so it counts only inside a $(...).
+_SUBST = r"(?:\$\(|`)" + _BODY + r"(?:<\([^()`]*)?"
 ARGV_SINK = re.compile(
     r"\bxargs\b"
     r"|\benv\s+(?:-\S+\s+)*?(?:-i|--ignore-environment|-)(?:\s|$)"
     r"|--preserve-env\b"
     r"|\bsudo\b[^\n|;&]*\s-[A-Za-z]*E\b"
     r"|" + _SUBST + r"/environ\b"
+    # `mapfile -t E < <(... environ); sudo env "${E[@]}"`: read into a variable first
+    r"|<\(" + _BODY + r"/environ\b[\s\S]*\b(?:sudo|env)\b[^\n|;&]*[\s=]\"?\$[\w{]"
     r"|\b(?:sudo|env)\b[^\n|;&]*[\s=]\"?(?:\$\(|`)"
 )
 # Leak shapes that need no environ read in the same command.
@@ -99,16 +106,43 @@ REASON = (
 
 
 def segments(s):
-    """[(segment text, [(heredoc body, delimiter quoted?)])], split on unquoted
-    ; & | ( ) and newlines. $(...), <(...) and backticks stay inside their
-    segment; comments are dropped; heredoc bodies are attached to the segment
-    that opened them."""
+    """[(segment text, [(heredoc body, delimiter quoted?)], piped into the next?)],
+    split on unquoted ; & | ( ) and newlines. $(...), <(...) and backticks stay
+    inside their segment, with the heredoc bodies in them; comments are dropped;
+    other heredoc bodies are attached to the segment that opened them."""
     segs, buf, pending = [], [], []
     i, n, q, depth, tick = 0, len(s), None, 0, False
 
-    def close():
-        segs.append(["".join(buf), []])
+    def close(pipe=False):
+        text = "".join(buf)
+        # a blank piece (`|&`, a newline after `|`, `| (`) carries the pipe on
+        segs.append([text, [], pipe or (not text.strip() and bool(segs) and segs[-1][2])])
         buf.clear()
+
+    def read_bodies(i):
+        """Consume the heredoc bodies due at this newline: those opened at this
+        nesting level or deeper. Returns the index after them."""
+        level = depth + tick
+        for doc in [d for d in pending if d[4] >= level]:
+            pending.remove(doc)
+            strip_tabs, delim, owner, quoted, _ = doc
+            start, body = i, []
+            while i < n:
+                end = s.find("\n", i)
+                line = s[i:] if end < 0 else s[i:end]
+                text = line.lstrip("\t") if strip_tabs else line
+                if level and text.startswith((delim + ")", delim + "`")):
+                    i += len(line) - len(text) + len(delim)   # `EOF)` ends both
+                    break
+                i = n if end < 0 else end + 1
+                if text == delim:
+                    break
+                body.append(line)
+            if level:
+                buf.append(s[start:i])
+            else:
+                segs[owner][1].append(("\n".join(body), quoted))
+        return i
 
     while i < n:
         c = s[i]
@@ -150,25 +184,17 @@ def segments(s):
             m = HEREDOC.match(s, i)
             if m:
                 quoted = m.group(4) is None or "\\" in m.group(0)
-                pending.append((m.group(1) == "-", m.group(2) or m.group(3) or m.group(4), len(segs), quoted))
+                pending.append((m.group(1) == "-", m.group(2) or m.group(3) or m.group(4), len(segs), quoted, depth + tick))
                 buf.append(m.group(0))
                 i = m.end()
                 continue
+        elif c == "\n" and pending and (depth or tick):
+            buf.append(c)
+            i = read_bodies(i + 1)
+            continue
         elif not depth and not tick and c in ";&|()\n":
-            close()
-            i += 1
-            if c == "\n" and pending:
-                for strip_tabs, delim, owner, quoted in pending:
-                    body = []
-                    while i < n:
-                        end = s.find("\n", i)
-                        line = s[i:] if end < 0 else s[i:end]
-                        i = n if end < 0 else end + 1
-                        if (line.lstrip("\t") if strip_tabs else line) == delim:
-                            break
-                        body.append(line)
-                    segs[owner][1].append(("\n".join(body), quoted))
-                pending = []
+            close(c == "|" and "|" not in (s[i - 1:i], s[i + 1:i + 2]))
+            i = read_bodies(i + 1) if c == "\n" else i + 1
             continue
         buf.append(c)
         i += 1
@@ -262,14 +288,18 @@ def strip_quoted_heredocs(text):
 
 def mask_single_quoted(text):
     """Blank out '...' outside double quotes: bash runs no substitution there."""
-    out, q = list(text), None
+    out, q, escaped = list(text), None, False
     for i, c in enumerate(text):
-        if q == "'":
+        if escaped:
+            escaped = False
+        elif q == "'":
             if c == "'":
                 q = None
             else:
                 out[i] = " "
-        elif c == '"' and (i == 0 or text[i - 1] != "\\"):
+        elif c == "\\":
+            escaped = True
+        elif c == '"':
             q = None if q == '"' else '"'
         elif c == "'" and q is None:
             q = "'"
@@ -286,6 +316,17 @@ def substitutions(text, depth, words=True):
             for m in SPAN.finditer(text)]
 
 
+def piped_to_shell(segs, k):
+    """Whether a later stage of segment k's pipeline is ssh or a shell reading stdin."""
+    while segs[k][2] and k + 1 < len(segs):
+        k += 1
+        rest = strip_prefix(words(segs[k][0]))[0]
+        cmd = rest[0].rsplit("/", 1)[-1] if rest else ""
+        if cmd == "ssh" or cmd in SHELLS and shell_payload(rest) is None:
+            return True
+    return False
+
+
 def active_text(script, depth=0):
     """The parts of `script` that the shell (or a remote shell) will run, with
     ssh / bash -c / heredoc-to-shell payloads unwrapped and data commands
@@ -293,7 +334,10 @@ def active_text(script, depth=0):
     if depth > 6:
         return script
     out = []
-    for seg, bodies in segments(script):
+    segs = segments(script)
+    for k, (seg, bodies, _) in enumerate(segs):
+        if bodies and piped_to_shell(segs, k):
+            out += [active_text(b, depth + 1) for b, _ in bodies]
         toks = words(seg)
         rest, sudo = strip_prefix(toks)
         if not rest:
