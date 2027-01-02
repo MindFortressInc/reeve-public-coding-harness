@@ -5,8 +5,8 @@
 #   ~/.claude/prlaunch-ok/<repo>--<branch-slug>.json  (written by prlaunch-gate.sh)
 # whose exact path this hook ASKS for via `prlaunch-gate.sh path` rather than
 # rebuilding -- the two must never be able to drift apart.
-# recording, per gate (deep_review/cr_cli/outcome_eval/tests), the HEAD it ran
-# against; `prlaunch-gate.sh check` requires all four present AND at current HEAD.
+# recording, per gate (deep_review/invariants/cr_cli/outcome_eval/tests), the HEAD it ran
+# against; `prlaunch-gate.sh check` requires all five present AND at current HEAD.
 # Any commit after a gate ran changes HEAD and re-blocks (re-gate rule).
 # No ledger means no PR: legacy plain-sha markers are no longer accepted.
 # Escape hatch: include PRLAUNCH_SKIP=1 in the command (owner-authorized only).
@@ -157,7 +157,7 @@ if [[ "$scan" != *"LINEAR_SKIP=1"* ]]; then
   fi
 fi
 
-# Prefer the per-gate JSON ledger. When it exists it is authoritative: all four
+# Prefer the per-gate JSON ledger. When it exists it is authoritative: all five
 # PRlaunch gates must be recorded at the current HEAD. Delegate to prlaunch-gate.sh
 # `check` (it lives beside this hook) — it names the exact missing/stale gate and
 # the prescriptive fix, which we surface verbatim in the deny reason.
@@ -168,4 +168,4 @@ if [[ -f "$ledger" ]]; then
   deny "PR BLOCKED (PRlaunch ledger): $reason"
 fi
 
-deny "PR BLOCKED: no PRlaunch gate record for $repo/$branch. Run /PRlaunch (deep-review → CR CLI → outcome eval → re-gate) before opening a PR."
+deny "PR BLOCKED: no PRlaunch gate record for $repo/$branch. Run /PRlaunch (deep-review → invariants → CR CLI → outcome eval → re-gate) before opening a PR."
