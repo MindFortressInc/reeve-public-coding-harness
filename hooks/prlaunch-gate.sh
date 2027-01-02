@@ -7,17 +7,33 @@
 # main clone's dirname) -- NOT the worktree directory name, which two repos can
 # share. Ask for the path with `path`; never rebuild it.
 # and records, per gate, the HEAD sha it ran against + a timestamp, so the
-# pr-gate hook can mechanically prove all four PRlaunch quality gates ran on the
+# pr-gate hook can mechanically prove all five PRlaunch quality gates ran on the
 # EXACT bytes being shipped. Any commit after a gate ran changes HEAD and stales
 # that gate's entry -- the re-gate rule, enforced as code instead of prose.
 #
 # Run from inside the target repo (it resolves repo/branch/HEAD itself), or pass
 # --repo-dir <dir> anywhere on the command line.
 #
+# --expect <PREFIX-NNNN> (also anywhere) names the unit's ticket. Required by
+# `record scenarios` and `path --scenarios`: it must exactly equal the ticket
+# token (LINEAR_BRANCH_PREFIX, default dev) in the resolved branch, or
+# `branch:<exact branch name>` on a ticketless branch, else exit 1 before any
+# path is printed or ledger written. A worker run from a sibling's worktree
+# would otherwise read or overwrite that sibling's scenarios.
+#
 # Subcommands:
-#   record scenarios <path>
+#   record scenarios <path> --expect <PREFIX-NNNN>
 #       Register the outcome-eval scenario file BEFORE the eval runs.
 #       Stores {path, sha256 of the file, ts}. Precondition for outcome_eval.
+#   record invariants [<path>]
+#       Run `invariants_gate.py check` on the Review Invariants checklist (default
+#       path: `path --invariants`) -- it runs the repo's ratchets and refuses on
+#       an unanswered invariant, bad evidence or a FAILING ratchet -- then stamp
+#       {sha: HEAD, ts, path, sha256 of the checklist, ratchets: <status>}.
+#       Only FAIL blocks; NONE / NOT RUNNABLE / TIMED OUT record with a WARN
+#       line, and the status is kept so a scorecard can count them. No
+#       --skipped/--na: a repo with no invariants section gets the generic set,
+#       so there is always something to answer.
 #   record deep_review|cr_cli|outcome_eval|tests [--skipped R] [--na R] [--cmd C]
 #                                         [--findings JSON|@file] [--seat S] [--run-id R]
 #       Stamp {sha: current HEAD, ts} for that gate. Rules:
@@ -30,6 +46,8 @@
 #         * --skipped is only valid for cr_cli and requires a reason.
 #         * --na is only valid for outcome_eval and requires a reason.
 #         * --cmd records the verify command (used for tests).
+#         * deep_review and cr_cli are REFUSED when `trim-check.sh gate` says
+#           a trim is due.
 #         * --findings (deep_review / cr_cli only) records the gate's WHOLE
 #           finding set -- a JSON array, or @path to a file holding one; every
 #           element needs a `severity`. Stored with a per-severity histogram,
@@ -65,9 +83,10 @@
 #       OFF BY DEFAULT: nothing is published unless PRLAUNCH_PUBLISH_CR_STATUS=1
 #       is set (see hooks/review-gate-status.sh). Unset, the ledger write is
 #       the whole effect -- no network call, no commit status on your repo.
-#   path [--scenarios|--repo]
-#       Print the resolved ledger path (or the scenarios sidecar path, or the
-#       repo key). Callers must use this instead of rebuilding the path.
+#   path [--scenarios --expect <PREFIX-NNNN>|--invariants|--repo]
+#       Print the resolved ledger path (or the scenarios sidecar path, the
+#       invariants checklist path, or the repo key). Callers must use this
+#       instead of rebuilding the path.
 #   publish-cr-cli
 #       Republish the ALREADY-RECORDED cr_cli attestation at the current HEAD.
 #       /PRlaunch records gates in phases 1-4 on the local branch
@@ -80,8 +99,9 @@
 #       Same opt-in as above: without PRLAUNCH_PUBLISH_CR_STATUS=1 it validates
 #       the entry, says publishing is off, and exits 0.
 #   check
-#       Exit 0 iff all four gate entries exist (skipped/na entries pass on
-#       reason presence) AND every recorded gate sha == current HEAD. On failure
+#       Exit 0 iff all five gate entries exist (skipped/na entries pass on
+#       reason presence) AND every recorded gate sha == current HEAD AND the
+#       invariants checklist still hashes to its recorded sha256. On failure
 #       prints exactly which gate is missing/stale + the prescriptive fix, and
 #       exits 1. On success also prints a one-line history summary (gate=count
 #       per gate), when the ledger has any `history` entries -- ledgers written
@@ -89,6 +109,10 @@
 #       is omitted rather than printed empty.
 
 set -uo pipefail
+
+# --repo-dir / cwd names the repo; a GIT_DIR inherited from a git hook must not
+# (invariants_gate.py drops the same set, so both resolve the same HEAD).
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 
 # The `review-gate/cr-cli` publisher lives in its own hooks/ file so any other
 # caller (e.g. a PR babysitter) can call the SAME function instead of forking a
@@ -124,13 +148,14 @@ else
   }
 fi
 
-GATES="deep_review cr_cli outcome_eval tests"
+GATES="deep_review invariants cr_cli outcome_eval tests"
 
 die() { printf 'prlaunch-gate: %s\n' "$1" >&2; exit 1; }
 
 phase_of() {
   case "$1" in
     deep_review)  printf '1' ;;
+    invariants)   printf '1.5' ;;
     cr_cli)       printf '2' ;;
     outcome_eval) printf '3' ;;
     tests)        printf '4' ;;
@@ -145,21 +170,25 @@ is_gate() {
   esac
 }
 
-# ---- pull --repo-dir out of the args (it may appear anywhere) --------------
+# ---- pull --repo-dir / --expect out of the args (they may appear anywhere) -
 repo_dir=""
+expect=""
 rest=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo-dir)
       [[ $# -ge 2 ]] || die "--repo-dir requires a directory"
       repo_dir="$2"; shift 2 ;;
+    --expect)
+      # A bare trailing --expect stays empty and is refused below as missing.
+      expect="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
     *) rest+=("$1"); shift ;;
   esac
 done
 if [[ ${#rest[@]} -gt 0 ]]; then set -- "${rest[@]}"; else set --; fi
 
 subcmd="${1:-}"
-[[ -n "$subcmd" ]] || die "usage: prlaunch-gate.sh record <gate> [...] | publish-cr-cli | check | path [--scenarios|--repo]  (see header)"
+[[ -n "$subcmd" ]] || die "usage: prlaunch-gate.sh record <gate> [...] | publish-cr-cli | check | path [--scenarios|--invariants|--repo]  (scenarios calls also need --expect <PREFIX-NNNN>; see header)"
 
 # ---- resolve repo IDENTITY / branch / HEAD --------------------------------
 # The ledger key must identify the REPOSITORY. It used to be
@@ -214,6 +243,7 @@ slug="${branch//\//-}"
 okdir="$HOME/.claude/prlaunch-ok"
 ledger="$okdir/${repo}--${slug}.json"
 scenarios_sidecar="$okdir/${repo}--${slug}.scenarios.md"
+invariants_checklist="$okdir/${repo}--${slug}.invariants.md"
 # Where a pre-identity-key run would have written. NOT read as evidence -- its
 # provenance is exactly what was ambiguous -- but named in `check` failures so
 # a suddenly-missing gate is explainable instead of mysterious.
@@ -235,6 +265,22 @@ assert_ledger_identity() {
   [[ -z "$lbranch" || "$lbranch" == "$branch" ]] \
     || die "ledger identity mismatch -- $ledger records branch '$lbranch' but this call resolved '$branch'. Refusing to overwrite another branch's gate evidence."
 }
+
+# The checkout must be the ticket the caller says it is shipping: exact match on
+# the full id, so ENG-768 never passes for ENG-7689.
+if [[ "$subcmd ${2:-}" == "record scenarios" || "$subcmd ${2:-}" == "path --scenarios" ]]; then
+  uprefix=$(tr '[:lower:]' '[:upper:]' <<<"${LINEAR_BRANCH_PREFIX:-dev}")
+  actual="branch:$branch"
+  [[ "$(tr '[:lower:]' '[:upper:]' <<<"$branch")" =~ (^|[^[:alnum:]])${uprefix}-([0-9]+) ]] && actual="$uprefix-${BASH_REMATCH[2]}"
+  want="$expect" why=""
+  [[ "$want" == branch:* ]] || want=$(tr '[:lower:]' '[:upper:]' <<<"$want")
+  if [[ -z "$want" ]]; then why="--expect is required"
+  elif [[ ! "$want" =~ ^(${uprefix}-[0-9]+|branch:.+)$ ]]; then why="--expect '$expect' is not ${uprefix}-NNNN or branch:<exact branch name>"
+  elif [[ "$want" != "$actual" ]]; then why="this checkout is $actual, not $want"
+  fi
+  [[ -z "$why" ]] \
+    || die "$why -- refusing (repo=$repo branch=$branch dir=$repo_dir expected=${expect:-<none>} actual=$actual). Pass --repo-dir <this unit's worktree> --expect <its ${uprefix}-NNNN> (branch:<exact branch name> when the branch has no ticket)."
+fi
 
 ledger_read() { if [[ -f "$ledger" ]]; then cat "$ledger"; else printf '{}'; fi; }
 
@@ -302,11 +348,11 @@ case "$subcmd" in
   record)
     assert_ledger_identity
     gate="${2:-}"
-    [[ -n "$gate" ]] || die "usage: prlaunch-gate.sh record <scenarios|deep_review|cr_cli|outcome_eval|tests> [...]"
+    [[ -n "$gate" ]] || die "usage: prlaunch-gate.sh record <scenarios|deep_review|invariants|cr_cli|outcome_eval|tests> [...]"
 
     if [[ "$gate" == "scenarios" ]]; then
       path="${3:-}"
-      [[ -n "$path" ]] || die "usage: prlaunch-gate.sh record scenarios <path>"
+      [[ -n "$path" ]] || die "usage: prlaunch-gate.sh record scenarios <path> --expect <PREFIX-NNNN>"
       path="${path/#\~/$HOME}"
       [[ -f "$path" ]] || die "scenarios file not found: $path"
       sha=$(file_sha256 "$path")
@@ -321,8 +367,52 @@ case "$subcmd" in
       exit 0
     fi
 
+    if [[ "$gate" == "invariants" ]]; then
+      [[ $# -le 3 ]] || die "usage: prlaunch-gate.sh record invariants [<path>]"
+      path="${3:-$invariants_checklist}"
+      [[ "$path" != -* ]] || die "invariants takes no flags (no --skipped/--na): answer the checklist"
+      path="${path/#\~/$HOME}"
+      [[ -f "$path" ]] \
+        || die "invariants refused -- no checklist at $path. Run 'python3 ~/.claude/hooks/invariants_gate.py template -o \"\$(~/.claude/hooks/prlaunch-gate.sh path --invariants)\"', answer every invariant, then re-record."
+      # Absolute, so `check` (run by pr-gate from elsewhere) finds the same file.
+      path="$(CDPATH='' cd -- "$(dirname "$path")" && pwd)/$(basename "$path")"
+      ig="$_pg_hooks_dir/invariants_gate.py"
+      [[ -f "$ig" ]] || die "invariants refused -- $ig is missing (it ships beside this script)"
+      # A worktree has no .venv: run the ratchets with the main clone's, the
+      # repo's real environment, rather than recording NOT RUNNABLE on every
+      # worktree-built unit. An explicit RATCHET_PYTHON still wins.
+      if [[ -z "${RATCHET_PYTHON:-}" && ! -x "$toplevel/.venv/bin/python" ]]; then
+        common=$(git -C "$toplevel" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+        [[ -x "${common%/.git}/.venv/bin/python" ]] && export RATCHET_PYTHON="${common%/.git}/.venv/bin/python"
+      fi
+      ig_out=$(python3 "$ig" check --repo-dir "$toplevel" "$path") \
+        || die "invariants refused -- fix what invariants_gate.py listed above, then re-record."
+      printf '%s\n' "$ig_out" >&2
+      # Anchored on the gate's own fixed prefix: the checklist path closes the
+      # line, so an unanchored match could read a status out of the path.
+      ratchets=$(sed -nE 's/^invariants-gate: OK -- every invariant answered; ratchets (PASS|FAIL|NONE|NOT RUNNABLE|TIMED OUT) \(.*/\1/p' <<<"$ig_out" | tail -1)
+      [[ -n "$ratchets" ]] || ratchets="UNKNOWN"
+      if [[ "$ratchets" != "PASS" ]]; then
+        printf 'prlaunch-gate: WARN -- ratchets %s; recorded, not blocking (only FAIL blocks; CI on the PR is the backstop). See the ### Ratchets section of %s\n' \
+          "$ratchets" "$path" >&2
+      fi
+      sha=$(file_sha256 "$path")
+      ts=$(now)
+      updated=$(ledger_read | jq \
+        --arg repo "$repo" --arg branch "$branch" --arg head "$head" \
+        --arg path "$path" --arg sum "$sha" --arg ts "$ts" --arg rat "$ratchets" \
+        '.repo=$repo | .branch=$branch | .gates=(.gates // {})
+         | .gates.invariants={sha:$head, ts:$ts, path:$path, sha256:$sum, ratchets:$rat}
+         | .history=((.history // []) + [{gate:"invariants", sha:$head, ts:$ts, ratchets:$rat}])') \
+        || die "jq failed building the invariants entry"
+      atomic_write "$updated"
+      printf 'prlaunch-gate: recorded invariants @ %s for %s/%s (ratchets %s; %s)\n' \
+        "$short" "$repo" "$branch" "$ratchets" "$path"
+      exit 0
+    fi
+
     is_gate "$gate" \
-      || die "unknown gate '$gate' (scenarios|deep_review|cr_cli|outcome_eval|tests)"
+      || die "unknown gate '$gate' (scenarios|deep_review|invariants|cr_cli|outcome_eval|tests)"
 
     # ---- parse the gate flags ---------------------------------------------
     skipped="" ; na="" ; cmd="" ; findings="" ; scen_sha="" ; seat="" ; run_id=""
@@ -399,17 +489,23 @@ case "$subcmd" in
     if [[ "$gate" == "outcome_eval" && $have_na -eq 0 ]]; then
       scen_path=$(ledger_read | jq -r '.scenarios.path // ""')
       [[ -n "$scen_path" ]] \
-        || die "outcome_eval refused -- no scenarios registered. Run 'prlaunch-gate.sh record scenarios <path>' BEFORE the eval, or 'record outcome_eval --na \"<reason>\"' if there is no user-facing surface."
+        || die "outcome_eval refused -- no scenarios registered. Run 'prlaunch-gate.sh record scenarios <path> --expect <PREFIX-NNNN>' BEFORE the eval, or 'record outcome_eval --na \"<reason>\"' if there is no user-facing surface."
       [[ -f "$scen_path" ]] \
-        || die "outcome_eval refused -- the registered scenarios file no longer exists: $scen_path. Re-register the scenarios you actually evaluated ('record scenarios <path>'), then re-run the eval."
+        || die "outcome_eval refused -- the registered scenarios file no longer exists: $scen_path. Re-register the scenarios you actually evaluated ('record scenarios <path> --expect <PREFIX-NNNN>'), then re-run the eval."
       want_sha=$(ledger_read | jq -r '.scenarios.sha256 // ""')
       [[ -n "$want_sha" ]] \
-        || die "outcome_eval refused -- the scenarios entry carries no sha256 (ledger written by an older prlaunch-gate). Re-register with 'record scenarios $scen_path'."
+        || die "outcome_eval refused -- the scenarios entry carries no sha256 (ledger written by an older prlaunch-gate). Re-register with 'record scenarios $scen_path --expect <PREFIX-NNNN>'."
       scen_sha=$(file_sha256 "$scen_path")
       [[ -n "$scen_sha" ]] \
         || die "outcome_eval refused -- could not hash the registered scenarios file: $scen_path. Check that it is readable, then re-run the eval."
       [[ "$scen_sha" == "$want_sha" ]] \
-        || die "outcome_eval refused -- scenarios DRIFTED since they were registered ($scen_path: registered ${want_sha:0:12}, now ${scen_sha:0:12}). Scenarios must be written BEFORE the eval runs. Either re-run the eval against the scenarios as registered, or 'record scenarios $scen_path' again and re-run the eval on the new ones."
+        || die "outcome_eval refused -- scenarios DRIFTED since they were registered ($scen_path: registered ${want_sha:0:12}, now ${scen_sha:0:12}). Scenarios must be written BEFORE the eval runs. Either re-run the eval against the scenarios as registered, or 'record scenarios $scen_path --expect <PREFIX-NNNN>' again and re-run the eval on the new ones."
+    fi
+
+    # trim-check.sh refuses with exit 10 only, so a crash never blocks.
+    if [[ "$gate" == deep_review || "$gate" == cr_cli ]]; then
+      bash "$_pg_hooks_dir/trim-check.sh" -C "$toplevel" gate "$gate"
+      [[ $? -ne 10 ]] || die "$gate refused by trim-check.sh (reason above)"
     fi
 
     ts=$(now)
@@ -466,12 +562,37 @@ case "$subcmd" in
     # Mirror the finding set into the automation ledger so a scorecard or an
     # escape audit can query it without walking every per-branch gate file.
     if [[ $have_findings -eq 1 ]]; then
+      # The reviewed diff's size, so an escape audit can bucket escapes by size
+      # offline. REVIEW_BASE (the full commit id of the base the completed
+      # review diffed against) pins the range to <base>...<head>: resolving the
+      # target again here would move the merge base if a stacked parent moved
+      # since the review. No pinned base, or one not present here, leaves the
+      # size out: an unmeasured review is unknown, never a guess.
+      # GIT_NO_LAZY_FETCH: a partial clone must not fetch from its promisor
+      # remote here. A pinned base is also stamped on the row as review_base.
+      size='{}'
+      review_base=""
+      if [[ "${REVIEW_BASE:-}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
+         && GIT_NO_LAZY_FETCH=1 git -C "$toplevel" cat-file -e "${REVIEW_BASE}^{commit}" 2>/dev/null; then
+        review_base="$REVIEW_BASE"
+      fi
+      if [[ -n "$review_base" && -x "$HOME/.claude/hooks/review-size.sh" ]]; then
+        size=$(GIT_NO_LAZY_FETCH=1 "$HOME/.claude/hooks/review-size.sh" -C "$toplevel" --json "$review_base...$head" 2>/dev/null \
+          | jq -cs 'if length == 1 and (.[0] | type) == "object"
+                    then .[0] | {lines_raw: .raw, lines_filtered: .filtered} else {} end' 2>/dev/null) \
+          || size='{}'
+        [[ -n "$size" ]] || size='{}'
+      fi
       event=$(jq -cn \
         --arg repo "$repo" --arg branch "$branch" --arg gate "$gate" \
         --arg sha "$head" --argjson fnd "$findings" --argjson bysev "$by_severity" \
+        --argjson size "$size" --arg rb "$review_base" \
+        --arg hs "$have_skipped" --arg skipped "$skipped" \
         '{event:"gate_findings", skill:"prlaunch", repo:$repo, branch:$branch,
           gate:$gate, sha:$sha, findings_count:($fnd|length),
-          by_severity:$bysev, findings:$fnd}') \
+          by_severity:$bysev, findings:$fnd} + $size
+         + (if $rb == "" then {} else {review_base:$rb} end)
+         + (if $hs == "1" then {skipped:$skipped} else {} end)') \
         || die "jq failed building the gate_findings event"
       # The gate file is the source of truth and is already written; the ledger
       # row is the queryable mirror. Warn LOUDLY but do not fail the gate -- a
@@ -565,6 +686,14 @@ case "$subcmd" in
             printf 'STALE gate: %s (recorded %s, HEAD %s) -- re-run Phase %s on HEAD %s, then prlaunch-gate.sh record %s\n' \
               "$gate" "${gsha:0:8}" "$short" "$phase" "$short" "$gate" >&2
             problems=1
+          elif [[ "$gate" == "invariants" ]]; then
+            ipath=$(jq -r '.gates.invariants.path // ""' <<<"$data")
+            isum=$(jq -r '.gates.invariants.sha256 // ""' <<<"$data")
+            if [[ -z "$ipath" || ! -f "$ipath" || "$(file_sha256 "$ipath")" != "$isum" ]]; then
+              printf 'DRIFTED gate: invariants -- the checklist (%s) is missing or changed since it was recorded. Re-run Phase 1.5 on HEAD %s, then prlaunch-gate.sh record invariants\n' \
+                "${ipath:-?}" "$short" >&2
+              problems=1
+            fi
           fi
           ;;
       esac
@@ -574,7 +703,7 @@ case "$subcmd" in
         "$legacy_ledger" "$repo" >&2
     fi
     [[ $problems -eq 0 ]] || exit 1
-    printf 'prlaunch-gate: OK -- all 4 gates recorded at HEAD %s for %s/%s\n' "$short" "$repo" "$branch"
+    printf 'prlaunch-gate: OK -- all %d gates recorded at HEAD %s for %s/%s\n' "$(wc -w <<<"$GATES")" "$short" "$repo" "$branch"
     # Surface the append-only history so `check` output visibly shows
     # this is a ledger of every stamp ever recorded, not just a latch holding the
     # latest one.
@@ -595,8 +724,9 @@ case "$subcmd" in
     case "${2:-}" in
       "")           printf '%s\n' "$ledger" ;;
       --scenarios)  printf '%s\n' "$scenarios_sidecar" ;;
+      --invariants) printf '%s\n' "$invariants_checklist" ;;
       --repo)       printf '%s\n' "$repo" ;;
-      *)            die "usage: prlaunch-gate.sh path [--scenarios|--repo]" ;;
+      *)            die "usage: prlaunch-gate.sh path [--scenarios --expect <PREFIX-NNNN>|--invariants|--repo]" ;;
     esac
     exit 0
     ;;
