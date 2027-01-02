@@ -222,9 +222,8 @@ class PrlaunchGateTest(unittest.TestCase):
         self.assertIn("template", out + err)
 
     def test_invariants_default_path_is_path_invariants(self):
-        # The checklist is keyed like the ledger (repo identity), not
-        # like invariants_gate.py's own default (the worktree dirname), so
-        # PRlaunch passes `template -o "$(prlaunch-gate.sh path --invariants)"`.
+        # The checklist is keyed like the ledger (repo identity);
+        # invariants_gate.py asks this script for its own default.
         rc, out, err = self.gate("path", "--invariants")
         self.assertEqual(rc, 0, out + err)
         default = out.strip()
@@ -235,6 +234,16 @@ class PrlaunchGateTest(unittest.TestCase):
         rc, out, err = self.gate("record", "invariants")
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self._ledger()["gates"]["invariants"]["path"], default)
+
+    def test_invariants_stamps_this_repo_under_an_inherited_git_dir(self):
+        other = os.path.join(self.sbx.dir, "other")
+        make_git_repo(other, "me/eng-8-y", self.sbx.env())
+        rc, out, err = run_hook_args(
+            self.sbx, "prlaunch-gate.sh",
+            ["--repo-dir", self.repo, "record", "invariants", self._answers()],
+            extra_env={"GIT_DIR": os.path.join(other, ".git")})
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._ledger()["gates"]["invariants"]["sha"], self.head)
 
     def test_invariants_rejects_skip_and_na(self):
         self.assertEqual(self.gate("record", "invariants", "--skipped", "x")[0], 1)
