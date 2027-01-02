@@ -532,6 +532,39 @@ o=$(CR_SEAT_WAIT_MAX=0 "$WRAP" --base main 2>&1); rc=$?
 check "review output kept" "handled in api/limits.py" "$o"
 check "no seat put on cooldown" "0" "$(ls "$SCRATCH/seats"/*/.limited_until 2>/dev/null | wc -l | tr -d ' ')"
 
+echo "T24b: an --agent rate-limit EVENT earns 75; an object that only quotes the phrase does not"
+cat > "$SCRATCH/bin/coderabbit" <<'STUB24B'
+#!/usr/bin/env bash
+printf '%s\n' "$EVENT"
+exit 1
+STUB24B
+chmod +x "$SCRATCH/bin/coderabbit"
+# <want> <event>: genuine refusals, then malformed events and quoted phrases.
+while read -r want event; do
+  for path in seat fallback; do
+    if [[ $path == seat ]]; then seats="$CR_SEATS_DIR"; else seats="$SCRATCH/empty"; fi
+    rm -f "$SCRATCH/seats"/*/.uses "$SCRATCH/seats"/*/.limited_until
+    EVENT="$event" CR_SEATS_DIR="$seats" CR_SEAT_WAIT_MAX=0 "$WRAP" --agent >/dev/null 2>&1; rc=$?
+    [[ $rc -eq $want ]] && { echo "  PASS: $path -> exit $want: $event"; pass=$((pass+1)); } || { echo "  FAIL: $path -> exit $rc (want $want): $event"; fail=$((fail+1)); }
+    [[ $path == seat && $want == 75 ]] && check "every seat tried, then rested" "3" "$(ls "$SCRATCH/seats"/*/.limited_until 2>/dev/null | wc -l | tr -d ' ')"
+  done
+done <<'EVENTS'
+75 {"type":"error","errorType":"rate_limit","message":"Rate limit exceeded","recoverable":true,"details":{},"metadata":{"waitTime":"9 minutes"}}
+75 {"type":"error","message":"Rate limit exceeded. Try again in 15 minutes"}
+75 {"message":"Rate limit exceeded","details":{},"type":"error"}
+1 {"type":"error","message":"Rate limit exceeded"
+1 {"type":"finding","message":"Rate limit: never retried","meta":{"type":"error"}}
+1 {"type":"finding","meta":{"type":"error","message":"Rate limit exceeded"}}
+1 {"type":"error","message":"Review failed: bad diff","details":{"message":"Rate limit exceeded"}}
+1 {"type":"error","message":"Review failed: could not check the rate limit"}
+1 {"type":"error","message":"Rate limit check returns too early"}
+1 {"type":"error","message":"Review failed:\nRate limit exceeded"}
+1 {"type":"status","phase":"analyzing","status":"reviewing","message":"Rate limited, retrying in 5s"}
+EVENTS
+EVENT='{"type":"error","message":"Rate limit exceeded"}' \
+  CR_SEATS_DIR="$SCRATCH/empty" "$WRAP" --base main >/dev/null 2>&1; rc=$?
+check "JSON-looking plain stdout keeps the CLI's exit 1" "[1]" "[$rc]"
+
 echo "T25: the monthly spend cap exits 75 at once, without rotating seats"
 # Real shape: every seat fails "Failed to start review" with exit 1, and only an
 # OAuth identity's `coderabbit usage` can see billing -- API-key seats print

@@ -460,7 +460,8 @@ If the rig writes to a real local DB, snapshot the rows you'll touch first and r
 Once every scenario PASSES (or is waived), **stamp the gate** against the current HEAD:
 
 ```bash
-~/.claude/hooks/prlaunch-gate.sh record outcome_eval
+WT=<this unit's worktree>   # the one the scenarios were registered from
+~/.claude/hooks/prlaunch-gate.sh record outcome_eval --repo-dir "$WT"
 ```
 
 **Do not proceed to phase 4 until every applicable scenario PASSES (or is waived) and you have quoted the real output for each.**

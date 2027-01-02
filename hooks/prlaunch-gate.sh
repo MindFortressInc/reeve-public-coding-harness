@@ -108,6 +108,10 @@
 
 set -uo pipefail
 
+# --repo-dir / cwd names the repo; a GIT_DIR inherited from a git hook must not
+# (invariants_gate.py drops the same set, so both resolve the same HEAD).
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+
 # The `review-gate/cr-cli` publisher lives in its own hooks/ file so any other
 # caller (e.g. a PR babysitter) can call the SAME function instead of forking a
 # second one.
@@ -265,7 +269,7 @@ assert_ledger_identity() {
 if [[ "$subcmd ${2:-}" == "record scenarios" || "$subcmd ${2:-}" == "path --scenarios" ]]; then
   uprefix=$(tr '[:lower:]' '[:upper:]' <<<"${LINEAR_BRANCH_PREFIX:-dev}")
   actual="branch:$branch"
-  [[ "$(tr '[:lower:]' '[:upper:]' <<<"$branch")" =~ ${uprefix}-([0-9]+) ]] && actual="$uprefix-${BASH_REMATCH[1]}"
+  [[ "$(tr '[:lower:]' '[:upper:]' <<<"$branch")" =~ (^|[^[:alnum:]])${uprefix}-([0-9]+) ]] && actual="$uprefix-${BASH_REMATCH[2]}"
   want="$expect" why=""
   [[ "$want" == branch:* ]] || want=$(tr '[:lower:]' '[:upper:]' <<<"$want")
   if [[ -z "$want" ]]; then why="--expect is required"

@@ -45,11 +45,11 @@ RG_MAX_DESCRIPTION=140
 # URL has no owner segment -- a bogus slug would post a status to a repo that
 # isn't ours, which is worse than not posting one.
 rg_repo_slug() {
-  local dir="${1:-}" url name rest owner branch remote=""
+  local dir="${1:-}" url name rest owner branch remote
   [ -n "$dir" ] || return 0
-  if branch=$(git -C "$dir" symbolic-ref -q --short HEAD 2>/dev/null); then
-    remote=$(git -C "$dir" config "branch.$branch.remote" 2>/dev/null) || remote=""
-  fi
+  # Not `symbolic-ref --short`: it prints `heads/<branch>` when a tag shares the name.
+  branch=$(git -C "$dir" branch --show-current 2>/dev/null) || branch=""
+  remote=$(git -C "$dir" config "branch.$branch.remote" 2>/dev/null) || remote=""
   case "$remote" in ""|.) remote=origin ;; esac
   if ! url=$(git -C "$dir" remote get-url "$remote" 2>/dev/null); then
     return 0

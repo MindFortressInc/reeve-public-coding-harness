@@ -91,8 +91,10 @@ shell_code_only() {
         if (c == "\\") {
           if (q == 0 && d != "") out = out (d ~ /[A-Za-z0-9_.\/+:@%,=~^-]/ ? d : \
             !exact ? "_" : (d in ord) ? sprintf("\037%02x", ord[d]) : d)
-          if (q == 0 && d == "")               # line continuation
-            cont = (i == 1) ? pc : (le == i - 1 || substr(line, i - 1, 1) !~ /[ \t]/)
+          # Line continuation: mid-word unless a blank or an unescaped operator
+          # ended the word. `)` is left out: one closing `$(…)` does not end it.
+          if (q == 0 && d == "")
+            cont = (i == 1) ? pc : (le == i - 1 || substr(line, i - 1, 1) !~ /[ \t;&|<>(]/)
           le = i + 1; i += 2; continue   # le: last escaped index
         }
         if (c == "$" && d == "(") { stack[++sp] = q; q = 0; out = out "("; i += 2; continue }
