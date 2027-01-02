@@ -55,6 +55,23 @@ def _parse_frontmatter(text):
     return keys
 
 
+_STASH_CMD = re.compile(r"git\s+(?:-C\s+\S+\s+)?stash\b(?!\s+(?:list|show)\b)")
+_STASH_BAN = re.compile(r"\b(?:never|avoid|ban\w*|forbid\w*|den(?:y|ies)|do not|don't|must not)\b", re.I)
+# A ban word exempts only the stash command in its own clause.
+_CLAUSE_BREAK = re.compile(r"[;:.!?](?:\s|$)|\s[\u2014-]\s|" + _STASH_CMD.pattern)
+
+
+def _prescribes_git_stash(line):
+    """True when `line` tells the reader to run a mutating `git stash`."""
+    prev = 0
+    for m in _STASH_CMD.finditer(line):
+        clause = _CLAUSE_BREAK.split(line[prev:m.start()])[-1]
+        if not _STASH_BAN.search(clause):
+            return True
+        prev = m.end()
+    return False
+
+
 class StaticChecksTest(unittest.TestCase):
     def test_shellcheck_errors(self):
         if not shutil.which("shellcheck"):
@@ -263,6 +280,40 @@ class StaticChecksTest(unittest.TestCase):
             rel = os.path.relpath(path, REPO_ROOT)
             self.assertIn("name", keys, "%s: frontmatter needs name" % rel)
             self.assertIn("description", keys, "%s: frontmatter needs description" % rel)
+
+    def test_no_markdown_prescribes_git_stash(self):
+        """refs/stash is shared by every worktree, and Codex runs no stash-guard hook."""
+        ls = subprocess.run(["git", "-C", REPO_ROOT, "ls-files", "-z"], capture_output=True, text=True)
+        tracked = set(ls.stdout.split("\0")) if ls.returncode == 0 else None
+        files = sorted(
+            p for d in ("skills", "commands", "agents", "hooks", "rules", "playbooks")
+            for p in glob.glob(os.path.join(REPO_ROOT, d, "**", "*.md"), recursive=True)
+            if tracked is None or os.path.relpath(p, REPO_ROOT) in tracked)
+        self.assertTrue(files, "no markdown files found")
+        offenders = []
+        for path in files:
+            with open(path, encoding="utf-8") as fh:
+                for number, line in enumerate(fh, 1):
+                    if _prescribes_git_stash(line):
+                        offenders.append("%s:%d" % (os.path.relpath(path, REPO_ROOT), number))
+        self.assertEqual([], offenders,
+                         "prose prescribes `git stash`; use `git worktree add --detach "
+                         "<scratchpad>/<unit>/base <base-sha>` or a scratch commit")
+
+    def test_stash_scanner_scopes_each_ban_to_its_own_clause(self):
+        for line in ("If you already edited, recover it with `git stash` (stash → `git stash pop`).",
+                     "git -C ../wt stash push -- f",
+                     "Never run git stash here; in another worktree, run git stash pop.",
+                     "Never use the shared stash: run git stash pop in the other worktree.",
+                     "Never stash in place \u2014 run `git stash pop` later.",
+                     "NEVER `git stash`, then `git stash apply`."):
+            self.assertTrue(_prescribes_git_stash(line), line)
+        for line in ("- NEVER `git stash` (push/pop/apply/drop/save/clear, or bare).",
+                     "Done. Never set edits aside with `git stash`: no.",
+                     "Avoid git stash when working in another worktree.",
+                     "They must not revert others' work or use `git stash`.",
+                     "`git stash list`/`git stash show` are fine."):
+            self.assertFalse(_prescribes_git_stash(line), line)
 
 
     def test_no_credential_on_a_command_line(self):

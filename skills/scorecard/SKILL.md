@@ -66,6 +66,22 @@ The **Deep-review escapes** section comes from `hooks/cr-parity.py`:
   `python3 ~/.claude/hooks/cr-parity.py`. The bar is informational only; it needs
   the owner's sign-off and nothing is gated on it.
 
+The **PR size** section tracks whether review grows PRs and whether trims shrink them:
+- **PR set.** The PRs babysit merged in each window (`merge_deploy` rows). Each is read
+  once from GitHub and cached in `~/.claude/scorecard-pr-commits.jsonl` (`--pr-cache`).
+  A bare repo name resolves against `--gh-owner` / `$SCORECARD_GH_OWNER`; unset, that PR
+  is left out. A fresh cache costs about a second per PR, so give Step 1 a long timeout;
+  a killed run resumes.
+- **Review growth and shrinking commits.** Per-commit counts, merge commits excluded,
+  review commits picked by headline (`REVIEW_COMMIT`), every other commit is build.
+  Growth is review's net lines over build's; a commit made the PR smaller when it
+  deleted more than it added. Targets: growth ≤10%, shrinking ≥25%.
+- **Trims.** `trim` rows from `hooks/trim-check.sh`, skipped ones excluded; the cut is
+  `filtered_before - filtered_after`.
+- **No trim.** Merged PRs of 300+ lines whose branch has no trim row (skipped ones
+  count, as in trim-check's gate). Size is the largest `review_round` filtered count,
+  else GitHub's raw count. Should be none once the trim step runs.
+
 ## Step 2 — Find (or create once) the standing scorecard ticket
 
 The report is posted as a COMMENT on ONE standing ticket so the weekly cadence
