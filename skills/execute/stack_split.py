@@ -260,9 +260,11 @@ def restack(cwd, old_parent, onto, cascade=False):
     if at_risk:
         res["detail"] = "move aside the untracked or ignored files the rebase would overwrite: " + ", ".join(at_risk[:5])
         raise Refused("busy", res)
+    # Detached, and the branch moves last: an interruption leaves it on the old commits.
     if git(cwd, "-c", "rebase.rebaseMerges=false", "-c", "rebase.updateRefs=false", "rebase", "-q",
-           "--no-autostash", "--onto", onto_sha, base, check=False).returncode:
+           "--no-autostash", "--onto", onto_sha, base, head, check=False).returncode:
         git(cwd, "rebase", "--abort", check=False)
+        git(cwd, "switch", "-q", branch)
         raise Refused("conflict", res)
     new = rev(cwd, "HEAD")
     if tree(cwd, new) != want_tree:
@@ -271,6 +273,7 @@ def restack(cwd, old_parent, onto, cascade=False):
                   "restack: keep the merge resolutions").stdout.strip()
         git(cwd, "reset", "-q", "--keep", fix)
         new = fix
+    git(cwd, "switch", "-q", "-C", branch)
     res["new_head"], res["files"] = new, changed(cwd, onto_sha, new)
     res["status"] = "restacked"
     return res

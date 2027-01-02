@@ -53,7 +53,7 @@ git switch --no-overwrite-ignore <child branch> &&
 python3 -I ~/.claude/skills/execute/stack_split.py restack --old-parent "$OLD" --onto origin/<default>
 ```
 
-Only the child's own commits move onto `<default>`. What a linear rebase would drop from the child's merge commits comes back in one commit, listed in `restored`. A rerun after the push prints `already_restacked`. Before the push, the old remote tip still holds the parent's commits, so a rerun reports `remote_ahead`: push the first run's result instead of pulling.
+Only the child's own commits move onto `<default>`. What a linear rebase would drop from the child's merge commits comes back in one commit, listed in `restored`. A rerun after the push prints `already_restacked`. Before the push, the old remote tip still holds the parent's commits, so a rerun reports `remote_ahead`: push the first run's result instead of pulling. The branch itself moves last: after an interrupted or failed run, `git switch <child branch>` (finish or abort a rebase first) and run it again.
 
 It refuses with exit 1 and leaves HEAD alone in these cases; `status` says which:
 - `busy`: uncommitted changes, a detached HEAD, a rebase, merge or cherry-pick in progress, or an untracked or ignored file (a local `.env`) where the rebase would write. Move that file aside.
