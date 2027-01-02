@@ -111,7 +111,7 @@ MARKED=$(ls ~/.claude/prlaunch-ok/ 2>/dev/null | devrefs)
 PR_SCAN_RC=1; PR_REFS=""
 if [ -n "$(owners)" ]; then
   PR_JSON=$(timeout 60 gh search prs $(owners | sed 's/^/--owner=/') --state open --sort created --order desc --json title,body --limit 1000 2>/dev/null </dev/null) \
-    && PR_REFS=$(printf '%s' "$PR_JSON" | jq -r --arg p "$P" '.[]|.title,(.body // ""|scan("\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[: ]+\\[?" + $p + "-?[0-9]+(?:\\]?(?:, *| and )\\[?" + $p + "-?[0-9]+)*"; "i"))') && PR_SCAN_RC=0
+    && PR_REFS=$(printf '%s' "$PR_JSON" | jq -r --arg p "$P" '.[]|.title,(.body // ""|scan("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[: ]+\\[?" + $p + "-?[0-9]+(?:\\]?(?:, *| and )\\[?" + $p + "-?[0-9]+)*"))') && PR_SCAN_RC=0
   if [ "$PR_SCAN_RC" != 0 ]; then
     echo "WARN: PR scan failed, so open PRs are missing from dedup; holding every RETRY/REPICK this wake" >&2
   elif [ "$(printf '%s' "$PR_JSON" | jq length)" -ge 1000 ]; then
@@ -147,7 +147,7 @@ Query your tracker for backlog tickets created in the last `days` (for Linear: `
 ```bash
 SCRATCH="${SCRATCH:?set SCRATCH to your session scratchpad dir}"
 DAYS=$(jq -r '.days // 7' /tmp/bulldozer-state.json)
-C=$(date -u -v-"${DAYS}"d +%Y%m%dT%H%M%SZ 2>/dev/null || date -u -d "-${DAYS} days" +%Y%m%dT%H%M%SZ 2>/dev/null)
+C=""; [ -n "$DAYS" ] && C=$(date -u -v-"${DAYS}"d +%Y%m%dT%H%M%SZ 2>/dev/null || date -u -d "-${DAYS} days" +%Y%m%dT%H%M%SZ 2>/dev/null)
 R="${TICKET_REVIEW_HOME:-$HOME/.claude/ticket-reviews}"
 OK='{}'; U="$SCRATCH/review_unreadable.txt"; : > "$U"
 # A ledger jq can't read, or with no `reviewed` map, is unreadable unless last written before the window.
