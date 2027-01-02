@@ -33,6 +33,7 @@ Install in ~/.claude/settings.json:
     { "type": "command", "command": "~/.claude/hooks/linear-review-gate.py", "timeout": 10 }
   ] } ] }
 """
+from __future__ import annotations
 import json
 import os
 import re
