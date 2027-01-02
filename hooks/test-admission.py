@@ -40,7 +40,8 @@ Rules, DENY only:
 Wrapper scripts are read too: a `cap.sh` running `pytest -n 2 --timeout=0`
 once slipped past and panicked the kernel. A segment that executes a shell script
 (`./x.sh`, `/abs/x.sh`, `bash|sh|zsh x.sh`) has the script's pytest lines held
-to rules 1, 3 and 4, and its vitest lines to rule 5. Rule 2 is not applied
+to rules 1, 3 and 4, and its vitest lines to rule 5; what a sourced file does
+to the caps and the directory carries on after it. Rule 2 is not applied
 inside scripts: their path args are usually variables. An unreadable or
 oversized script fails open, and so do arguments a caller forwards into a
 script or `bash -c` body (`"$@"`, `$1`).
@@ -53,9 +54,10 @@ deny beat both rewrites, even under bypassPermissions.
 
 Liveness comes from `ps`, so a crashed or finished run frees its slot with
 nothing to reap. A claim file covers the gap between admission and the pytest
-process appearing (cd, fetch, venv start); claims older than CLAIM_TTL are
-ignored. A session's own full-suite claim never blocks it, but its worker
-claims count: it can admit another run before its first shows up in `ps`.
+process appearing (cd, fetch, venv start): it holds its workers until they are
+seen under the shell running its command, and is ignored past CLAIM_TTL. A
+session's own full-suite claim never blocks it, but its worker claims count:
+it can admit another run before its first shows up in `ps`.
 
 Escape hatch: TEST_ADMISSION_BYPASS=1 inline or in the env (logged).
 Ledger: JSONL at TEST_ADMISSION_LOG (default ~/.claude/test-admission.log).
@@ -207,6 +209,11 @@ class Seg(list):
         super().__init__(words)
         self.redirs = []
         self.writes = []  # (target file, heredoc body): `cat <<EOF > run.sh` (rescanned if run.sh is run)
+
+
+class Chain(list):
+    """An and-or list's items so far; .member: where its current pipeline member starts."""
+    member = 0
 
 
 def _with_redirs(text, seg):
@@ -537,14 +544,17 @@ def cd_target(seg):
 
 
 def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=False):
-    """Yield (tokens, backgrounded), one per simple command; backgrounded =
-    it overlaps what runs next: its and-or list ends in a lone `&`
-    (`a && b &`, `( ... ) &`), or it feeds a pipe. With depth, also the path
+    """Yield (tokens, lane), one per simple command. lane is False in the
+    foreground, else an id shared by commands that follow one another while
+    overlapping every other lane (see reserve): an and-or list ending in a lone
+    `&` (`a && b &`, `( ... ) &`), or a member feeding a pipe, each with all
+    its groups, substitutions and heredocs run. With depth, also the path
     of subshells it sits in (a tuple of ids, () at top level: each `( ... )`,
     each backgrounded list and each pipeline member is its own subshell) and
     whether it runs only conditionally (after `&&` / `||`). With lines, also
     its 1-based line number."""
-    ids, opened, bufs, chains, deep = 0, [], [[]], [[]], 0  # per open group: commands, current list
+    ids, opened, bufs, chains, deep = 0, [], [[]], [Chain()], 0  # per open group: commands, current list
+    stages = [(object(), 0)]  # per open group: the lane of the pipeline member being read, by position
 
     def heredocs(seg, piped_out):
         """Items for the heredoc bodies seg feeds, scanned as a child shell
@@ -590,7 +600,7 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
                 toks = tokenize(body)
                 queue.extend(b for t in toks for b in getattr(t, "subs", ()))
                 for s2, _b2, p2, c2 in segments(None, depth=True, _nest=_nest + 1, _tokens=toks):
-                    yield [s2, True, base + p2, (), (), n, c2]
+                    yield [s2, object(), base + p2, (), (), n, c2]
             return
         h = command_word(seg)[0]
         if h < len(seg) and (seg[h] == "eval" or (os.path.basename(seg[h]) in SHELLS
@@ -606,8 +616,8 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
                 yield [s2, b2, base + p2, (), (), n, c2]  # runs before the command, in order
 
     def done(items):
-        for seg, bg, grp, lst, pipe, n, cond in items:
-            yield (seg, bg) + ((grp + lst + pipe, cond) if depth else ()) + ((n,) if lines else ())
+        for seg, lane, grp, lst, pipe, n, cond in items:
+            yield (seg, lane) + ((grp + lst + pipe, cond) if depth else ()) + ((n,) if lines else ())
 
     piped = cond = False
     psub, inner, owner, n = 0, [], None, 1
@@ -621,7 +631,8 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
                 bufs[-1].extend(kids)
                 chains[-1].extend(kids)
             if not (isinstance(last, Op) and last in ("&&", "||", "|", "|&")):  # else the list goes on
-                chains, piped, cond = [[] for _ in chains], False, False  # a newline ends every list
+                chains, piped, cond = [Chain() for _ in chains], False, False  # a newline ends every list
+                stages[-1] = (stages[-1][0], 0)
             if len(bufs) == 1 and not chains[-1]:  # a list still open (`a &&` at line end) may yet be `&`-ed
                 yield from done(bufs[0])
                 bufs[0] = []
@@ -636,9 +647,9 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
                 body = " ".join(map(_q, inner))
                 owner.redirs[-1] = _redir(owner.redirs[-1] + "(" + body + ")", False)
                 ids += 1  # its body still runs, alongside the command: a backgrounded subshell
-                base = tuple(opened) + (ids,)
-                bufs[-1].extend([s2, True, base + p2, (), (), n, c2]
-                                for s2, _b2, p2, c2 in segments(None, depth=True, _nest=_nest + 1,
+                base, lane = tuple(opened) + (ids,), object()
+                bufs[-1].extend([s2, b2 or lane, base + p2, (), (), n, c2]
+                                for s2, b2, p2, c2 in segments(None, depth=True, _nest=_nest + 1,
                                                                 _tokens=list(inner)))
             continue
         if target and tok == "(" and isinstance(tok, Op) and _nest < MAX_NESTING:  # deeper: a plain group
@@ -660,7 +671,7 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
         if seg:
             if piped or pipe:
                 ids += 1
-            item = [seg, tok == "&" or pipe, at, (), (ids,) if piped or pipe else (), n, cond]
+            item = [seg, False, at, (), (ids,) if piped or pipe else (), n, cond]
             bufs[-1].append(item)
             chains[-1].append(item)
             kids = list(heredocs(seg, pipe))
@@ -668,15 +679,21 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
             chains[-1].extend(kids)
         seg, piped = Seg(), pipe
         cond = tok in ("&&", "||") or (pipe and cond)
+        chain, (job, pos) = chains[-1], stages[-1]
+        if pipe:  # all this member runs overlaps the next one
+            for item in chain[chain.member:]:
+                item[1] = item[1] or stages[-1]
+        if tok not in ("(", ")"):  # the next pipeline reuses these lanes, unless a `&` left them running
+            chain.member, stages[-1] = len(chain), (object() if tok == "&" else job, pos + 1 if pipe else 0)
         if tok == "&":  # the list runs as one background subshell
-            ids += 1
-            for item in chains[-1]:
-                item[1] = True
+            ids, lane = ids + 1, object()
+            for item in chain:
+                item[1] = item[1] or lane
                 if item[2] == tuple(opened):  # a closed group inside is already its own subshell
                     item[3] = (ids,)
-            chains[-1] = []
+            chains[-1] = Chain()
         elif tok == ";":
-            chains[-1] = []
+            chains[-1] = Chain()
         elif tok == "(" and len(opened) >= MAX_NESTING:
             deep += 1
             cond = False
@@ -684,7 +701,8 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
             ids += 1
             opened.append(ids)
             bufs.append([])
-            chains.append([])
+            chains.append(Chain())
+            stages.append((object(), 0))
             cond = False
         elif tok == ")" and deep:
             deep -= 1
@@ -692,6 +710,7 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
             opened.pop()
             closed = bufs.pop()
             chains.pop()
+            stages.pop()
             bufs[-1].extend(closed)
             chains[-1].extend(closed)  # `( ... ) &` backgrounds the whole group
     for buf in bufs:  # unbalanced `(`: flush what is left
@@ -1286,6 +1305,19 @@ def eval_aftermath(inline, scope):
             apply_cd(scope, to, True)
 
 
+def source_aftermath(scope, prefix, cwd, end, unsure):
+    """A sourced file runs in this shell: a cap it left changed (end: its last
+    scope) stays changed, or reads as unknown if unsure that this file ran, and a
+    `cd` it made from cwd leaves the old directory as an alternate. A cap set by
+    prefix (`X=1 source f`) ends with the file."""
+    for k in VITEST_ENV:
+        if k not in prefix and (val := end["env"].get(k) or "") != (scope["env"].get(k) or ""):
+            scope["env"][k] = "" if unsure else val
+    for to in end["alt"] + [end["cwd"]]:
+        if to != cwd:
+            apply_cd(scope, to, True)
+
+
 def vitest_runs(seg, cwd, env, budget=None):
     """([(where, env, args)], workers live at once) for the vitest runs seg
     starts: directly, via `npx -c`/`pm exec`/a bin, or through a package script
@@ -1390,9 +1422,12 @@ def serial(args):
 
 
 def reserve(items):
-    """Workers live at once for [(workers, backgrounded)]: `&` runs overlap, so
-    they add; the rest run one after another, so only the largest counts."""
-    return sum(w for w, bg in items if bg) + max([w for w, bg in items if not bg], default=0)
+    """Workers live at once for [(workers, lane)]: lanes overlap, so they add;
+    runs in one lane follow one another, so only the largest counts."""
+    lanes = {}
+    for w, lane in items:
+        lanes[lane] = max(w, lanes.get(lane, 0))
+    return sum(lanes.values())
 
 
 def script_path(seg, cwd):
@@ -1437,19 +1472,19 @@ def run_target(seg, cwd):
 def script_runs(path, cwd, env, memo, text=None):
     """([(line_no, segment, args)] for each pytest run in a script,
     [(line_no, env, args)] for each vitest run, the workers those runs can
-    have live at once). `cd`, `export` and `unset` are followed; a `bash -c`
-    string is scanned in its own child scope."""
-    out, vout, items = [], [], []
+    have live at once, the scope it ends in). `cd`, `export` and `unset` are
+    followed; a `bash -c` string is scanned in its own child scope."""
+    out, vout, items, top = [], [], [], Scopes(cwd, env)
     try:
         text = open(path, errors="replace").read() if text is None else text
     except OSError:
-        return out, vout, 0
+        return out, vout, 0, top.at(())
 
     def run(n, seg, bg, scope, maybe):  # scope = {"cwd": ..., "env": {...}}, updated by cd/export
         if (inline := inline_command(seg)) is not None:  # a child process: its own Scopes
             child = Scopes(wrapper_cwd(seg, scope["cwd"]), {**scope["env"], **command_word(seg)[1]})
             for s, b, sub, m in segments(inline, depth=True):
-                run(n, s, bg or b, child.at(sub), m)
+                run(n, s, b or bg, child.at(sub), m)
             if _runs_eval(seg):
                 eval_aftermath(inline, scope)
         elif (to := cd_target(seg)) is not None:
@@ -1464,10 +1499,9 @@ def script_runs(path, cwd, env, memo, text=None):
             vout.extend((n, e, a) for _, e, a in vs[0])
             items.append((vs[1], bg))
 
-    top = Scopes(cwd, env)
     for seg, bg, sub, maybe, n in segments(text, depth=True, lines=True):  # whole text: `(` may span lines
         run(n, seg, bg, top.at(sub), maybe)
-    return out, vout, reserve(items)
+    return out, vout, reserve(items), top.at(())
 
 
 def is_full_suite(args):
@@ -1507,20 +1541,25 @@ def ps_rows():
             yield int(parts[0]), int(parts[1]), parts[2], parts[3]
 
 
+def descendants(rows, roots):
+    """The pids in roots and every one under them."""
+    children, out, todo = {}, set(roots), list(roots)
+    for pid, ppid, _, _ in rows:
+        children.setdefault(ppid, []).append(pid)
+    while todo:
+        new = [p for p in children.get(todo.pop(), ()) if p not in out]
+        out.update(new)
+        todo.extend(new)
+    return out
+
+
 def agent_rows():
     """ps_rows() without the machine's own CI jobs: every descendant of a
     self-hosted GitHub Actions `Runner.Worker`. Each runner takes one job at a
     time, so CI is bounded by its runner count already, and counting its jobs
     here would hold slots that local agents need."""
-    rows, children = list(ps_rows()), {}
-    for pid, ppid, _, _ in rows:
-        children.setdefault(ppid, []).append(pid)
-    todo = [pid for pid, _, _, cmd in rows if RUNNER_WORKER.match(cmd)]
-    ci = set(todo)
-    while todo:
-        new = [p for p in children.get(todo.pop(), ()) if p not in ci]
-        ci.update(new)
-        todo.extend(new)
+    rows = list(ps_rows())
+    ci = descendants(rows, [pid for pid, _, _, cmd in rows if RUNNER_WORKER.match(cmd)])
     return [r for r in rows if r[0] not in ci]
 
 
@@ -1538,15 +1577,15 @@ def live_full_suites():
     return [(pid, e, c) for pid, (ppid, e, c) in hits.items() if ppid not in hits]
 
 
-def live_load():
-    """(worker count, holders): live xdist workers plus serial pytest
+def live_load(rows):
+    """(a pid per worker, holders) in agent_rows(): live xdist workers plus serial pytest
     controllers (a controller with -n is represented by its workers), plus
     vitest workers: a node child of a vitest controller, or any process with
     the `--require .../vitest/suppress-warnings.cjs` signature (vitest 4; in
     vitest 2 only the vm pools carry it). A vitest controller with no worker
     processes (threads pool, or not yet forked) counts as TEST_MAX_WORKERS."""
-    load, holders, ctl, vctl, vworkers = 0, [], {}, {}, {}
-    rows = [(pid, ppid, etime, cmd, tokenize(cmd)) for pid, ppid, etime, cmd in agent_rows()]
+    load, holders, ctl, vctl, vworkers = [], [], {}, {}, {}
+    rows = [(pid, ppid, etime, cmd, tokenize(cmd)) for pid, ppid, etime, cmd in rows]
     for pid, ppid, etime, cmd, toks in rows:
         title = VITEST_TITLE.fullmatch(cmd.strip())
         if (title and not title[1]) or (toks and re.fullmatch(r"node\d*", os.path.basename(toks[0]))
@@ -1559,27 +1598,27 @@ def live_load():
         node = bool(toks) and re.fullmatch(r"node\d*", os.path.basename(toks[0])) is not None
         title = VITEST_TITLE.fullmatch(cmd.strip())
         if VITEST_WORKER.search(cmd) or (title and title[1]):
-            load += 1
+            load.append(pid)
             vworkers[ppid] = vworkers.get(ppid, 0) + 1
             continue
         if node and ppid in vctl:  # vitest 2 pre-retitle forks, tsc, a setup server: load, not the pool
-            load += 1
+            load.append(pid)
             continue
         if not toks or not (_is_python(toks[0]) or _is_pytest(toks[0])):
             continue
         if XDIST_WORKER.replace(" ", "") in cmd.replace(" ", ""):
-            load += 1
+            load.append(pid)
             continue
         args = pytest_args(toks, skip_wrappers=False)
         if args is not None and not NO_RUN_OPTS.intersection(args) and serial(args):
             ctl[pid] = (ppid, etime, cmd)
     for pid, (ppid, etime, cmd) in ctl.items():
         if ppid not in ctl:
-            load += 1
+            load.append(pid)
             holders.append(f"pid {pid} ({etime}): {_redact(cmd)[:100]}")
     for pid, (etime, cmd) in vctl.items():
         n = vworkers.get(pid, 0)
-        load += 0 if n else MAX_WORKERS
+        load += [] if n else [pid] * MAX_WORKERS
         holders.append(f"pid {pid} ({etime}, {n or MAX_WORKERS} vitest workers): {_redact(cmd)[:100]}")
     return load, holders
 
@@ -1611,8 +1650,36 @@ def fresh_claims():
             except OSError:
                 pass
         else:
-            out.append(c)
+            out.append({**c, "path": path})
     return out
+
+
+def live_shells(rows):
+    return {pid: cmd for pid, _, _, cmd in rows if os.path.basename(cmd.split(None, 1)[0]) in SHELLS}
+
+
+def still_starting(claims, rows, load):
+    """Workers the claims hold for runs not in ps yet. A claim's run is the
+    shell that started after it with its command in argv (how Claude Code runs
+    Bash). Live workers under that shell come off the claim; once all of them
+    have shown up it holds none, also after they exit. No such shell: it holds
+    them all."""
+    def bare(text):  # that argv quotes the command once more
+        return re.sub(r"[\s'\"\\]", "", text)
+
+    pending, shells = 0, {pid: bare(_redact(cmd)) for pid, cmd in live_shells(rows).items()}
+    for c in sorted(claims, key=lambda c: c.get("ts", 0)):
+        n, old, want = int(c.get("workers", 1)), c.get("shells", shells), bare(c.get("command", ""))
+        shell = next((pid for pid, cmd in shells.items() if pid not in old and want in cmd), None)
+        if shell is not None:
+            run = descendants(rows, [shell])
+            shells = {pid: cmd for pid, cmd in shells.items() if pid not in run}  # one claim per shell
+            n = max(0, n - sum(pid in run for pid in load))
+            if not n:
+                with open(c["path"], "w") as f:
+                    json.dump({**c, "workers": 0}, f)
+        pending += n
+    return pending
 
 
 TO_CI = ("Run only the test files your change affects. The full suite runs in CI on the pull request: "
@@ -1642,11 +1709,12 @@ def admit(session_id, cwd, command, want, full, whole):
                 who = f"just admitted for session {c.get('session_id')} in {c.get('cwd')}"
             return (f"a full pytest suite is already running on this machine ({who}). "
                     f"Limit is {MAX_FULL} at a time. {TO_CI}")
-        load, holders = live_load()
-        pending = sum(int(c.get("workers", 1)) for c in claims)
-        if load + pending + want > MAX_TOTAL:
-            who = "; ".join(holders[:3]) or f"{load} live test workers"
-            return (f"{load} test workers are live on this machine (pytest xdist + vitest) and "
+        rows = agent_rows()
+        load, holders = live_load(rows)
+        pending = still_starting(claims, rows, load)
+        if len(load) + pending + want > MAX_TOTAL:
+            who = "; ".join(holders[:3]) or f"{len(load)} live test workers"
+            return (f"{len(load)} test workers are live on this machine (pytest xdist + vitest) and "
                     f"{pending} more were just admitted; this run adds {want}, over the "
                     f"machine-wide cap of {MAX_TOTAL} "
                     f"(stacked runs once exhausted memory and panicked the machine). Live: {who}. "
@@ -1654,7 +1722,8 @@ def admit(session_id, cwd, command, want, full, whole):
         name = f"claim-{time.time():.6f}-{os.getpid()}.json"
         with open(os.path.join(STATE_DIR, name), "w") as f:
             json.dump({"ts": time.time(), "session_id": session_id, "cwd": cwd,
-                       "command": _redact(command)[:300], "workers": want, "full": full}, f)
+                       "command": _redact(command)[:300], "workers": want, "full": full,
+                       "shells": list(live_shells(rows))}, f)
     return None
 
 
@@ -1727,14 +1796,12 @@ def scan(command, cwd, runs, scripted, vruns, env, memo=None):
         cwd, env = scope["cwd"], scope["env"]
         for target, body in getattr(seg, "writes", ()):
             written[os.path.normpath(os.path.join(cwd or "/", os.path.expanduser(target)))] = body
-        if (path := run_target(seg, cwd)) in written:  # written above, run here: scan that body from here too
-            found, vfound, w = script_runs(path, cwd, {**env, **command_word(seg)[1]}, memo, written[path])
-            scripted.extend((f"{path}:{n}", s, a) for n, s, a in found)
-            vruns.extend((f"{path}:{n}", seg, e, a) for n, e, a in vfound)
-            items.append((w, bg))  # and the file on disk below: an append or a skipped write keeps it
+        i, prefix = command_word(seg)
+        outer = {**env, **prefix}
+        dirs = [wrapper_cwd(seg, c) for c in [cwd] + scope["alt"]]  # everywhere the command may run
+        scripts = [(p, d, written[p]) for d in dirs if (p := run_target(seg, d)) in written]  # written above, run here
         if (inline := inline_command(seg)) is not None:  # `bash -c "pytest ..."`
-            inner = {**env, **command_word(seg)[1]}
-            items.append((scan(inline, wrapper_cwd(seg, cwd), runs, scripted, vruns, inner, memo), bg))
+            items.append((scan(inline, dirs[0], runs, scripted, vruns, outer, memo), bg))
             if _runs_eval(seg):
                 eval_aftermath(inline, scope)
         elif (to := cd_target(seg)) is not None:
@@ -1748,12 +1815,16 @@ def scan(command, cwd, runs, scripted, vruns, env, memo=None):
         elif (vs := memo_runs(memo, seg, scope))[0]:
             vruns.extend((w, seg, e, a) for w, e, a in vs[0])
             items.append((vs[1], bg))
-        elif (path := next(filter(None, (script_path(seg, c) for c in [cwd] + scope["alt"])), None)):
-            outer = {**env, **command_word(seg)[1]}
-            found, vfound, w = script_runs(path, cwd, outer, memo)
+        else:  # the file on disk too: an append or a skipped write keeps it
+            scripts += [(p, d, None) for d in dirs if (p := script_path(seg, d))]
+        unsure = maybe or _control(seg)[1] or len(dirs) > 1 or len(scripts) > 1
+        for path, d, text in scripts:
+            found, vfound, w, end = script_runs(path, d, outer, memo, text)
             scripted.extend((f"{path}:{n}", s, a) for n, s, a in found)
             vruns.extend((f"{path}:{n}", seg, e, a) for n, e, a in vfound)
-            items.append((w, bg))
+            items.append((w, bg))  # only one of them runs, and a lane keeps the largest
+            if seg[i] in ("source", "."):
+                source_aftermath(scope, prefix, d, end, unsure)
     return reserve(items)
 
 
