@@ -225,7 +225,7 @@ def _other_tool(toks, j, x):
         return False
     # docker exec -it web pnpm rm; but in docker exec -u root pnpm rm, pnpm is the container
     ran = 'exec' in toks[j + 1:x - 1]
-    if ran and not re.match(r'[^-]|-[itdT]+$', toks[x - 2]):
+    if ran and not re.match(r'[^-]|-[itdT]+$|-[uwe].|--.+=|--(tty|interactive|detach|privileged|no-TTY)$', toks[x - 2]):
         return False
     return toks[x] in NOT_LOCAL_RM or (pkg and ran)
 
