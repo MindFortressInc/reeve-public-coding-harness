@@ -199,6 +199,10 @@ vc "doc naming a test command allowed" "$(jc "$FE" "cat >> README.md $DOC")"    
 vc "doc through tee allowed"    "$(jc "$FE" "tee -a README.md $DOC")"                               ALLOW
 vc "written script run here denied" "$(jc "$FE" "cat > r.sh $DOC${NL}bash r.sh")"                   DENY "$VP"
 vc "tee'd script run here denied" "$(jc "$FE" "tee r.sh $DOC${NL}bash r.sh")"                       DENY "$VP"
+MORE=$'cat >> r.sh <<\'EOF\'\necho done\nEOF'
+vc "script written in two parts denied" "$(jc "$FE" "cat > r.sh $DOC${NL}$MORE${NL}bash r.sh")"     DENY "$VP"
+vc "script written in an if/else denied" "$(jc "$FE" "if true; then cat > r.sh $DOC${NL}else $MORE${NL}fi; bash r.sh")" DENY "$VP"
+vc "script in a variable run after a cd denied" "$(jc "$FE" "F=\$(mktemp); cat > \"\$F\" $DOC${NL}cd src && bash \"\$F\"")" DENY "$VP"
 vc "heredoc piped to a shell denied" "$(jc "$FE" $'cat <<\'EOF\' | bash\nnpx vitest run\nEOF')"     DENY "$VP"
 python3 - "$HOOK" <<'PY' && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL: deep nesting hangs the hook"; }
 import json, subprocess, sys

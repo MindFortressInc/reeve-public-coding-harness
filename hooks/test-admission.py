@@ -1799,11 +1799,14 @@ def scan(command, cwd, runs, scripted, vruns, env, memo=None):
         scope = scopes.at(sub)
         cwd, env = scope["cwd"], scope["env"]
         for target, body in getattr(seg, "writes", ()):
-            written[os.path.normpath(os.path.join(cwd or "/", os.path.expanduser(target)))] = body
+            for base in {cwd or "/", "/" if target.startswith("$") else cwd or "/"}:  # `$F`: same file after a cd
+                path = os.path.normpath(os.path.join(base, os.path.expanduser(target)))
+                written[path] = written.get(path, "") + body + "\n"  # `>>` keeps what is there
         i, prefix = command_word(seg)
         outer = {**env, **prefix}
         dirs = [wrapper_cwd(seg, c) for c in [cwd] + scope["alt"]]  # everywhere the command may run
-        scripts = [(p, d, written[p]) for d in dirs if (p := run_target(seg, d)) in written]  # written above, run here
+        scripts = [(p, d, written[p]) for d in dirs  # written above, run here
+                   if (p := next((t for t in (run_target(seg, d), run_target(seg, "/")) if t in written), None))]
         if (inline := inline_command(seg)) is not None:  # `bash -c "pytest ..."`
             items.append((scan(inline, dirs[0], runs, scripted, vruns, outer, memo), bg))
             if _runs_eval(seg):
