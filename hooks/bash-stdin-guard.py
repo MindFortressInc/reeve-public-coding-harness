@@ -319,7 +319,7 @@ def escape_equals(cmd: str) -> tuple[str, list[str]]:
             and (name := cmd[m.start("word") + 1:m.end("word")].strip("\"'")) and not shutil.which(name)]
     # A `>` or `<` glued to a word before it (`pip install foo>=1.0`) is a version pin, and
     # `\\=` would leave a redirection writing a file named `=1.0`: that word is reported
-    # whole and not escaped.  A redirection that starts its word (`echo a >==x`) is escaped.
+    # whole and not escaped.
     fixed, words = cmd, []
     for m in reversed(hits):
         at = m.start("word")
@@ -621,7 +621,10 @@ def main() -> int:
                    + ([split_reason(expansions)] if expansions else []))
         if reasons:
             reason = "\n\n".join(reasons)
-            if len(fixed) <= 2000 and all(w[0] == "=" for w in words):
+            if words and re.search(r"[<>]\\=|\\=[^\s;|&()`<>]*[<>]", fixed):
+                # zsh stops at the `=` word before it opens the file; the escaped command would write it
+                reason += "\n\nA `<` or `>` touching that word still redirects. Quote the whole text: `'==>'`, `'foo>=1.0'`."
+            elif len(fixed) <= 2000 and all(w[0] == "=" for w in words):
                 reason += f"\n\nCorrected command:\n{fixed}"
             json.dump(
                 {

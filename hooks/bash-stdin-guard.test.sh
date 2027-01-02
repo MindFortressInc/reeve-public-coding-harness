@@ -210,7 +210,6 @@ check_modifier "unknown command name"   'printf "%s\n" =nosuchcmd17518'      'pr
 check_modifier "single-bracket test"    '[ "$a" == b ] && echo y'            '[ "$a" \== b ] && echo y'
 check_modifier "assignment value"       'SEP=====; echo "$SEP"'              'SEP=\====; echo "$SEP"'
 check_modifier "after a pipe"           'echo a|==b'                         'echo a|\==b'
-check_modifier "redirect target"        'echo a >==x'                        'echo a >\==x'
 check_modifier "inside a cmdsub"        'echo "$(echo ====)"'                'echo "$(echo \====)"'
 check_modifier "inside backticks"       'echo `echo ====`'                   'echo `echo \====`'
 check_modifier "case pattern"           'case $x in =*) echo m;; esac'       'case $x in \=*) echo m;; esac'
@@ -256,6 +255,12 @@ if printf '%s' "$r" | grep -qF '`==== not found`' && printf '%s' "$r" | grep -qF
 
 # A version pin's `>=`: `\=` would redirect into a file named `=1.0`, so no corrected
 # command is offered; the fix is quoting the whole argument.
+# a redirection touching the word: escaped, the command would write a file it never wrote in zsh.
+for c in 'echo a >==x' 'pip install foo >=1.0' 'for f in a b; do echo ==> $f; done' 'if [ 3 >=5 ]; then echo y; fi'; do
+  r=$(reason "$c")
+  case "$r" in *"Corrected command"*) fail=$((fail+1)); echo "FAIL: corrected into a redirection: $c" ;;
+    *"still redirects"*) pass=$((pass+1)) ;; *) fail=$((fail+1)); echo "FAIL: not denied: $c" ;; esac
+done
 r=$(reason 'pip install foo>=1.0; echo ===== hi')
 if printf '%s' "$r" | grep -qF "\`'foo>=1.0'\`" && printf '%s' "$r" | grep -qF '`\=====`' && ! printf '%s' "$r" | grep -q 'Corrected command'; then
   pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: redirect before an equals word"; echo "  got: $r"; fi

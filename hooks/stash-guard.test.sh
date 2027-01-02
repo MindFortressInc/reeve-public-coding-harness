@@ -647,6 +647,10 @@ check "-c hookspath, any case, on merge"    "git -c CORE.HOOKSPATH=/dev/null mer
 check "--config-env hooksPath"              "git --config-env=core.hooksPath=NULLP commit -m x" "$SOLO" DENY "core.hooksPath"
 check "-c via shell variable"              "CFG=core.hooksPath=/dev/null; git -c \"\$CFG\" commit -m x" "$SOLO" DENY "core.hooksPath"
 check "-c unresolvable var fails closed"    "git -c \"\$NOPE_UNSET_VAR\" commit -m x" "$SOLO" DENY "cannot be resolved"
+check "-c with a doubtful part in another key" "git -c \"url.https://x:\$NOPE_UNSET_VAR@h.test/.insteadOf=https://h.test/\" push" "$SOLO" ALLOW
+out=$(j Bash 'git -c "core.hooksPath=$FAKE_TOKEN" commit -m x' "$SOLO" | FAKE_TOKEN=hunter2 python3 "$HOOK")
+case "$out" in *hunter2*) fail=$((fail+1)); echo "FAIL: the denial shows a variable's value" ;;
+  *"overrides core.hooksPath"*) pass=$((pass+1)) ;; *) fail=$((fail+1)); echo "FAIL: -c hooksPath from the environment: $out" ;; esac
 check "-c resolved var, other key"          "CFG=commit.gpgsign=false; git -c \"\$CFG\" commit -m x" "$SOLO" ALLOW
 check "GIT_CONFIG_KEY_0 prefix"             "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x" "$SOLO" DENY "GIT_CONFIG_KEY_0"
 check "GIT_CONFIG_PARAMETERS export"        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; git commit -m x" "$SOLO" DENY "GIT_CONFIG_PARAMETERS"
