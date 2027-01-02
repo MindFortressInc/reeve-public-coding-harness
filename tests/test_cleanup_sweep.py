@@ -270,6 +270,13 @@ class CleanupSweepTest(unittest.TestCase):
             # a change after && may not happen: OLDPWD and the stack are unknown after it
             ('cd /tmp/a; ls x && cd /tmp/b; rm -rf "$OLDPWD/src"', None),
             ("pushd /tmp/a; ls x && pushd /tmp/b; popd; rm -rf src", None),
+            # mv or an earlier rm may have taken the folder a later change goes to
+            ("pushd /work/scratch; mv /work/repo /work/archive; popd; rm -rf victim", None),
+            ("pushd /tmp/s; rm -rf a; popd; rm -rf /tmp/abs", ["/tmp/s/a", "/tmp/abs"]),
+            ("rm -rf stage; pushd stage; cd ..; rm -rf victim", None),
+            ("rm -rf stage; cd stage; cd ..; rm -rf victim", None),
+            ("pushd stage; rm -rf victim", ["/work/repo/stage/victim"]),
+            ("pushd /tmp/s; popd; rm -rf src", ["/work/repo/src"]),
             ("cd /tmp/s || cd /tmp/t; rm -rf src", None),
             ("cd /tmp/s | cat; rm -rf src", None),
             ("f() { cd /tmp/s; }; rm -rf src", None),
