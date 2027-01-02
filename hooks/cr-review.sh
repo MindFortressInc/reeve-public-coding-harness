@@ -702,12 +702,12 @@ while :; do
     fi
 
     cat "$out"; cat "$err" >&2
-    now >> "$seat/.uses"
+    [ -n "$STUCK_REUSE" ] || now >> "$seat/.uses"  # reused twice: no review ran, so no use
     rm -f "$seat/.limited_until" "$out" "$err"
     release "$seat"; held=""
-    # A review actually ran: the CLI's own code is the verdict, clean or not --
-    # except for the codes this wrapper reserves for its own verdicts. See
-    # reserve_codes().
+    # Not a limit, a spend cap or a parse error: this code is the verdict, clean
+    # or not -- except for the codes this wrapper reserves for its own verdicts.
+    # See reserve_codes().
     rc=$(reserve_codes "$rc")
     finished=1
     exit "$rc"

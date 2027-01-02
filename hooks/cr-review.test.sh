@@ -739,6 +739,9 @@ for path in seat fallback; do
     # shellcheck disable=SC2086
     STUCK=1 CR_SEATS_DIR="$seats" "$WRAP" $mode >/dev/null 2>&1; rc=$?
     [[ $rc -eq 1 ]] && { echo "  PASS: $path '$mode' still reused -> exit 1"; pass=$((pass+1)); } || { echo "  FAIL: $path '$mode' still reused -> exit $rc (want 1)"; fail=$((fail+1)); }
+    # Only the fresh review above is a use; the fallback path has no seat to record one on.
+    want=1; [[ $path == seat ]] || want=0
+    check "$path '$mode' still reused -> no use recorded" "$want" "$(cat "$SCRATCH/seats"/*/.uses 2>/dev/null | wc -l | tr -d ' ')"
   done
 done
 
