@@ -8,8 +8,7 @@
 # recording, per gate (deep_review/cr_cli/outcome_eval/tests), the HEAD it ran
 # against; `prlaunch-gate.sh check` requires all four present AND at current HEAD.
 # Any commit after a gate ran changes HEAD and re-blocks (re-gate rule).
-# Back-compat: a legacy plain-sha marker file (no .json suffix) that matches HEAD
-# is accepted with a migration warning while you transition to the ledger.
+# No ledger means no PR: legacy plain-sha markers are no longer accepted.
 # Escape hatch: include PRLAUNCH_SKIP=1 in the command (owner-authorized only).
 #
 # Optional tracker-link gate: the PR must attach to a ticket (branch carries
@@ -57,22 +56,26 @@ case "$cmd" in
   *) exit 0 ;;
 esac
 
-# The code-only projection comes from the shared walk in shell-code-only.sh
-# (same library branch-name-gate.sh and linear-startwork.sh use): quoted spans,
+deny() {
+  jq -n --arg r "$1" '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}'
+  exit 0
+}
+
+# Keep only the parts of the command bash would treat as CODE — quoted spans,
 # heredoc bodies, here-strings and comments are DATA and are dropped, while a
 # heredoc opened inside `"$(…)"` is still recognised and code AFTER a heredoc is
-# still scanned. If the library is missing, fall back to scanning the WHOLE
-# command: that can only over-trigger (deny), never let a real invocation slip.
+# still scanned. The walk lives in hooks/shell-code-only.sh, shared with
+# branch-name-gate.sh and linear-startwork.sh, so the three gates cannot drift.
 lib="$(dirname "$0")/shell-code-only.sh"
 # shellcheck source=hooks/shell-code-only.sh
 [ -r "$lib" ] && . "$lib"
+# Helper absent (a partial copy of this hooks dir): DENY, naming the missing
+# file. Only commands that passed the fast path above (they contain gh…pr…create)
+# ever reach this deny.
 declare -F shell_code_only >/dev/null 2>&1 \
-  || shell_code_only() { printf '%s\n' "$1"; }
+  || deny "PR BLOCKED: hooks/shell-code-only.sh is missing beside pr-gate.sh, so this gate cannot tell a real PR-open from a mention. Restore the hooks directory."
 
-# A backslash before a word character changes nothing bash runs (`\gh` IS `gh`),
-# but the walk drops every escaped character, so `\gh pr create` would project
-# to `h pr create` and slip past the anchor. Unescape those first.
-scan=$(shell_code_only "$(sed -E 's/\\([A-Za-z0-9_])/\1/g' <<<"$cmd")")
+scan=$(shell_code_only "$cmd")
 
 # A real invocation STARTS a command: at the beginning of a line, or right after
 # a separator (`;` `&` `|` `(` `)` `{` `}` `!`), optionally behind any run of
@@ -93,11 +96,6 @@ grep -qE "$TRIGGER_RE" <<<"$scan" || exit 0
 # ("PRLAUNCH_SKIP=1 exists for emergencies") is prose, not a use of it, and must
 # not disarm the gate.
 [[ "$scan" == *"PRLAUNCH_SKIP=1"* ]] && exit 0
-
-deny() {
-  jq -n --arg r "$1" '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}'
-  exit 0
-}
 
 # Repo dir: explicit `cd <dir>` / `git -C <dir>` in the command wins, else hook cwd
 dir=$(jq -r '.cwd // ""' <<<"$input")
@@ -129,7 +127,6 @@ explicit=$(grep -oE '(^|[ ;&|(])cd [^ ;&|]+' <<<"$before_trigger" | tail -1 | aw
 toplevel=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) \
   || deny "PR gate: cannot resolve a git repo from '$dir'. Run gh pr create from the repo, or run /PRlaunch."
 branch=$(git -C "$dir" branch --show-current)
-head=$(git -C "$dir" rev-parse HEAD)
 slug="${branch//\//-}"
 gate_helper="$(dirname "$0")/prlaunch-gate.sh"
 
@@ -146,10 +143,6 @@ ledger=$(bash "$gate_helper" path --repo-dir "$dir" 2>/dev/null)
 # the identity itself, so a wrong path here denies rather than allows.
 [[ -n "$repo" ]] || repo=$(basename "$toplevel")
 [[ -n "$ledger" ]] || ledger="$HOME/.claude/prlaunch-ok/${repo}--${slug}.json"
-# Legacy plain-sha marker stays on the old dirname key -- the only key it was
-# ever written under. It is safe there: it is accepted only when its content
-# equals THIS repo's HEAD, and a foreign repo's sha never does.
-marker="$HOME/.claude/prlaunch-ok/$(basename "$toplevel")--${slug}"
 
 # Tracker link gate: the PR must attach to a ticket (branch carries <prefix>-NNN,
 # or the body/title carries the ticket id). An unlinked PR joins the under-linked
@@ -173,16 +166,6 @@ if [[ -f "$ledger" ]]; then
     exit 0
   fi
   deny "PR BLOCKED (PRlaunch ledger): $reason"
-fi
-
-# BACK-COMPAT: no JSON ledger, but a legacy plain-sha marker.
-# Accept only if it matches HEAD, with a migration warning; a stale marker denies.
-if [[ -f "$marker" ]]; then
-  if [[ "$(cat "$marker")" == "$head" ]]; then
-    jq -n '{systemMessage:"legacy PRlaunch marker accepted — migrate to the per-gate ledger (prlaunch-gate.sh)"}'
-    exit 0
-  fi
-  deny "PR BLOCKED: $repo/$branch changed since PRlaunch gates passed (gated $(cut -c1-8 "$marker"), HEAD ${head:0:8}). Re-run the affected gates (/PRlaunch Phase 4) — green earlier ≠ the final version is green."
 fi
 
 deny "PR BLOCKED: no PRlaunch gate record for $repo/$branch. Run /PRlaunch (deep-review → CR CLI → outcome eval → re-gate) before opening a PR."
