@@ -210,6 +210,18 @@ def words(seg, mark=False):
         return seg.split()
 
 
+def _other_tool(toks, j, x):
+    """True if toks[x], after the command at j, is a tool whose rm is not the host's."""
+    pkg = toks[x + 1] in PKG_REMOVE.get(toks[x], ())
+    if toks[x - 1] == '--':   # kubectl exec pod -- git; but docker exec -- git names a container
+        return 'kubectl' in toks[j:x] and (toks[x] in NOT_LOCAL_RM or pkg)
+    if toks[x - 1].startswith('-') or (toks[x - 1] == 'exec' and x != j + 1):   # j + 1: the shell's own exec
+        return False
+    # docker exec -it web pnpm rm; but in docker exec -u root pnpm rm, pnpm is the container
+    return toks[x] in NOT_LOCAL_RM or (pkg and 'exec' in toks[j + 1:x - 1]
+                                       and bool(re.match(r'[^-]|-[itdT]+$', toks[x - 2])))
+
+
 def rm_calls(cmd, direct=True):
     """Yield (args, direct) for every rm the command runs.
 
@@ -235,7 +247,7 @@ def rm_calls(cmd, direct=True):
             j += 1
         head = os.path.basename(toks[j]) if j < len(toks) else ''
         if (head in NOT_LOCAL_RM or toks[j + 1:j + 2] and toks[j + 1] in PKG_REMOVE.get(head, ())) \
-                and not _redefined(head):
+                and not _redefined(toks[j]):   # /usr/bin/git is never the function git
             continue
         for k in range(j, len(toks)):
             name = os.path.basename(toks[k].lstrip('{').lstrip('='))   # zsh {rm -rf x}, =rm
@@ -243,8 +255,7 @@ def rm_calls(cmd, direct=True):
                 end = next((x for x in range(k + 1, len(toks)) if toks[x] in (';', '+')), len(toks))
                 # xargs git rm / env X=1 aws s3 rm: that tool's rm (but not sudo -u git rm, or
                 # docker exec git rm: a container of that name)
-                if not any(toks[x] in NOT_LOCAL_RM and not toks[x - 1].startswith('-')
-                           and (toks[x - 1] != 'exec' or x == j + 1)   # the shell's own exec
+                if not any(_other_tool(toks, j, x)
                            and not FIND_EXEC & set(toks[x + 1:k]) for x in range(j + 1, k)):
                     marked = words(seg, True)
                     args = marked[k + 1:end] if len(marked) == len(toks) else toks[k + 1:end]
@@ -327,7 +338,8 @@ def rm_targets(args):
 def main():
     global ROOT
     lines, any_unsafe, cmd = [], False, sys.stdin.read()
-    ROOT = cmd
+    # Without comments. One with a quote, $ or \ before or in it stays: it may not be a comment.
+    ROOT = re.sub(r'(?m)^((?:[^#\'"`\\$\n]|(?<=\S)#)*)(?<!\S)#[^\'"`\n]*$', r'\1', cmd)
     for args, _ in rm_calls(cmd):
         if args == [OPEN]:
             if re.search(r'rm\s+(-\S+\s+)*(-[a-zA-Z]*[rR]|--recursive)', cmd):
