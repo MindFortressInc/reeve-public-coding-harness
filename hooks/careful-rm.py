@@ -120,7 +120,8 @@ def segments(s, q=None):
             line = (''.join(buf) + s[m.end():n if eol < 0 else eol]).replace('"', '').replace("'", '')
             rest = [w for w in inner or [] if not ASSIGN.match(w)]
             message = (inner is not None and stack[-1][2] == '"'
-                       and (not rest or os.path.basename(rest[0]) in ('git', 'gh')))
+                       and (not rest or os.path.basename(rest[0]) in ('git', 'gh'))
+                       and rest[1:2] not in (['bisect'], ['submodule']))   # these run their arguments
             if ({os.path.basename(w) for w in line.split() + sum(outers[:-1] if message else outers, [])} & RUNS_TEXT
                     or inner == []):
                 mode, lines = None, False
