@@ -388,7 +388,8 @@ def extract_targets(cmd, base_cwd):
 
     Follows only a plain list: commands joined by ; && || and ( ) subshells,
     made of cd, pushd/popd, NAME=value and rm; for anything else it returns
-    None rather than guess. A cd after && or || makes the cwd unknown, and
+    None rather than guess. A cd after && or ||, or after mv, ln, git or rm may
+    have taken its folder, makes the cwd unknown, and
     export, read and similar builtins make the variables they name unknown.
     Returns resolved absolute path patterns (globs preserved for delete());
     an unknown variable stays as $NAME.
@@ -470,12 +471,12 @@ def extract_targets(cmd, base_cwd):
                         return False
                     dirs.append(cwd)
                 cwd = _resolve(args[0] if args else os.path.expanduser('~'), cwd)
-                if cwd and not os.path.isdir(cwd) or state['fs']:   # it may fail: mv, ln, git moved folders
-                    if name == 'pushd':
-                        return False
-                    cwd, local_vars['PWD'], local_vars['OLDPWD'] = None, '$PWD', '$OLDPWD'
-                    # a failed cd leaves both alone, and an && after it never runs
-                    return 'cd-failed'
+            if cwd and not os.path.isdir(cwd) or state['fs']:   # it may fail: mv, ln, git, rm changed folders
+                if name == 'pushd':
+                    return False
+                cwd, local_vars['PWD'], local_vars['OLDPWD'] = None, '$PWD', '$OLDPWD'
+                # a failed cd or popd leaves both alone, and an && after it never runs
+                return 'cd-failed'
             if sep != ';':
                 cwd = None   # after && or || the change may not have happened, so
                 local_vars['OLDPWD'] = '$OLDPWD'   # OLDPWD and the stack are unknown too
@@ -484,6 +485,7 @@ def extract_targets(cmd, base_cwd):
             return 'cd'
         if os.path.basename(name) == 'rm':
             state['rms'] += 1
+            state['fs'] = True
             if state['guard'] is not None:
                 return False
             opts = True
