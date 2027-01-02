@@ -252,7 +252,7 @@ assert_ledger_identity() {
 if [[ "$subcmd ${2:-}" == "record scenarios" || "$subcmd ${2:-}" == "path --scenarios" ]]; then
   uprefix=$(tr '[:lower:]' '[:upper:]' <<<"${LINEAR_BRANCH_PREFIX:-dev}")
   actual="branch:$branch"
-  [[ "$(tr '[:lower:]' '[:upper:]' <<<"$branch")" =~ ${uprefix}-([0-9]+) ]] && actual="$uprefix-${BASH_REMATCH[1]}"
+  [[ "$(tr '[:lower:]' '[:upper:]' <<<"$branch")" =~ (^|[^[:alnum:]])${uprefix}-([0-9]+) ]] && actual="$uprefix-${BASH_REMATCH[2]}"
   want="$expect" why=""
   [[ "$want" == branch:* ]] || want=$(tr '[:lower:]' '[:upper:]' <<<"$want")
   if [[ -z "$want" ]]; then why="--expect is required"
