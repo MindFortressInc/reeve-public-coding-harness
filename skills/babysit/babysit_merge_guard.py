@@ -54,6 +54,12 @@ TWO INDEPENDENT LAYERS, because either alone has a known hole:
   parents and flag only what is new in the merge, so a pattern already present
   in either parent is never blamed on the strip.
 
+OPEN CALLS are judged on the ON-DISK file, which is what `union_strip`
+rewrites: git factors lines both sides share out of a hunk, so two multi-line
+`app.include_router(` calls can leave a hunk of bare arguments, and stripping
+it emits ONE call with both. `check_open_calls` refuses any hunk whose
+preceding code leaves a call or subscript open.
+
 GENERATED FILES bypass both layers: a path in GENERATED_FILES is
 resolved by rerunning its generator over the merged tree, after every other
 conflict has been stripped, and is never union-stripped. The registry ships
@@ -64,10 +70,14 @@ and flag NEEDS_HUMAN. 1 = usage/internal error.
 """
 import argparse
 import ast
+import io
+import keyword
 import os
 import subprocess
 import sys
 import tempfile
+import tokenize
+import warnings
 
 # Lines that may legitimately appear TWICE after a union-strip because running
 # them twice is a no-op. This is the ADD/ADD case the rule exists for, and it
@@ -253,13 +263,119 @@ def _is_reindent(base_span, side_span):
     return moved
 
 
+_STR = "<str>"   # every string literal collapses to this; it matches no marker
+_OPAQUE_START = {getattr(tokenize, n) for n in ("FSTRING_START", "TSTRING_START")
+                 if hasattr(tokenize, n)}
+_OPAQUE_END = {getattr(tokenize, n) for n in ("FSTRING_END", "TSTRING_END")
+               if hasattr(tokenize, n)}
+_SKIP = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.ENDMARKER,
+         tokenize.INDENT, tokenize.DEDENT}
+
+
+def _runs_a_call(literal):
+    """True when an f/t-string literal's replacement fields make a call. Those
+    fields execute, so `_STR` must not hide them. A literal that will not parse
+    raises SyntaxError, which `_code_tokens` reads as "not exempt"."""
+    with warnings.catch_warnings():   # an invalid escape only warns
+        warnings.simplefilter("ignore")
+        tree = ast.parse(literal, mode="eval")
+    return any(isinstance(n, ast.Call) for n in ast.walk(tree))
+
+
+def _code_tokens(s):
+    """One line's code as token strings: comments dropped, each string literal
+    (f/t-strings included) one opaque `_STR`.
+
+    None means "not exempt": an f/t-string whose braces make a call (that call
+    runs), a tokenize failure, or a line that is not valid UTF-8. A line that
+    only opens a bracket (`app.include_router(`) hits EOF mid-statement and
+    keeps the tokens before it, unless EOF fell inside an f/t-string.
+    """
+    out, depth = [], 0
+    try:
+        s.encode("utf-8")
+        for tok in tokenize.generate_tokens(io.StringIO(s).readline):
+            if tok.type in _OPAQUE_START:
+                if depth == 0:
+                    out.append(_STR)
+                    start = tok.start[1]
+                depth += 1
+            elif tok.type in _OPAQUE_END:
+                depth -= 1
+                if depth == 0 and _runs_a_call(s[start:tok.end[1]]):
+                    return None
+            elif depth or tok.type in _SKIP:
+                continue
+            elif tok.type == tokenize.STRING:
+                prefix = tok.string[:tok.string.index(tok.string[-1])].lower()
+                if ("f" in prefix or "t" in prefix) and _runs_a_call(tok.string):
+                    return None
+                out.append(_STR)
+            else:
+                out.append(tok.string)
+    except tokenize.TokenError as e:
+        if "multi-line statement" not in str(e.args[0]):
+            return None
+    except (SyntaxError, ValueError):   # ValueError: a lone surrogate
+        return None
+    return None if depth else out
+
+
+_MARKER_TOKENS = [_code_tokens(m) for m in IDEMPOTENT_CALL_MARKERS]
+
+
+def _is_idempotent_registration(s):
+    """True only when an allowlisted marker is part of the line's callee.
+
+    The callee is the dotted name chain right before the line's first `(`; the
+    marker must be a whole-token run inside it plus that `(`. No `;` anywhere,
+    no second `(` once that call closes. A marker in a comment, a string, an
+    argument or after another statement exempts nothing. One assignment shape
+    is allowed: the marker is the whole target and the only `(` groups a
+    literal, as in `__all__ = (` or `__all__ += ("x",)`.
+
+    The raw-text match stays a precondition, so this only ever narrows it
+    (tokens drop whitespace: `app.include_router (charge(1))`).
+    """
+    if not any(m in s for m in IDEMPOTENT_CALL_MARKERS):
+        return False
+    toks = _code_tokens(s)
+    if toks is None or ";" in toks or "(" not in toks:
+        return False
+    i = toks.index("(")
+    depth = 0
+    for j in range(i, len(toks)):
+        t = toks[j]
+        if t in ("(", "[", "{"):
+            depth += 1
+        elif t in (")", "]", "}"):
+            depth -= 1
+            if depth == 0:
+                if "(" in toks[j + 1:]:
+                    return False
+                break
+    k = i
+    while k > 0 and toks[k - 1].isidentifier():
+        k -= 1
+        if k > 0 and toks[k - 1] == ".":
+            k -= 1
+        else:
+            break
+    callee = toks[k:i + 1]
+    if any(callee[n:n + len(m)] == m
+           for m in _MARKER_TOKENS for n in range(len(callee) - len(m) + 1)):
+        return True
+    return (i > 0 and toks[i - 1] in ("=", "+=") and toks.count("(") == 1
+            and toks[:i - 1] in _MARKER_TOKENS)
+
+
 def _offending_call(line):
     """The non-idempotent call on this line, or None.
 
     Deliberately crude: anything with a `(` that is not an import, not a
-    decorator, and not on the allowlist counts. A duplicated DECLARATION is
-    the justified case; a duplicated CALL is the failure mode, and this errs
-    toward refusing.
+    decorator, and not an allowlisted registration counts. A duplicated
+    DECLARATION is the justified case; a duplicated CALL is the failure mode,
+    and this errs toward refusing.
     """
     s = line.strip()
     if not s or s.startswith("#"):
@@ -268,7 +384,7 @@ def _offending_call(line):
         return None
     if "(" not in s:
         return None
-    if any(m in s for m in IDEMPOTENT_CALL_MARKERS):
+    if _is_idempotent_registration(s):
         return None
     return s
 
@@ -421,6 +537,82 @@ def check_preconditions(wt, path):
         why = _check_region(path, label, b_span, o_span, t_span)
         if why:
             return why
+    return []
+
+
+def _open_call(prefix):
+    """The line that opened the call or subscript the end of `prefix` sits
+    inside, or None when it sits inside a container of independent entries.
+
+    A `(`/`[` right after an operand (a non-keyword name, a string, or a
+    closing bracket) is a call or subscript: its lines belong to ONE
+    expression. A list/set/dict display or `import (` holds independent
+    entries. Any other `(` only groups, so the walk goes on outward. Raises
+    TokenError/SyntaxError/ValueError when `prefix` will not tokenize.
+    """
+    stack, prev = [], None   # (kind, opener line), kind: call|entries|group
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(prefix).readline):
+            if tok.type == tokenize.OP and tok.string in ("(", "[", "{"):
+                if tok.string != "{" and prev is not None and (
+                        (prev.type == tokenize.NAME
+                         and not keyword.iskeyword(prev.string))
+                        or prev.type == tokenize.STRING
+                        or prev.type in _OPAQUE_END
+                        or prev.string in (")", "]", "}")):
+                    kind = "call"
+                elif tok.string == "(" and (prev is None
+                                            or prev.string != "import"):
+                    kind = "group"
+                else:
+                    kind = "entries"
+                stack.append((kind, tok.line.strip()))
+            elif tok.type == tokenize.OP and tok.string in (")", "]", "}") and stack:
+                stack.pop()
+            if tok.type == tokenize.NEWLINE:
+                prev = None  # a new statement: nothing precedes its first bracket
+            elif tok.type not in _SKIP:
+                prev = tok
+    except tokenize.TokenError as e:
+        # A prefix ending mid-statement or mid-string is the expected case;
+        # the stack built so far is the answer.
+        msg = str(e.args[0])
+        if "multi-line" not in msg and "triple-quoted" not in msg:
+            raise
+    for kind, line in reversed(stack):
+        if kind != "group":
+            return line if kind == "call" else None
+    return None
+
+
+def check_open_calls(path, text):
+    """Reasons the on-disk conflict `text` must not be union-stripped because
+    a hunk sits inside a call left open by the code before it.
+
+    The prefix of each hunk is what union-strip emits before it: the clean
+    text plus both sides of every earlier hunk.
+    """
+    if not path.endswith(".py"):
+        return []
+    prefix = []
+    for seg in _iter_conflict_regions(text):
+        if seg[0] == "text":
+            prefix.extend(seg[1])
+            continue
+        _, _base, ours, theirs, start, end = seg
+        try:
+            opener = _open_call("".join(prefix))
+        except (tokenize.TokenError, SyntaxError, ValueError) as e:
+            return ["%s: conflict @ lines %d-%d -- the code before it does not "
+                    "tokenize (%s), so whether it sits inside an open call is "
+                    "unknown" % (path, start, end, e)]
+        if opener:
+            return ["%s: conflict @ lines %d-%d sits inside the open call `%s` "
+                    "-- union-strip would make both sides' lines ARGUMENTS of "
+                    "that one call, not separate statements"
+                    % (path, start, end, opener[:120])]
+        prefix.extend(ours)
+        prefix.extend(theirs)
     return []
 
 
@@ -755,6 +947,10 @@ def main(argv=None):
             # on-disk file is malformed anyway, refuse rather than let an
             # uncaught exception take down the whole batch mid-loop.
             refusals.append("%s: %s" % (path, e))
+            continue
+        why = check_open_calls(path, text)
+        if why:
+            refusals.extend(why)
             continue
         why = check_postconditions(path, merged, stage(wt, 2, path) or "",
                                    stage(wt, 3, path) or "")
