@@ -46,6 +46,7 @@ HOOK_FILES = [
     "check-no-edit-on-main.sh",
     "ledger-append.sh",
     "invariants_gate.py",
+    "mechanical-pass.py",
 ]
 
 # The Linear-facing hooks are config-via-env and no-op when unconfigured, so the
