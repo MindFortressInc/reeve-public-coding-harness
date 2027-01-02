@@ -193,6 +193,22 @@ vc "nested npm run denied"      "$(jc "$FE" 'npm run test:ci')"                 
 vc "package.json found upward"  "$(jc "$FE/src" 'pnpm test')"                                       DENY "$VP pnpm test"
 vc "script with own cap allowed" "$(jc "$FE" 'npm run test:capped')"                                ALLOW
 vc "lint script allowed"        "$(jc "$FE" 'npm run lint')"                                        ALLOW
+# a heredoc written to a file is text; running that file in the same command is a run
+DOC=$'<<\'EOF\'\nnpm test\nnpx vitest run\nEOF'; NL=$'\n'
+vc "doc naming a test command allowed" "$(jc "$FE" "cat >> README.md $DOC")"                        ALLOW
+vc "doc through tee allowed"    "$(jc "$FE" "tee -a README.md $DOC")"                               ALLOW
+vc "written script run here denied" "$(jc "$FE" "cat > r.sh $DOC${NL}bash r.sh")"                   DENY "$VP"
+vc "tee'd script run here denied" "$(jc "$FE" "tee r.sh $DOC${NL}bash r.sh")"                       DENY "$VP"
+vc "heredoc piped to a shell denied" "$(jc "$FE" $'cat <<\'EOF\' | bash\nnpx vitest run\nEOF')"     DENY "$VP"
+python3 - "$HOOK" <<'PY' && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL: deep nesting hangs the hook"; }
+import json, subprocess, sys
+command = "pytest -n 8"
+for _ in range(100):
+    command = 'echo "$(%s)"' % command
+event = {"tool_name": "Bash", "session_id": "s1", "cwd": "/w", "tool_input": {"command": command}}
+subprocess.run([sys.executable, sys.argv[1]], input=json.dumps(event), text=True, check=True,
+               capture_output=True, timeout=10)
+PY
 # the script that runs: looked up where the command runs it, and a sourced file changes this shell
 mkdir -p "$D/sub"; printf 'pytest tests/a -n auto\n' > "$D/sub/deep.sh"
 vc "env -C script found in its directory" "$(jc "$D" 'env -C sub bash deep.sh')"                    DENY "sub/deep.sh:1"

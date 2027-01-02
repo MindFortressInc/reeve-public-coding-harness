@@ -573,9 +573,12 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
                 m = re.fullmatch(r"(?:1|&)?>>?\|?(.*)", w) if isinstance(w, Redir) else None
                 if m and (target := m[1] or (seg.redirs[j + 1] if j + 1 < len(seg.redirs) else "")):
                     seg.writes.append((target, r.body))
+            if head == "tee":
+                seg.writes.extend((t, r.body) for t in seg[1:] if not t.startswith("-"))
+            to_file = head in ("cat", "tee") and seg.writes and not piped_out
             if _nest >= MAX_NESTING:
                 continue
-            if data:  # text only for data readers: a cat/tee body may be run later by means not seen here
+            if data or to_file:  # text: a doc that names a test command. Running the file is seen later.
                 code = "\n".join(_substitutions(r.body)) if r.expands else ""
             else:
                 code = r.body
@@ -599,7 +602,8 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
                 body, seen = queue.pop(), seen + 1
                 toks = tokenize(body)
                 queue.extend(b for t in toks for b in getattr(t, "subs", ()))
-                for s2, _b2, p2, c2 in segments(None, depth=True, _nest=_nest + 1, _tokens=toks):
+                flat = [str(t) if type(t) is Word else t for t in toks]  # its bodies are in the queue already
+                for s2, _b2, p2, c2 in segments(None, depth=True, _nest=_nest + 1, _tokens=flat):
                     yield [s2, object(), base + p2, (), (), n, c2]
             return
         h = command_word(seg)[0]
