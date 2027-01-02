@@ -12,7 +12,7 @@ treated as one, except in the `$(cat <<EOF ...)` text idiom.
 Used by check-careful.sh. Kept as a real parser because a bash word-loop
 mis-reads comments, newlines, and quotes.
 """
-import itertools
+import functools
 import os
 import re
 import sys
@@ -35,15 +35,18 @@ LINE_CMDS = {'rm', 'sudo', 'doas', 'env', 'nohup', 'time', 'command', 'exec', 'x
              'nice', 'timeout', 'for', 'if', 'while', 'until'}
 # rm in their arguments is text, or another tool's delete (git rm, aws s3 rm, a remote host's rm)
 NOT_LOCAL_RM = {'git', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'man', 'aws', 'gsutil', 'gcloud', 'ssh'}
-# ... and a package manager's own remove subcommand, and a running container's rm (`exec`
-# anywhere before the rm, after global options). Not `docker run` (a bind mount is local)
-# or `npm exec rm` (that is the host's rm).
+# ... and a package manager's own remove subcommand. Not `npm exec rm` (that is the host's rm), nor
+# any rm run through docker, podman or kubectl: a container path can be a folder on this machine.
 PKG_REMOVE = {'npm': {'rm', 'r', 'remove', 'uninstall', 'un'}, 'pnpm': {'rm', 'remove', 'uninstall', 'un'},
               'yarn': {'remove'}}
-CONTAINER = {'docker', 'docker-compose', 'podman', 'kubectl'}
-# sudo options whose value is the next word (-uroot and --user=root carry their own)
-SUDO_VALUE = re.compile(r'-[AbBEeHiKklNnPSsVv]*[aCcDghpRrTtUu]|--(user|group|host|prompt|chdir|chroot|role|type'
-                        r'|close-from|command-timeout|other-user)')
+ROOT = ''   # the whole command, set by main()
+
+
+@functools.lru_cache(maxsize=None)
+def _redefined(name, root):
+    """A function or alias of that name in the command runs whatever it was given."""
+    n = re.escape(name)
+    return re.search(r'(^|[\s;&|(){}])%s\s*\(\s*\)|function\s+%s\b|alias\s+(?:[^;&|\n]*[\s\'"])?[\'"]?%s=' % (n, n, n), root)
 
 
 def segments(s, q=None):
@@ -213,6 +216,20 @@ def words(seg, mark=False):
         return seg.split()
 
 
+def _other_tool(toks, j, x):
+    """True if toks[x], after the command at j, is a tool whose rm is not the host's."""
+    pkg = toks[x + 1] in PKG_REMOVE.get(toks[x], ())
+    if toks[x - 1] == '--':   # kubectl exec pod -- git; but docker exec -- git names a container
+        return 'kubectl' in toks[j:x] and (toks[x] in NOT_LOCAL_RM or pkg)
+    if toks[x - 1].startswith('-') or (toks[x - 1] == 'exec' and x != j + 1):   # j + 1: the shell's own exec
+        return False
+    # docker exec -it web pnpm rm; but in docker exec -u root pnpm rm, pnpm is the container
+    ran = 'exec' in toks[j + 1:x - 1]
+    if ran and not re.match(r'[^-]|-[itdT]+$|-[uwe].|--.+=|--(tty|interactive|detach|privileged|no-TTY)$', toks[x - 2]):
+        return False
+    return toks[x] in NOT_LOCAL_RM or (pkg and ran)
+
+
 def rm_calls(cmd, direct=True):
     """Yield (args, direct) for every rm the command runs.
 
@@ -237,21 +254,16 @@ def rm_calls(cmd, direct=True):
         while j < len(toks) and (toks[j] in KEYWORDS or ASSIGN.match(toks[j])):
             j += 1
         head = os.path.basename(toks[j]) if j < len(toks) else ''
-        if head in NOT_LOCAL_RM or toks[j + 1:j + 2] and toks[j + 1] in PKG_REMOVE.get(head, ()):
+        if (head in NOT_LOCAL_RM or toks[j + 1:j + 2] and toks[j + 1] in PKG_REMOVE.get(head, ())) \
+                and not _redefined(toks[j], ROOT):   # /usr/bin/git is never the function git
             continue
-        h = j + (head == 'sudo')
-        while h > j and h < len(toks) and toks[h].startswith('-'):
-            h += 2 if SUDO_VALUE.fullmatch(toks[h]) else 1
-        if h < len(toks) and os.path.basename(toks[h]) in CONTAINER:
-            before = list(itertools.takewhile(lambda t: os.path.basename(t) != 'rm', toks[h + 1:]))
-            if 'exec' in before and 'run' not in before[:before.index('exec')]:
-                continue
         for k in range(j, len(toks)):
             name = os.path.basename(toks[k].lstrip('{').lstrip('='))   # zsh {rm -rf x}, =rm
             if name == 'rm':
                 end = next((x for x in range(k + 1, len(toks)) if toks[x] in (';', '+')), len(toks))
-                # xargs git rm / env X=1 aws s3 rm: that tool's rm (but not sudo -u git rm)
-                if not any(toks[x] in NOT_LOCAL_RM and not toks[x - 1].startswith('-')
+                # xargs git rm / env X=1 aws s3 rm: that tool's rm (but not sudo -u git rm, or
+                # docker exec git rm: a container of that name)
+                if not any(_other_tool(toks, j, x)
                            and not FIND_EXEC & set(toks[x + 1:k]) for x in range(j + 1, k)):
                     marked = words(seg, True)
                     args = marked[k + 1:end] if len(marked) == len(toks) else toks[k + 1:end]
@@ -332,7 +344,10 @@ def rm_targets(args):
 
 
 def main():
+    global ROOT
     lines, any_unsafe, cmd = [], False, sys.stdin.read()
+    # Without comments. One with a quote, $ or \ before or in it stays: it may not be a comment.
+    ROOT = re.sub(r'(?m)^((?:[^#\'"`\\$\n]|(?<=\S)#)*)(?<!\S)#[^\'"`\n]*$', r'\1', cmd)
     for args, _ in rm_calls(cmd):
         if args == [OPEN]:
             if re.search(r'rm\s+(-\S+\s+)*(-[a-zA-Z]*[rR]|--recursive)', cmd):

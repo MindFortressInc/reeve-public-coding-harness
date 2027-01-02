@@ -262,6 +262,10 @@ class CleanupSweepTest(unittest.TestCase):
             ("builtin cd /tmp/scratch; rm -rf src", None),
             ("cd - && rm -rf src", None),
             ("sudo rm -rf src", None),
+            # the container's path, never this machine's folder of the same name
+            ("docker exec web rm -rf /srv/x", None),
+            ("rm -rf a; docker compose exec web rm -rf /srv/x", None),
+            ("kubectl exec pod -- sh -c 'rm -rf /srv/x'", None),
             ("popd; rm -rf src", None),
             # a change after && may not happen: OLDPWD and the stack are unknown after it
             ('cd /tmp/a; ls x && cd /tmp/b; rm -rf "$OLDPWD/src"', None),
