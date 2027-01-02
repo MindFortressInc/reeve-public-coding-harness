@@ -566,6 +566,8 @@ class PreflightTest(unittest.TestCase):
                 (None, '{"env": {"ANTHROPIC_BASE_URL": "%s"}}' % settings, settings),
                 (shell, '{"env": {"ANTHROPIC_BASE_URL": "%s"}}' % settings, settings),
                 (shell, "not json", shell)):
+            # The stub appends: an earlier case's URL must not satisfy this one.
+            open(self.seq + ".args", "w").close()
             with open(self.seq, "w") as fh:
                 fh.write("0 0.010000\n")
             if body:

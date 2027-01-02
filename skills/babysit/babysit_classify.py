@@ -1194,8 +1194,7 @@ def classify_pr(gh_bin, pr, now, review_recs=None, waived_findings=None):
     # --- classify into ONE CR state (order = precedence) ---
     if actionable or body_actionable:
         state = "HAS_ACTIONABLE"
-    elif (is_rate_bounce(li_body) or any(is_rate_bounce(_body(r)) for r in cr_reviews)
-          or bounce_is_latest_verdict):
+    elif is_rate_bounce(li_body) or bounce_is_latest_verdict:
         # Rate-limit/credit text can land as a submitted REVIEW body, not
         # only an issue comment — scanning the latest issue comment alone
         # let such a PR fall through to `cr_reviews non-empty -> CLEAN` and
