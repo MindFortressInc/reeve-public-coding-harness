@@ -79,7 +79,8 @@ LLMs have statistical biases toward specific UI cliché patterns. Proactively co
 
 **Rule 1: Deterministic Typography**
 * **Display/Headlines:** Default to `text-4xl md:text-6xl tracking-tighter leading-none`.
-    * **ANTI-SLOP:** Discourage `Inter` for "Premium" or "Creative" vibes. Force unique character using `Geist`, `Outfit`, `Cabinet Grotesk`, or `Satoshi`.
+    * **ANTI-SLOP:** Don't default to `Inter` on a new brand, especially for "Premium" or "Creative" vibes. Force unique character using `Geist`, `Outfit`, `Cabinet Grotesk`, or `Satoshi`.
+    * **PROJECT FONTS WIN:** If the project already defines its type (font imports in `layout.tsx`, `--font-*` tokens, a brand/design doc), use it — that overrides every font rule here, Inter included.
     * **TECHNICAL UI RULE:** Serif fonts are strictly BANNED for Dashboard/Software UIs. For these contexts, use exclusively high-end Sans-Serif pairings (`Geist` + `Geist Mono` or `Satoshi` + `JetBrains Mono`).
 * **Body/Paragraphs:** Default to `text-base text-gray-600 leading-relaxed max-w-[65ch]`.
 * Choose fonts that are **beautiful, unique, and interesting** — not the safe default. Pair a distinctive display font with a refined body font. Headlines should COMMAND attention — if it doesn't punch, it's too small. Don't converge on the same fonts across different projects — variety is the point.
@@ -180,10 +181,11 @@ To guarantee a premium, non-generic output, you MUST strictly avoid these common
 * **NO Excessive Gradient Text:** Do not use text-fill gradients for large headers.
 * **NO Custom Mouse Cursors:** They are outdated and ruin performance/accessibility.
 * **NO Purple/Blue Gradient on White:** The ultimate AI slop signal. Reinforces the LILA BAN above.
-* **NO Pill Badges:** Decorative pill-shaped badges/chips (rounded-full bordered labels above heroes, "New!" chips, eyebrow pills) are BANNED — the #1 AI-slop hero signature. Use a hairline-eyebrow treatment instead (thin rule + small mono/caps label). Pill-shaped CTA *buttons* remain acceptable.
+* **NO Pill Badges:** Decorative pill-shaped badges/chips (rounded-full bordered labels above heroes, "New!" chips, eyebrow pills) are BANNED — the #1 AI-slop hero signature. Remove the pill and let the heading stand alone; don't swap in an eyebrow label (thin rule + small mono/caps text) either — eyebrows are overused too, so add none by default. Pill-shaped CTA *buttons* remain acceptable.
+* **NO Sparkles or Star Glyphs:** No `Sparkle`/`Sparkles`/`WandSparkles` icons (lucide or any set) and no ✦ ✨ ⭐ ✳ glyphs as decoration or as a brand mark — the "AI magic" tell. Use an icon that names the action, or none. Rating stars that display real data (★ 4.8, a `StarRating`) are fine.
 
 ### Typography
-* **NO Inter Font:** Banned. Use `Geist`, `Outfit`, `Cabinet Grotesk`, or `Satoshi`.
+* **NO Inter by Default:** Don't reach for Inter on a new brand. Use `Geist`, `Outfit`, `Cabinet Grotesk`, or `Satoshi`. Project fonts override this ban (§3 Rule 1).
 * **NO Tiny, Timid Typography:** If the headline doesn't punch, it's too small.
 * **NO Oversized H1s:** The first heading should not scream. Control hierarchy with weight and color, not just massive scale.
 * **Serif Constraints:** Use Serif fonts ONLY for creative/editorial designs. **NEVER** use Serif on clean Dashboards.
@@ -340,7 +342,7 @@ When you **change existing UI** (a redesign, a mobile pass, an "improve / fix / 
 
 ### The workflow
 
-1. **Capture the TRUE baseline before you edit.** The cleanest before/after is same-environment. Run the dev server on the *unmodified* code and screenshot every target surface — *then* start editing. If you already edited, recover the baseline with `git stash` (stash your changes → capture `before/` → `git stash pop` → capture `after/`), so both sets come from one consistent capture pass.
+1. **Capture the TRUE baseline before you edit.** The cleanest before/after is same-environment. Run the dev server on the *unmodified* code and screenshot every target surface — *then* start editing. If you already edited, recover the baseline from a detached worktree: `git worktree add --detach <scratchpad>/<unit>/base <base-sha>`, start the dev server there on a different port (symlink `node_modules` and copy the gitignored env files in first; a fresh worktree has neither) and capture `before/`, capture `after/` from your branch, then `git worktree remove <scratchpad>/<unit>/base`. Never set your edits aside with `git stash`: `refs/stash` is shared across worktrees, so the pop can take a sibling agent's WIP.
 2. **Edit, verifying each surface as you go** (per §10). Re-screenshot into a scratch dir while iterating; only the final `after/` matters.
 3. **Build the walkthrough** from the `before/` + `after/` pair (script below) and **open it for the user** (`open walkthrough.html`). Also drop the tall `walkthrough-full.png` inline so they see it without leaving the terminal.
 
@@ -373,7 +375,14 @@ Manifest shape (drives the page — title, accent, per-URL `changes[]`, `highlig
 
 ### Quality bar for the walkthrough itself
 
-It's a frontend artifact too — hold it to this whole skill. Off-black canvas, **one** accent, mono eyebrows/labels, hairline dividers, `before`/`after` tags, real change copy (concrete verbs, file/class names where they help), and a **"desktop — no regression"** row proving you didn't break the wide layout. No generic "Improved UI ✨" captions.
+It's a frontend artifact too — hold it to this whole skill. Off-black canvas, **one** accent, mono labels, hairline dividers, `before`/`after` tags, real change copy (concrete verbs, file/class names where they help), and a **"desktop — no regression"** row proving you didn't break the wide layout. No generic "Improved UI ✨" captions.
+
+### Auditing an existing app for §7 tells
+
+A sweep ("scan the app for banned patterns") must be complete and say what it covers.
+- **Grep every spelling of a glyph, not just the literal.** Stars hide as HTML entities and escapes: ✦ `&#10022;`/`&#x2726;`, ✨ `&#10024;`/`&#x2728;`, ⭐ `&#11088;`/`&#x2B50;`, ✳ `&#10035;`/`&#x2733;`, plus JS/CSS escapes (`\u2728`, `\2728`). For icons, match the import name (`/Sparkle/` catches `Sparkle`, `Sparkles`, `WandSparkles`, `SparklesIcon`).
+- **Split LIVE from dead code.** Walk the import graph (dynamic imports included) from every framework entrypoint — pages, layouts, `loading`/`error`/`not-found` files, middleware, and directly served files (`public/*.html` plus the scripts it loads) — not just pages: a hit is LIVE only if a live entrypoint reaches it. LIVE hits are the fix list; code reachable only from a dead lineage is deletion work, not polish. Non-import references (`new Worker(new URL(...))`, string-loaded files) count as reachable — when unsure, call it LIVE. A scan-only request reports; it doesn't edit or delete.
+- **Report candidates, not verdicts.** Static counts include real-data rating stars, chart series and sample content — each needs a per-site call. Note what the scan didn't see (modals, dynamic `[id]` routes, package or backend-supplied content).
 
 ---
 

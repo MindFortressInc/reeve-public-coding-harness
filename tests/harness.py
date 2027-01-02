@@ -15,6 +15,7 @@ Design goals:
 Works under both `python3 -m pytest` and `python3 -m unittest` (tests are plain
 unittest.TestCase subclasses, zero third-party imports).
 """
+import hashlib
 import json
 import os
 import shutil
@@ -44,6 +45,9 @@ HOOK_FILES = [
     "check-freeze.sh",
     "check-no-edit-on-main.sh",
     "ledger-append.sh",
+    "invariants_gate.py",
+    "mechanical-pass.py",
+    "trim-check.sh",
 ]
 
 # The Linear-facing hooks are config-via-env and no-op when unconfigured, so the
@@ -58,6 +62,15 @@ _LINEAR_ENV = {
     "LINEAR_ADVANCE_FROM_STATE_IDS": "11111111-1111-1111-1111-111111111111,55555555-5555-5555-5555-555555555555",
     "LINEAR_BRANCH_PREFIX": "eng",
 }
+
+# An exported GIT_DIR or `git -c` setting (a git hook's, say) beats `git -C <tmp>`, so a fixture's
+# setup would run on the repo it names. Fixtures copy os.environ, so drop these
+# here; run-tests.sh drops the same list for suites that never import this file.
+GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+for _var in GIT_LOCATION:
+    os.environ.pop(_var, None)
 
 # Keep git invocations (by the hooks and by test setup) isolated from the
 # developer's global/system gitconfig and identity.
@@ -133,6 +146,20 @@ class HookSandbox:
             json.dump(doc, fh)
         return path
 
+    def invariants_entry(self, repo, branch, sha):
+        """Write an answered invariants checklist at its default path and return
+        the ledger entry prlaunch-gate.sh would stamp for it."""
+        os.makedirs(self.prlaunch_ok, exist_ok=True)
+        slug = branch.replace("/", "-")
+        path = os.path.join(self.prlaunch_ok, "%s--%s.invariants.md" % (repo, slug))
+        with open(path, "w") as fh:
+            fh.write("## Review Invariants checklist\n\n### 1. Fail closed\n"
+                     "N/A because fixture.\n")
+        with open(path, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        return {"sha": sha, "ts": "2026-12-04T00:00:00Z", "path": path, "sha256": digest,
+                "ratchets": "NONE"}
+
     def arm_loop_mode(self, epoch):
         """Write an expiry epoch to the loop-mode file (int seconds)."""
         with open(self.loop_mode, "w") as fh:
@@ -154,6 +181,8 @@ class HookSandbox:
         e.update(_GIT_ENV)
         e.update(_LINEAR_ENV)
         e.pop("LINEAR_API_KEY", None)      # ambient keys must not leak into tests
+        for k in ("COMMONLY_MISSED_SOURCE", "RATCHET_PYTHON", "RATCHET_TIMEOUT"):
+            e.pop(k, None)                 # opt-in gate settings: a developer's own must not change results
         if self.key_file:
             e["LINEAR_KEY_FILE"] = self.key_file
         else:

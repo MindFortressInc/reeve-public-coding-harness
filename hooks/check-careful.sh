@@ -184,7 +184,7 @@ def push_forces(part):
             argv.append(t)
     data = set()  # positions of push-option values: git sends them as data
     for i, t in enumerate(argv):
-        if t == "git" or t.endswith("/git"):
+        if re.search(r"(^|[/=])git$", t):  # CMD=git: `CMD="git push ..."; $CMD` runs the string
             j = i + 1
             while j < len(argv) and argv[j].startswith("-"):
                 j += 2 if argv[j] in VALUE_OPTS else 1
@@ -196,10 +196,11 @@ def push_forces(part):
                     j = argv.index("push", j)
                 elif sub != "(":
                     UNREAD.append(sub)
-            args = enumerate(argv[j + 1:] if argv[j:j + 1] == ["push"] else [], j + 1)
+            args, nested = enumerate(argv[j + 1:] if argv[j:j + 1] == ["push"] else [], j + 1), 0
             for k, a in args:
                 m = PUSH_OPT.match(a)
-                if FORCE.match(a):
+                nested += (a == "(") - (a == ")")
+                if FORCE.match(a) and not (nested and a[0] == "+"):  # v$(date +%Y) is no +ref
                     return True
                 if m:
                     data.add(k if m.end() < len(a) or a.endswith("=") else next(args, (None,))[0])
