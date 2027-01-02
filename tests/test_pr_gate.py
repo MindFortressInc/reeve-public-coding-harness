@@ -399,6 +399,15 @@ class PrGateTest(unittest.TestCase):
         rc, out, _ = self._run("echo a\\\\ # %s" % GHPR)
         self.assertIsNone(decision(out), out)
 
+    def test_comment_on_the_line_after_an_operator_continuation(self):
+        # `&&\<newline># …`: the operator already ended the word, so bash reads a
+        # comment. An escaped operator or a `$(…)` is still mid-word: the gh runs.
+        for head, want in (("true &&", None), ("true |", None), ("(", None),
+                           ("echo a\\;", "deny"), ("echo $(echo a)", "deny")):
+            with self.subTest(head=head):
+                rc, out, _ = self._run("%s\\\n# x; %s --fill\ntrue" % (head, GHPR))
+                self.assertEqual(decision(out), want, out)
+
     def test_missing_shell_lib_fails_closed(self):
         # pr-gate.sh sources shell-code-only.sh for the code-only projection.
         # Without the library a real invocation is DENIED, naming the file.

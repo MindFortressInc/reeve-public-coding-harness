@@ -62,11 +62,13 @@ fi
   printf 'DSN=[%s]\\n' "${WAREHOUSE_DSN-unset}"
   printf 'ADDOPTS=[%s]\\n' "${PYTEST_ADDOPTS-unset}"
   printf 'ARG %s\\n' "$@"; } > "$FAKE_LOG"
-[[ -z "${FAKE_SLEEP:-}" ]] || sleep "$FAKE_SLEEP"
+# Real pytest names its failures only in the summary, which an interrupt makes it print.
+[[ -z "${FAKE_ON_INT:-}" ]] || trap 'printf "%s\\n" "$FAKE_ON_INT"; exit 2' INT
+[[ -z "${FAKE_SLEEP:-}" ]] || { sleep "$FAKE_SLEEP" & wait; }
 # A detached grandchild that inherits stdout and outlives pytest.
 [[ -z "${FAKE_DAEMON:-}" ]] || python3 -c 'import subprocess; subprocess.Popen(["sleep", "30"], start_new_session=True)'
 printf '%s\\n' "${FAKE_SUMMARY-3 passed in 0.10s}"
-[[ -z "${FAKE_STALL:-}" ]] || sleep "$FAKE_STALL"
+[[ -z "${FAKE_STALL:-}" ]] || { sleep "$FAKE_STALL" & wait; }
 [[ -z "${FAKE_TRAILER:-}" ]] || printf '%s\\n' "$FAKE_TRAILER" >&2
 exit "${FAKE_PYTEST_RC:-0}"
 """
@@ -190,10 +192,22 @@ class InvariantsGateTest(unittest.TestCase):
         self.assertEqual(self.read_answers(), GOOD_ANSWERS)
 
     def test_template_default_path_is_beside_the_ledger(self):
+        # Keyed by repo identity (the origin's name), not by the checkout's dirname.
+        _git(self.repo, self.sbx.env(), "remote", "add", "origin", "https://example.com/acme/api.git")
         rc, out = self.run_gate("template")
         self.assertEqual(rc, 0, out)
-        want = os.path.join(self.sbx.prlaunch_ok, "svc--me-eng-7-x.invariants.md")
+        want = os.path.join(self.sbx.prlaunch_ok, "api--me-eng-7-x.invariants.md")
         self.assertTrue(os.path.isfile(want), out)
+
+    def test_inherited_git_dir_does_not_redirect_the_gate(self):
+        other = os.path.join(self.sbx.dir, "other")
+        make_git_repo(other, "me/eng-8-y", self.sbx.env())
+        self.write_answers(GOOD_ANSWERS)
+        env = {"GIT_DIR": os.path.join(other, ".git")}
+        rc, out = self.run_gate("check", self.answers, env=env)
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_gate("template", env=env)
+        self.assertIn("svc--me-eng-7-x.invariants.md", out)
 
     # -- check: seeded violations -------------------------------------------
     def test_unanswered_checklist_fails_fast_without_running_ratchets(self):
@@ -329,6 +343,17 @@ class InvariantsGateTest(unittest.TestCase):
             "FAKE_STALL": "20", "RATCHET_TIMEOUT": "1", "FAKE_SUMMARY": "1 failed, 2 passed in 0.2s"})
         self.assertEqual(rc, 1, out)
         self.assertIn("1 failed", out)
+        # So does one pytest had seen but not yet reported when a later test hung.
+        rc, out = self.run_gate("check", self.answers, env={
+            "FAKE_SLEEP": "20", "RATCHET_TIMEOUT": "1", "FAKE_ON_INT": "1 failed, 2 passed in 1.0s"})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 failed", out)
+
+    def test_ratchet_with_a_non_ascii_name_is_run(self):
+        commit_files(self.repo, self.sbx.env(), {"tests/test_café_ratchet.py": "def test_ok():\n    pass\n"})
+        self.write_answers(GOOD_ANSWERS)
+        self.assertEqual(self.run_gate("check", self.answers)[0], 0)
+        self.assertIn("ARG tests/test_café_ratchet.py\n", self._fake_log())
 
     def test_setup_errors_without_failures_are_not_runnable(self):
         # Fixture/DB setup errors are the environment, not a ratchet verdict.
@@ -429,6 +454,16 @@ class InvariantsGateTest(unittest.TestCase):
             if rc_want:
                 self.assertIn(ref.split(":")[0], out)
 
+    def test_evidence_without_an_extension_counts_only_when_the_file_exists(self):
+        commit_files(self.repo, self.sbx.env(), {"Dockerfile": "FROM x\nRUN y\n", ".gitignore": "x\n"})
+        for answer, rc_want in (("Dockerfile:2", 0), (".gitignore:1", 0), ("./Dockerfile:1", 0),
+                                ("api/query.py:2, served on localhost:8080", 0),
+                                ("Dockerfile:3", 1), ("localhost:8080", 1),
+                                ("api:1", 1)):  # a directory is not evidence
+            self.write_answers(GOOD_ANSWERS.replace("api/query.py:2", answer))
+            rc, out = self.run_gate("check", self.answers)
+            self.assertEqual(rc, rc_want, answer + "\n" + out)
+
     def test_evidence_under_dot_git_is_refused(self):
         self.write_answers(GOOD_ANSWERS.replace("api/query.py:2", ".git/hooks/pre-commit.sample:5"))
         rc, out = self.run_gate("check", self.answers)
@@ -465,6 +500,46 @@ class InvariantsGateTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("RATCHET_TIMEOUT=45", self.read_answers())
         self.assertIn("RATCHET_PYTHON=", self.read_answers())  # the shim itself is an override
+
+    def test_no_local_path_reaches_the_checklist(self):
+        """It is pasted into the PR, where a path shows the author's login and folders."""
+        self._add_ratchets()
+        top, home = os.path.realpath(self.repo), self.sbx.env()["HOME"]
+        for env in ({"FAKE_PYTEST_RC": "4", "FAKE_SUMMARY": "rootdir: %s, plugins: %s/x" % (top, home)},
+                    {"FAKE_NO_PYTEST": "1"}):
+            self.write_answers(GOOD_ANSWERS)
+            rc, out = self.run_gate("check", self.answers, env=env)
+            self.assertEqual(rc, 0, out)
+            text = self.read_answers()
+            self.assertIn("RATCHET_PYTHON=%s" % os.path.basename(self.fakepy), text)
+            for path in (top, home, os.path.dirname(self.fakepy)):
+                self.assertNotIn(path, text)
+
+    def test_absolute_paths_keep_only_their_last_part(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks"))
+        import invariants_gate as g
+        home = os.path.expanduser("~")
+        cases = {
+            "rootdir: /w/acme/repo": "rootdir: .",
+            "/w/acme/repo/tests/test_a.py:3: error": "./tests/test_a.py:3: error",
+            "from 'lib' (/w/acme/repo-main/.venv/lib/__init__.py)": "from 'lib' (__init__.py)",
+            "rootdir: %s" % home: "rootdir: ~",
+            "no module in %s/client/main/conf.py" % home: "no module in conf.py",
+            "connect to postgresql://***@db:5432/app": "connect to postgresql://***@db:5432/app",
+            "pytest exit 4: 1/2 tests in tests/unit/test_a.py": "pytest exit 4: 1/2 tests in tests/unit/test_a.py",
+        }
+        for raw, want in cases.items():
+            self.assertEqual(g.no_local_paths("/w/acme/repo", raw), want)
+
+    def test_generic_source_is_named_without_its_folder(self):
+        commit_files(self.repo, self.sbx.env(), {"CLAUDE.md": "# no section here\n"})
+        lens = os.path.join(self.sbx.dir, "lens.md")
+        with open(lens, "w") as fh:
+            fh.write("## Generic Review Invariants\n\n### Only rule\nText.\n")
+        rc, out = self.run_gate("template", "-o", self.answers, env={"COMMONLY_MISSED_SOURCE": lens})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("`lens.md`", self.read_answers())
+        self.assertNotIn(self.sbx.dir, self.read_answers())
 
     def test_detached_grandchild_does_not_hang_the_gate(self):
         import time
@@ -590,6 +665,9 @@ class InvariantsGateTest(unittest.TestCase):
             "dsn=admin/S3cret@db": "S3cret",
             "api_key: abc123def": "abc123def",
             '{"password": "Hunter2FromConfig"}': "Hunter2FromConfig",
+            r'{"password": "a\"AfterTheQuote"}': "AfterTheQuote",
+            r"password='a\'AfterTheQuote'": "AfterTheQuote",
+            'password="ends in a backslash\\"': "backslash",
             "{'x-api-key': 'sk_live_JSONKEY'}": "sk_live_JSONKEY",
             "pass\x1b[0mword=ANSIhidden": "ANSIhidden",
         }
