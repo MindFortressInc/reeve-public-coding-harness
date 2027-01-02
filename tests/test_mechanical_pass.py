@@ -40,6 +40,8 @@ if "--stdin-filename" in args:
     scan(args[args.index("--stdin-filename") + 1], sys.stdin.read())
 else:
     for a in args:
+        if "--force-exclude" in args and a.startswith("excluded/"):
+            continue
         if a.endswith(".py") and os.path.isfile(a):
             scan(a, open(a).read())
 print(json.dumps(out))
@@ -229,6 +231,13 @@ class MechanicalPassTest(unittest.TestCase):
         rc, out = self.run_pass(base=base)
         self.assertEqual(rc, 1, out)
 
+    def test_a_new_file_the_ruff_config_excludes_passes(self):
+        self.tools("ruff")
+        self.commit({"excluded/gen.py": "# RUFF F821 Undefined name `foo`\n"})
+        rc, out = self.run_pass()
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"ruff\s+PASS")
+
     def test_only_changed_python_files_are_linted(self):
         self.tools("ruff")
         base = self.commit({"api/old.py": "# RUFF F821 Undefined name `legacy`\n"})
@@ -279,6 +288,20 @@ class MechanicalPassTest(unittest.TestCase):
         rc, out = self.run_pass()
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, r"mypy\s+WARN")
+
+    def test_a_missing_import_counts_only_for_the_repos_own_mypy(self):
+        for code in ("import-not-found", "import-untyped"):
+            self._raw_mypy("api/x.py:1: error: no such module  [%s]" % code)
+            self.commit({"api/x.py": "import fastapi  # %s\n" % code})
+            rc, out = self.run_pass()
+            self.assertEqual(rc, 0, out)
+            self.assertRegex(out, r"mypy\s+PASS")
+        vbin = os.path.join(self.repo, ".venv", "bin")
+        os.makedirs(vbin)
+        shutil.copy(os.path.join(self.sbx.bin, "mypy"), vbin)
+        rc, out = self.run_pass()
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"mypy\s+FAIL")
 
     def test_mypy_errors_only_in_unchanged_imports_pass(self):
         self.tools("ruff")
@@ -334,6 +357,21 @@ class MechanicalPassTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, r"lint_ratchet\s+WARN\s.*lint-ratchet: mypy not found "
                               r"\(not blocking; CI is the backstop\)")
+
+    def test_a_killed_lint_ratchet_warns(self):
+        self.commit({"scripts/lint_ratchet.py": "import os\nos.kill(os.getpid(), 9)\n", "api/x.py": "x = 1\n"})
+        rc, out = self.run_pass(env={"RATCHET_PYTHON": sys.executable})
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"lint_ratchet\s+WARN\s.*killed by signal 9")
+
+    def test_lint_ratchet_output_is_redacted_and_may_be_any_bytes(self):
+        self.commit({"scripts/lint_ratchet.py": "import sys\nsys.stdout.buffer.write("
+                     "b'caf\\xe9 postgres://app:hunter2@db/x\\n')\nsys.exit(1)\n", "api/x.py": "x = 1\n"})
+        rc, out = self.run_pass(env={"RATCHET_PYTHON": sys.executable})
+        self.assertRegex(out, r"lint_ratchet\s+FAIL")
+        self.assertIn("caf", out)
+        self.assertNotIn("hunter2", out)
+        self.assertNotIn("Traceback", out)
 
     def test_repo_lint_ratchet_green_passes(self):
         self.tools("ruff")
@@ -467,6 +505,32 @@ class MechanicalPassTest(unittest.TestCase):
                 subprocess.run(["kill", "-9", p])
         self.assertNotIn("vitest", self.tool_log(), "a queued tool started after the pass was killed")
         self.assertEqual(live, [])
+
+    def test_a_hangup_then_a_second_signal_leaves_no_base_copy(self):
+        # mypy hangs the pass up, and a TERM lands while the base copy is being removed.
+        tmp = os.path.join(self.sbx.dir, "tmp")
+        os.makedirs(tmp)
+        self.tools("ruff")
+        self.sbx.add_shim("mypy", "#!/bin/bash\nkill -HUP $PPID\nexec sleep 30\n")
+        self.commit({"api/x.py": "x = 1\n"})
+        hook = self.sbx.hook_path("mechanical-pass.py")
+        driver = (
+            "import importlib.util, os, shutil, signal, sys\n"
+            "signal.signal(signal.SIGHUP, signal.SIG_DFL)\n"
+            "spec = importlib.util.spec_from_file_location('mp', sys.argv[1])\n"
+            "mp = importlib.util.module_from_spec(spec); spec.loader.exec_module(mp)\n"
+            "real = shutil.rmtree\n"
+            "def rmtree(path, **kw):\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    real(path, **kw)\n"
+            "shutil.rmtree = rmtree\n"
+            "del sys.argv[1]\n"
+            "sys.exit(mp.main())\n")
+        proc = subprocess.run([sys.executable, "-c", driver, hook, "--repo-dir", self.repo, "--base", self.base],
+                              capture_output=True, text=True, timeout=60,
+                              env=self.sbx.env({"PATH": self._path(), "TMPDIR": tmp}))
+        self.assertEqual(proc.returncode, 128 + 1, proc.stdout + proc.stderr)
+        self.assertEqual([d for d in os.listdir(tmp) if d.startswith("mechanical-pass-")], [])
 
     def test_killing_the_pass_takes_its_tools_with_it(self):
         import signal
@@ -851,6 +915,17 @@ class MechanicalPassTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, r"vitest guards \(web\)\s+PASS")
 
+    def test_guards_without_a_verdict_warn(self):
+        self.tools("tsc", "eslint")
+        base = self._ts_project({"web/e2e/auth-guard.test.ts": "x\n"})
+        self.commit({"web/src/a.ts": "export const a = 2;\n"})
+        for body, why in (("echo 'No test files found, exiting with code 1' >&2; exit 1", "includes none of the 1"),
+                          ("kill -9 $$", "killed by signal 9")):
+            self.sbx.add_shim("vitest", "#!/bin/bash\n%s\n" % body)
+            rc, out = self.run_pass(base=base)
+            self.assertEqual(rc, 0, out)
+            self.assertRegex(out, r"vitest guards \(web\)\s+WARN\s.*" + why)
+
     def test_an_untracked_guard_file_runs(self):
         self.tools("tsc", "eslint", "vitest")
         base = self._ts_project()
@@ -871,6 +946,18 @@ class MechanicalPassTest(unittest.TestCase):
         self.assertRegex(out, r"ratchets\s+FAIL")
         self.assertIn("FAILED tests/test_x_ratchet.py::test_ok", out)  # names the failing ratchet
         self.assertNotIn("noisy log line", out)
+
+    def test_a_ratchets_own_repo_is_not_the_users_inside_a_git_hook(self):
+        self.tools("ruff")
+        head = self.commit({"tests/test_x_ratchet.py": "def test_ok():\n    pass\n"})
+        own = os.path.join(self.sbx.dir, "own")
+        os.makedirs(own)
+        py = self.sbx.add_shim("committer", '#!/bin/bash\n[[ "$1" == "-c" ]] && { [[ "$2" == *xdist* ]] && exit 1; exit 0; }\n'
+                               'cd %s && git init -q . && git -c user.name=t -c user.email=t@example.com '
+                               'commit -q --allow-empty -m stray && echo "1 passed in 0.10s"\n' % own)
+        rc, out = self.run_pass(env={"RATCHET_PYTHON": py, "GIT_DIR": os.path.join(self.repo, ".git")})
+        self.assertRegex(out, r"ratchets\s+PASS")
+        self.assertEqual(_git(self.repo, self.sbx.env(), "rev-parse", "HEAD"), head)
 
     def test_unrunnable_ratchets_warn(self):
         self.tools("ruff")

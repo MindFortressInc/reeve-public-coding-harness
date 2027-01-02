@@ -30,8 +30,8 @@ Python tools come from the repo's .venv/bin, else the MAIN clone's (a
 worktree has none), else PATH; the ratchet interpreter likewise, unless
 RATCHET_PYTHON is set.
 
-Statuses: PASS, FAIL, WARN (tool missing, not runnable, timed out -- never
-blocks), SKIP. Exit 1 when any check FAILs, 2 on a usage error, else 0.
+Statuses: PASS, FAIL, WARN (tool missing, not runnable, killed, timed
+out -- never blocks), SKIP. Exit 1 when any check FAILs, 2 on a usage error, else 0.
 MECH_TIMEOUT (default 300s) caps each tool run.
 """
 import argparse
@@ -62,6 +62,7 @@ LINE_RE = re.compile(r"\bline \d+\b")
 TIMEOUT = int(os.environ.get("MECH_TIMEOUT", "300"))
 TS_CFG_RE = re.compile(r"(^|/)(tsconfig[^/]*\.json|package\.json)$")
 LAUNCH_FAILED = 127  # run()'s rc when the tool could not start at all: always WARN
+SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 LIVE: set = set()  # running tool processes, killed with the pass (see on_signal)
 STOPPING = threading.Event()  # set by on_signal: queued checks must not start a tool
 RENAMES: dict[str, str] = {}  # new path -> merge-base path, set once in main() before any check runs
@@ -94,7 +95,8 @@ def run(cmd, cwd, stdin=None):
         return None, "", ""
     try:
         proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+                                start_new_session=True)
     except OSError as exc:  # e.g. a shebang naming a removed interpreter
         return LAUNCH_FAILED, "", "could not launch %s: %s" % (cmd[0], exc)
     LIVE.add(proc)
@@ -128,6 +130,8 @@ def on_signal(signum, _frame):
     which also puts it out of reach of a kill aimed at the pass: take them down.
     That includes the ratchet pytest, which invariants_gate starts in a session
     of its own without telling us: every direct child leading its own group."""
+    for sig in SIGNALS:  # a second one would cut the cleanup short
+        signal.signal(sig, signal.SIG_IGN)
     STOPPING.set()
     for proc in list(LIVE):
         kill_group(proc)
@@ -183,15 +187,25 @@ def verdict(name, head, base, scope):
 
 
 def tail(text, n=30):
-    return [ln for ln in text.splitlines() if ln.strip()][-n:]
+    return [ln for ln in invariants_gate.redact(text).splitlines() if ln.strip()][-n:]
+
+
+def no_verdict(rc, err):
+    """Why a test-like tool said nothing about the code, or None when it did."""
+    if rc is None:
+        return "timed out after %ds" % TIMEOUT
+    if rc < 0:
+        return "killed by signal %d" % -rc
+    return err if rc == LAUNCH_FAILED else None
 
 
 # ---- python ---------------------------------------------------------------
 def check_lint_ratchet(top):
     py = invariants_gate.interpreter(top)
     rc, out, err = run([py, "scripts/lint_ratchet.py"], top)
-    if rc is None or rc == LAUNCH_FAILED:
-        return Result("lint_ratchet", "WARN", "timed out after %ds" % TIMEOUT if rc is None else err)
+    why = no_verdict(rc, err)
+    if why is not None:
+        return Result("lint_ratchet", "WARN", why)
     if rc == 2:  # lint_ratchet.py convention: tool missing/failed, baseline unreadable, usage error -- not a new diagnostic
         why = " | ".join(tail(out + err, 3)) or "no output"
         return Result("lint_ratchet", "WARN", "scripts/lint_ratchet.py exit 2 -- %s (not blocking; CI is the backstop)"
@@ -213,7 +227,8 @@ def check_ruff(top, base_tree, files):
     ruff = find_tool("ruff", venv_bin(top))
     if not ruff:
         return Result("ruff", "WARN", "ruff not found (.venv or PATH) -- not checked")
-    cmd = [ruff, "check", "--output-format", "json", "--exit-zero", "--no-fix"]
+    cmd = [ruff, "check", "--output-format", "json", "--exit-zero", "--no-fix",
+           "--force-exclude"]  # a file named on the command line still obeys the repo's excludes
     rc, out, err = run(cmd + ["--"] + files, top)
     if rc != 0:
         return Result("ruff", "WARN", "ruff did not run cleanly (%s)" % ("timeout" if rc is None else "exit %d" % rc),
@@ -283,6 +298,8 @@ def check_mypy(top, base_tree, files):
             return Result("mypy", "WARN", "mypy exit 1 on the base versions with no readable error line",
                           tail(out + err))
         old = [(moved[f], code, msg) for f, code, msg in old]
+    if os.path.dirname(mypy) != venv_bin(top):  # a global mypy cannot see the repo's packages
+        head = [d for d in head if d[1] not in ("import-not-found", "import-untyped")]
     return verdict("mypy", head, old, "%d changed .py file(s)" % len(files))
 
 
@@ -459,8 +476,11 @@ def check_vitest(top, pkg):
         return Result(name, "WARN", "vitest not found (node_modules/.bin or PATH) -- %d guard file(s) not run"
                       % len(guards))
     rc, out, err = run([vitest, "run", *guards], os.path.join(top, pkg))
-    if rc is None or rc == LAUNCH_FAILED:
-        return Result(name, "WARN", "timed out after %ds" % TIMEOUT if rc is None else err)
+    why = no_verdict(rc, err)
+    if rc and "No test files found" in out + err:  # the repo's vitest `include` leaves them out
+        why = "vitest's config includes none of the %d guard file(s)" % len(guards)
+    if why is not None:
+        return Result(name, "WARN", why)
     return Result(name, "PASS" if rc == 0 else "FAIL", "%d guard file(s), exit %d" % (len(guards), rc),
                   [] if rc == 0 else tail(out + err))
 
@@ -492,8 +512,11 @@ def main():
     ap.add_argument("--repo-dir", default=os.getcwd())
     ap.add_argument("--base", help="branch the PR targets, e.g. origin/main (default: origin/HEAD)")
     args = ap.parse_args()
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGINT, on_signal)
+    for var in invariants_gate.GIT_LOCATION_VARS:  # in a git hook: a ratchet's own temp repo would be this one
+        os.environ.pop(var, None)
+    for sig in SIGNALS:
+        if signal.getsignal(sig) is not signal.SIG_IGN:  # under nohup a hangup stays ignored
+            signal.signal(sig, on_signal)
     started = time.time()
     try:
         top = git(args.repo_dir, "rev-parse", "--show-toplevel").strip()
