@@ -59,6 +59,12 @@ skills/assign/                   # 7. STAFF — roster-driven ticket discovery +
 skills/linear-gardener/          # standing board-hygiene pass — inventory/promote/re-chunk/sweep/apply, config-driven
 hooks/pr-gate.sh                 # enforcement: blocks `gh pr create` unless every gate is recorded at the current HEAD
 hooks/prlaunch-gate.sh           # the per-gate evidence ledger CLI the phases stamp and pr-gate verifies
+hooks/mechanical-pass.py         #    phase 0.5: new-only ruff/mypy/tsc/eslint, vitest guards and ratchets before deep-review (each tool optional)
+hooks/invariants_gate.py         #    phase 1.5: answer the repo's Review Invariants with path:line evidence, re-run its ratchets
+playbooks/prlaunch/pre-review-gates.md  # what phases 0.5, 0.7 and 1.5 run, their statuses and how to answer the checklist
+hooks/trim-check.sh              #    phase 0.7: records trims and review rounds, refuses review while a trim is due
+hooks/review-size.sh             #    the one diff-size definition (filtered lines, review shards) every gate and split reads
+playbooks/lean.md                #    the same feature in less code: build, fix, test and trim rules every code-writing prompt names
 hooks/cr-review.sh               # gate 2's CodeRabbit CLI wrapper: one exit-code contract (0/70/71/75), optional seat pool
 hooks/cr-seats.sh                #    manage the OPTIONAL CodeRabbit seat pool (off until you register seats)
 hooks/review-gate-status.sh      #    OPTIONAL `review-gate/cr-cli` commit-status publisher (PRLAUNCH_PUBLISH_CR_STATUS=1)
@@ -80,6 +86,9 @@ agents/opus-worker.md            # the default worker subagent every orchestrato
 hooks/bash-stdin-guard.py        # guardrail: restore the </dev/null stdin guard Claude Code omits on heredoc commands; under zsh, deny unbraced `$VAR:<path>`
 hooks/test-admission.py          # guardrail: machine-wide pytest admission — xdist worker cap + one full suite at a time
 hooks/shell-code-only.sh         # helper: code-only projection of a Bash command (heredoc/quote aware) for the Linear gates
+hooks/lib/linear-query.sh        # helper: the one Linear GraphQL transport the Linear hooks share (key via --config, never argv)
+hooks/tmp-reaper.py              # OPT-IN: remove temp dirs this repo's tests leaked into $TMPDIR (dry run unless --apply)
+bin/worktree-reap-merged         # OPT-IN: remove merged, idle, clean worktrees under WORKTREE_REAP_ROOTS (dry run unless --apply)
 skills/skillify/                 # turn a repo's tribal knowledge into a project skill library (discover→map→author→review)
 skills/titles/                   # opt-in hook that re-emits Claude Code's `✳ <topic>` tab titles every turn (survive VS Code reloads)
 tests/ + run-tests.sh            # the safety-hook regression suite (isolated temp-HOME sandboxes; CI-wired)
@@ -348,6 +357,7 @@ The effect compounds: deploy gotchas, reviewer false-positive lists, infra quirk
    ```bash
    mkdir -p ~/.claude/hooks
    for f in hooks/*.sh hooks/*.py; do case "$f" in *.test.sh) ;; *) cp "$f" ~/.claude/hooks/ ;; esac; done
+   mkdir -p ~/.claude/hooks/lib && cp hooks/lib/*.sh ~/.claude/hooks/lib/
    chmod +x ~/.claude/hooks/*.sh ~/.claude/hooks/*.py
    ```
 

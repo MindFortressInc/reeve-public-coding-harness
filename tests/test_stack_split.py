@@ -399,9 +399,10 @@ class RestackTests(unittest.TestCase):
         rc, res, _ = self.restack()
         self.assertEqual((rc, res["status"]), (1, "conflict"))
         self.assertEqual(git(self.r.d, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(self.r.d, "symbolic-ref", "--short", "HEAD"), "child")
         self.assertEqual(git(self.r.d, "status", "--porcelain"), "")
 
-    def test_content_a_merge_commit_added_survives_the_linear_rebase(self):
+    def merge_with_content_of_its_own(self):
         # The parent moves on; the child merges it and adapts a file inside the merge commit.
         git(self.r.d, "checkout", "-q", "parent")
         self.parent_tip = self.r.commit({"api/models/w.py": 31}, "parent v2")
@@ -412,12 +413,37 @@ class RestackTests(unittest.TestCase):
         git(self.r.d, "add", "-A")
         git(self.r.d, "commit", "-q", "-m", "merge parent v2, adapt")
         squash_merge(self.r, "parent")
+
+    def test_content_a_merge_commit_added_survives_the_linear_rebase(self):
+        self.merge_with_content_of_its_own()
         git(self.r.d, "config", "rebase.rebaseMerges", "true")  # user config must not turn this into a conflict
         rc, res, err = self.restack()
         self.assertEqual(rc, 0, err)
         self.assertEqual(res["restored"], ["api/services/adapt.py"])
         self.assertTrue(os.path.exists(os.path.join(self.r.d, "api/services/adapt.py")))
         self.assertEqual(self.r.size_files("main"), ["api/services/adapt.py", "api/services/w.py"])
+        self.assertEqual(git(self.r.d, "symbolic-ref", "--short", "HEAD"), "child")
+
+    def test_a_failure_after_the_rebase_leaves_the_branch_and_a_rerun_restores_everything(self):
+        self.merge_with_content_of_its_own()
+        head = git(self.r.d, "rev-parse", "HEAD")
+        lock = os.path.join(self.r.d, ".git", "index.lock")
+        hook = os.path.join(self.r.d, ".git", "hooks", "post-rewrite")
+        os.makedirs(os.path.dirname(hook), exist_ok=True)
+        with open(hook, "w") as fh:
+            fh.write("#!/bin/sh\n: > .git/index.lock\n")
+        os.chmod(hook, 0o755)
+        rc, _, err = self.restack()
+        self.assertEqual(rc, 2, err)
+        self.assertTrue(os.path.exists(lock), "the hook did not run")
+        self.assertEqual(git(self.r.d, "rev-parse", "child"), head)
+        os.remove(hook)
+        os.remove(lock)
+        rc, res, _ = self.restack()
+        self.assertEqual((rc, res["status"]), (1, "busy"))
+        git(self.r.d, "switch", "-q", "child")
+        rc, res, err = self.restack()
+        self.assertEqual((rc, res["restored"]), (0, ["api/services/adapt.py"]), err)
 
 
 @needs_review_size
