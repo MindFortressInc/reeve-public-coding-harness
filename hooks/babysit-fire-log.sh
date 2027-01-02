@@ -246,6 +246,12 @@ case "${1:-}" in
     esac
     ;;
   preflight)
+    # Behind a proxy or another provider set there, this probe proves nothing: launch.
+    cfg="$HOME/.claude/settings.json"
+    if [ -f "$cfg" ]; then
+      command -v jq >/dev/null || exit 0
+      if jq -e '.env // {} | keys | any(test("proxy$|^CLAUDE_CODE_USE_"; "i"))' "$cfg" >/dev/null 2>&1; then exit 0; fi
+    fi
     # The host Claude Code itself talks to: a gateway when one is set, and a
     # settings.json `env` value wins over a shell export there.
     url="$(jq -r '.env.ANTHROPIC_BASE_URL // empty' "$HOME/.claude/settings.json" 2>/dev/null)" || url=""

@@ -382,6 +382,19 @@ class RetargetPlanningTests(unittest.TestCase):
         self.assertEqual([(a["type"], a.get("retarget_to")) for a in acts],
                          [("retarget", "feat/grand")])
 
+    def test_a_long_lived_branch_is_where_the_walk_ends(self):
+        """`develop` was released to main through a merged PR. That does not
+        make it a merged parent: a child based on it stays there."""
+        def fake(gh_bin, args, attempts=None):
+            if args[:1] == ["api"]:
+                return {"default_branch": "main"}
+            if args[args.index("--state") + 1] == "open":
+                return []
+            return [{"number": 10, "baseRefName": "main", "isCrossRepository": False}]
+
+        with mock.patch.object(bc, "gh_json", side_effect=fake):
+            self.assertEqual(bc.resolve_retarget_to("gh", "o", "r", "develop", {}), "develop")
+
     def test_an_open_or_unknown_parent_keeps_the_plain_rebase(self):
         got = self._actions([entry(11, parent_state="OPEN", parent_pr=10),
                              entry(12, parent_state=None, parent_pr=10)])

@@ -581,6 +581,10 @@ CR_LAYOUTS = {
     "inline_additional": ("**1 actionable comment inline**\n\n<!-- actionable-inline:cc33 -->\n"
                           "\n### Additional findings (1)\n\n<details>Confirm the repo.</details>\n",
                           1, 1),
+    # "posted: [N](<link>)" over sections titled by a badge, a dot and a number
+    "badge_dot": ("#### Actionable comments posted: [2](<https://example.invalid/files>)\n\n"
+                  + "".join(f"<details>\n<summary>&nbsp;&nbsp;{_badge(kind)} · 1</summary>\n</details>\n"
+                            for kind in ("outside diff", "duplicate", "nitpick")), 2, 2),
 }
 CR_INLINE_NEW = ('**<picture><img src="https://example.invalid/major-16.svg" alt=""></picture> '
                  "Major** · **Functional Correctness** · **Quick win**\n\n"

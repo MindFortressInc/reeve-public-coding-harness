@@ -138,7 +138,7 @@ REVIEW_DONE_ACKS = ["review finished", "does not re-review already reviewed comm
 # inline**". The newer two are anchored to a line start so a finding quoting
 # one is not read as one. Read it through body_actionable_count.
 BODY_ACTIONABLE_RE = re.compile(
-    r"actionable comments posted:\s*(\d+)"
+    r"actionable comments posted:\s*\[?(\d+)"  # "[2](<link>)" too
     r"|^\*\*actionable comments posted \((\d+)\)"
     r"|^\*\*(\d+) actionable comments? inline\b", re.M)
 # Review-body sections whose findings live ONLY in the body -- never as an
@@ -146,7 +146,8 @@ BODY_ACTIONABLE_RE = re.compile(
 # "###" forms are CodeRabbit's newer spellings.
 BODY_ONLY_SECTION_RE = re.compile(
     r"(?:outside diff range|duplicate) comments(?: \((\d+)\)|: (\d+)</summary>)"
-    r"|^### (?:outside the diff|additional findings) \((\d+)\)", re.M)
+    r"|^### (?:outside the diff|additional findings) \((\d+)\)"
+    r'|alt="(?:outside diff|duplicate)"[^<]*></picture></sub>\s*·\s*(\d+)\s*</summary>', re.M)
 # The layout with no count: a bare "## Actionable comments" over one list per
 # severity, each titled by a badge image and a number. A listed finding that
 # was placed inline carries an `actionable-inline:` marker; one with no marker
@@ -2251,7 +2252,8 @@ def resolve_retarget_to(gh_bin, owner, repo, base, default_cache):
 
     Walks up from the child's current base, following a branch whose PR merged
     to that PR's base. It stops at the repo's real default branch (read once
-    per repo per sweep into `default_cache`), or at the head branch of an OPEN
+    per repo per sweep into `default_cache`) or another long-lived branch
+    (DEFAULT_BRANCHES), or at the head branch of an OPEN
     same-repo PR: the nearest ancestor still in flight, so a still-open
     grandparent's work never lands in the child's diff.
 
@@ -2267,7 +2269,7 @@ def resolve_retarget_to(gh_bin, owner, repo, base, default_cache):
     for _ in range(6):
         if not b or b in seen:
             return None
-        if b == default:
+        if b == default or b in DEFAULT_BRANCHES:  # a release PR from `develop` is no stack
             return b
         seen.add(b)
         opened = _same_repo_prs(gh_json(gh_bin, [

@@ -20,6 +20,7 @@ asserted to fail toward HEALTHY.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -583,6 +584,27 @@ class PreflightTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             with open(self.seq + ".args") as fh:
                 self.assertIn(probed, fh.read().split())
+
+    def test_settings_the_probe_cannot_follow_launch_the_sweep(self):
+        """A proxy or another provider set only in settings.json, or a file
+        that can't be read because launchd's PATH has no jq."""
+        settings = os.path.join(self.sbx.claude, "settings.json")
+        for key in ("HTTPS_PROXY", "https_proxy", "CLAUDE_CODE_USE_BEDROCK"):
+            with open(settings, "w") as fh:
+                fh.write('{"env": {"%s": "x"}}' % key)
+            self.assertEqual(self.preflight("7 0.000000").returncode, 0, key)
+        with open(settings, "w") as fh:
+            fh.write('{"env": {"OTHER": "x"}}')
+        self.assertEqual(self.preflight("7 0.000000").returncode, OFFLINE)
+        tools = os.path.join(self.sbx.dir, "no-jq")
+        os.makedirs(tools)
+        for name in ("bash", "sh", "cat", "date", "dirname", "head", "mkdir", "mv", "sleep", "tail", "tr", "wc"):
+            os.symlink(shutil.which(name), os.path.join(tools, name))
+        env = self.sbx.env({"CURL_SEQ": self.seq, "BABYSIT_PREFLIGHT_GAP_S": "0"}, shim_path=True)
+        env["PATH"] = os.pathsep.join((env["PATH"].split(os.pathsep)[0], tools))
+        r = subprocess.run([shutil.which("bash"), FIRE_LOG_HOOK, "preflight"],
+                           capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_offline_only_when_two_probes_never_connect(self):
         for rc in ("6", "7", "28"):
