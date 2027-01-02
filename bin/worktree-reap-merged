@@ -76,7 +76,8 @@ def worktrees(roots):
         for block in listing.strip("\0").split("\0\0"):
             w = dict(line.partition(" ")[::2] for line in block.split("\0"))
             if os.path.isdir(w["worktree"]):
-                res.append({"path": w["worktree"], "repo": d, "head": w.get("HEAD"),
+                # The real path: lsof reports that one, and a symlink may lead out of the roots.
+                res.append({"path": os.path.realpath(w["worktree"]), "repo": d, "head": w.get("HEAD"),
                             "branch": w.get("branch", "").removeprefix("refs/heads/"),
                             "locked": "locked" in w})
     return res

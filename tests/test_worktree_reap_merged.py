@@ -243,6 +243,19 @@ class WorktreeReapMerged(unittest.TestCase):
         self.assertKept(path, out)
         self.assertIn(f"KEEP {path}: in use\n", out)
 
+    def test_moved_worktree_behind_a_symlink_is_kept_while_in_use(self):
+        for n, folder in enumerate((self.root, self.tmp), 1):  # moved within the roots, and out of them
+            with self.subTest(folder):
+                path, moved = self.merged(f"moved{n}", number=n), os.path.join(folder, f"elsewhere{n}")
+                os.rename(path, moved)
+                os.symlink(moved, path)
+                p = subprocess.Popen(["sleep", "60"], cwd=moved)
+                self.addCleanup(p.wait)
+                self.addCleanup(p.kill)
+                out = self.reap("--apply")
+                self.assertTrue(os.path.exists(os.path.join(moved, ".git")), out)
+                self.assertIn(f"moved{n}", self.branches())
+
     def test_incomplete_process_list_removes_nothing(self):
         path = self.merged()
         for name, body in (("failed", "exit 1"), ("missing us", "echo p1; echo n/"),
