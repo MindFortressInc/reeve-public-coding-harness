@@ -10,6 +10,35 @@ from harness import (
     HookSandbox, add_commit, make_git_repo, make_worktree, run_hook_args, set_remote,
 )
 
+# Answers the generic invariants set (the fixture repos have no CLAUDE.md
+# `## Review Invariants` section, so invariants_gate.py falls back to it).
+ANSWERED = """## Review Invariants checklist
+
+### 1. Fail closed
+N/A because this fixture repo has no config reads.
+
+### 2. Tests must be able to fail
+N/A because this fixture repo has no tests.
+
+### 3. No secrets in logs
+N/A because this fixture repo logs nothing.
+"""
+
+# A ratchet interpreter: `-c import ...` succeeds, `-m pytest` prints
+# FAKE_SUMMARY and exits FAKE_PYTEST_RC.
+FAKE_RATCHET_PY = """#!/bin/bash
+[[ "$1" == "-c" ]] && { [[ "$2" == *xdist* ]] && exit 1; exit 0; }
+printf '%s\\n' "${FAKE_SUMMARY-3 passed in 0.10s}"
+exit "${FAKE_PYTEST_RC:-0}"
+"""
+
+
+def write_answers(dirpath, text=ANSWERED, name="answers.md"):
+    path = os.path.join(dirpath, name)
+    with open(path, "w") as fh:
+        fh.write(text)
+    return path
+
 
 class PrlaunchGateTest(unittest.TestCase):
     def setUp(self):
@@ -43,11 +72,16 @@ class PrlaunchGateTest(unittest.TestCase):
         with open(out.strip()) as fh:
             return json.load(fh)
 
+    def _answers(self, text=ANSWERED):
+        return write_answers(self.sbx.dir, text)
+
     def _record_full_valid(self):
-        """Register scenarios + record all four gates at the current HEAD."""
+        """Register scenarios + record all five gates at the current HEAD."""
         self.assertEqual(self.gate("record", "deep_review")[0], 0)
+        rc, out, err = self.gate("record", "invariants", self._answers())
+        self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.gate("record", "cr_cli")[0], 0)
-        self.assertEqual(self.gate("record", "scenarios", self._scenarios_file())[0], 0)
+        self.assertEqual(self.gate("record", "scenarios", self._scenarios_file(), "--expect", "ENG-42")[0], 0)
         self.assertEqual(self.gate("record", "outcome_eval")[0], 0)
         self.assertEqual(self.gate("record", "tests", "--cmd", "pytest -q")[0], 0)
 
@@ -55,7 +89,7 @@ class PrlaunchGateTest(unittest.TestCase):
     def test_record_each_gate_happy_path(self):
         self._record_full_valid()
         led = self._ledger()
-        self.assertEqual(set(led["gates"]), {"deep_review", "cr_cli", "outcome_eval", "tests"})
+        self.assertEqual(set(led["gates"]), {"deep_review", "invariants", "cr_cli", "outcome_eval", "tests"})
         for name, entry in led["gates"].items():
             self.assertEqual(entry["sha"], self.head, "gate %s should stamp HEAD" % name)
             self.assertIn("ts", entry)
@@ -87,6 +121,7 @@ class PrlaunchGateTest(unittest.TestCase):
     # -- cr_cli skip -----------------------------------------------------
     def test_cr_cli_skipped_with_reason_passes_check(self):
         self.assertEqual(self.gate("record", "deep_review")[0], 0)
+        self.assertEqual(self.gate("record", "invariants", self._answers())[0], 0)
         self.assertEqual(self.gate("record", "cr_cli", "--skipped", "rate limit")[0], 0)
         self.assertEqual(self.gate("record", "outcome_eval", "--na", "plumbing only")[0], 0)
         self.assertEqual(self.gate("record", "tests")[0], 0)
@@ -121,7 +156,7 @@ class PrlaunchGateTest(unittest.TestCase):
     # re-hash and refuse, or the stored hash is decorative.
     def test_outcome_eval_refused_when_scenarios_drifted(self):
         scen = self._scenarios_file()
-        self.assertEqual(self.gate("record", "scenarios", scen)[0], 0)
+        self.assertEqual(self.gate("record", "scenarios", scen, "--expect", "ENG-42")[0], 0)
         with open(scen, "w") as fh:
             fh.write("scenario 1: rewritten AFTER the eval to match what shipped\n")
         rc, out, err = self.gate("record", "outcome_eval")
@@ -131,7 +166,7 @@ class PrlaunchGateTest(unittest.TestCase):
 
     def test_outcome_eval_refused_when_scenarios_file_missing(self):
         scen = self._scenarios_file()
-        self.assertEqual(self.gate("record", "scenarios", scen)[0], 0)
+        self.assertEqual(self.gate("record", "scenarios", scen, "--expect", "ENG-42")[0], 0)
         os.remove(scen)
         rc, out, err = self.gate("record", "outcome_eval")
         self.assertEqual(rc, 1)
@@ -140,7 +175,7 @@ class PrlaunchGateTest(unittest.TestCase):
 
     def test_outcome_eval_records_the_verified_scenarios_sha(self):
         scen = self._scenarios_file()
-        self.assertEqual(self.gate("record", "scenarios", scen)[0], 0)
+        self.assertEqual(self.gate("record", "scenarios", scen, "--expect", "ENG-42")[0], 0)
         self.assertEqual(self.gate("record", "outcome_eval")[0], 0)
         led = self._ledger()
         self.assertEqual(
@@ -153,13 +188,188 @@ class PrlaunchGateTest(unittest.TestCase):
         # --na means "no user-facing surface", so there are no scenarios to
         # drift from; the check must not fire on that path.
         scen = self._scenarios_file()
-        self.assertEqual(self.gate("record", "scenarios", scen)[0], 0)
+        self.assertEqual(self.gate("record", "scenarios", scen, "--expect", "ENG-42")[0], 0)
         os.remove(scen)
         rc, out, err = self.gate("record", "outcome_eval", "--na", "no user-facing surface")
         self.assertEqual(rc, 0, out + err)
         entry = self._ledger()["gates"]["outcome_eval"]
         self.assertNotIn("scenarios_sha256", entry,
                          "--na must not carry stale scenario evidence")
+
+    # -- invariants gate (Phase 1.5) -----------------------------------------
+    def test_invariants_records_head_path_and_hash(self):
+        path = self._answers()
+        rc, out, err = self.gate("record", "invariants", path)
+        self.assertEqual(rc, 0, out + err)
+        entry = self._ledger()["gates"]["invariants"]
+        self.assertEqual(entry["sha"], self.head)
+        self.assertEqual(entry["path"], path)
+        self.assertEqual(len(entry["sha256"]), 64)
+
+    def test_invariants_refused_when_checklist_unanswered(self):
+        # Seeded violation: an invariant left unanswered blocks the gate.
+        path = self._answers(ANSWERED.replace("N/A because this fixture repo has no tests.", ""))
+        rc, out, err = self.gate("record", "invariants", path)
+        self.assertEqual(rc, 1)
+        self.assertIn("Tests must be able to fail", out + err)
+        led_path = self.sbx.ledger_path(self.repo_name, self.branch)
+        if os.path.exists(led_path):
+            self.assertNotIn("invariants", self._ledger().get("gates", {}))
+
+    def test_invariants_refused_without_a_checklist_file(self):
+        rc, out, err = self.gate("record", "invariants")
+        self.assertEqual(rc, 1)
+        self.assertIn("template", out + err)
+
+    def test_invariants_default_path_is_path_invariants(self):
+        # The checklist is keyed like the ledger (repo identity);
+        # invariants_gate.py asks this script for its own default.
+        rc, out, err = self.gate("path", "--invariants")
+        self.assertEqual(rc, 0, out + err)
+        default = out.strip()
+        self.assertEqual(default, os.path.join(
+            self.sbx.prlaunch_ok, "%s--%s.invariants.md" % (self.repo_name, self.branch.replace("/", "-"))))
+        os.makedirs(self.sbx.prlaunch_ok, exist_ok=True)
+        write_answers(self.sbx.prlaunch_ok, name=os.path.basename(default))
+        rc, out, err = self.gate("record", "invariants")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._ledger()["gates"]["invariants"]["path"], default)
+
+    def test_invariants_stamps_this_repo_under_an_inherited_git_dir(self):
+        other = os.path.join(self.sbx.dir, "other")
+        make_git_repo(other, "me/eng-8-y", self.sbx.env())
+        rc, out, err = run_hook_args(
+            self.sbx, "prlaunch-gate.sh",
+            ["--repo-dir", self.repo, "record", "invariants", self._answers()],
+            extra_env={"GIT_DIR": os.path.join(other, ".git")})
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._ledger()["gates"]["invariants"]["sha"], self.head)
+
+    def test_invariants_rejects_skip_and_na(self):
+        self.assertEqual(self.gate("record", "invariants", "--skipped", "x")[0], 1)
+        self.assertEqual(self.gate("record", "invariants", "--na", "x")[0], 1)
+
+    def test_invariants_rejects_a_bare_flag_as_path(self):
+        for flag in ("--skipped", "--na"):
+            rc, out, err = self.gate("record", "invariants", flag)
+            self.assertEqual(rc, 1)
+            self.assertIn("takes no flags", out + err)
+
+    def test_invariants_relative_path_is_stored_absolute(self):
+        self._answers()
+        rc, out, err = run_hook_args(self.sbx, "prlaunch-gate.sh",
+                                     ["--repo-dir", self.repo, "record", "invariants", "answers.md"],
+                                     cwd=self.sbx.dir)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._ledger()["gates"]["invariants"]["path"],
+                         os.path.join(os.path.realpath(self.sbx.dir), "answers.md"))
+
+    def test_check_flags_invariants_checklist_drift(self):
+        self._record_full_valid()
+        with open(self._ledger()["gates"]["invariants"]["path"], "a") as fh:
+            fh.write("rewritten after the gate ran\n")
+        rc, out, err = self.gate("check")
+        self.assertEqual(rc, 1)
+        self.assertIn("DRIFTED gate: invariants", out + err)
+
+    def test_check_refuses_without_invariants_at_head(self):
+        # `check` -- which pr-gate.sh runs before every
+        # `gh pr create` -- refuses a ledger that has the other four gates but no
+        # invariants entry at HEAD.
+        self.assertEqual(self.gate("record", "deep_review")[0], 0)
+        self.assertEqual(self.gate("record", "cr_cli", "--skipped", "rl")[0], 0)
+        self.assertEqual(self.gate("record", "outcome_eval", "--na", "none")[0], 0)
+        self.assertEqual(self.gate("record", "tests")[0], 0)
+        rc, out, err = self.gate("check")
+        self.assertEqual(rc, 1)
+        self.assertIn("MISSING gate: invariants", out + err)
+        self.assertIn("Phase 1.5", out + err)
+
+    def test_check_refuses_invariants_recorded_at_an_older_head(self):
+        self._record_full_valid()
+        add_commit(self.repo, self.sbx.env())
+        for gate in ("deep_review", "cr_cli", "outcome_eval", "tests"):
+            self.assertEqual(self.gate("record", gate, *(("--na", "x") if gate == "outcome_eval" else ()))[0], 0)
+        rc, out, err = self.gate("check")
+        self.assertEqual(rc, 1)
+        self.assertIn("STALE gate: invariants", out + err)
+
+    def _ratchet_repo(self, **env):
+        add_commit(self.repo, self.sbx.env())  # keep HEAD moving like a real branch
+        tests = os.path.join(self.repo, "tests")
+        os.makedirs(tests, exist_ok=True)
+        with open(os.path.join(tests, "test_x_ratchet.py"), "w") as fh:
+            fh.write("def test_ok():\n    pass\n")
+        subprocess.run(["git", "-C", self.repo, "add", "-A"], check=True, env=self.sbx.env())
+        subprocess.run(["git", "-C", self.repo, "commit", "-qm", "ratchet"], check=True, env=self.sbx.env())
+        extra = {"RATCHET_PYTHON": self.sbx.add_shim("ratchetpy", FAKE_RATCHET_PY)}
+        extra.update(env)
+        return run_hook_args(self.sbx, "prlaunch-gate.sh",
+                             ["--repo-dir", self.repo, "record", "invariants", self._answers()],
+                             extra_env=extra)
+
+    def test_invariants_records_ratchet_status_pass(self):
+        rc, out, err = self._ratchet_repo()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._ledger()["gates"]["invariants"]["ratchets"], "PASS")
+        self.assertNotIn("WARN", out + err)
+        hist = [e for e in self._ledger()["history"] if e["gate"] == "invariants"]
+        self.assertEqual(hist[-1]["ratchets"], "PASS")
+
+    def test_invariants_failing_ratchet_blocks(self):
+        rc, out, err = self._ratchet_repo(FAKE_SUMMARY="1 failed, 2 passed in 0.10s", FAKE_PYTEST_RC="1")
+        self.assertEqual(rc, 1)
+        self.assertIn("ratchets FAILED", out + err)
+        led_path = self.sbx.ledger_path(self.repo_name, self.branch)
+        if os.path.exists(led_path):
+            self.assertNotIn("invariants", self._ledger().get("gates", {}))
+
+    def test_invariants_unrunnable_ratchets_warn_but_record(self):
+        # Gate semantics: only FAIL blocks; NOT RUNNABLE / TIMED OUT / NONE
+        # record, print WARN, and land in the ledger entry so a scorecard can
+        # count them.
+        rc, out, err = self._ratchet_repo(FAKE_SUMMARY="2 errors in 0.10s", FAKE_PYTEST_RC="1")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._ledger()["gates"]["invariants"]["ratchets"], "NOT RUNNABLE")
+        self.assertIn("WARN", out + err)
+        self.assertIn("NOT RUNNABLE", out + err)
+
+    def test_invariants_in_a_worktree_runs_ratchets_with_the_main_clones_venv(self):
+        # A worktree has no .venv, so without this the ratchets would always be
+        # NOT RUNNABLE there -- and every /execute unit builds in a worktree.
+        vbin = os.path.join(self.repo, ".venv", "bin")
+        os.makedirs(vbin)
+        with open(os.path.join(vbin, "python"), "w") as fh:
+            fh.write(FAKE_RATCHET_PY)
+        os.chmod(os.path.join(vbin, "python"), 0o755)
+        with open(os.path.join(self.repo, ".git", "info", "exclude"), "a") as fh:
+            fh.write(".venv/\n")
+        wt = os.path.join(self.sbx.dir, "wt")
+        make_worktree(self.repo, wt, "me/eng-43-y", self.sbx.env())
+        os.makedirs(os.path.join(wt, "tests"))
+        with open(os.path.join(wt, "tests", "test_x_ratchet.py"), "w") as fh:
+            fh.write("def test_ok():\n    pass\n")
+        subprocess.run(["git", "-C", wt, "add", "-A"], check=True, env=self.sbx.env())
+        subprocess.run(["git", "-C", wt, "commit", "-qm", "ratchet"], check=True, env=self.sbx.env())
+        env = {"FAKE_SUMMARY": "1 failed in 0.10s", "FAKE_PYTEST_RC": "1"}
+        rc, out, err = run_hook_args(self.sbx, "prlaunch-gate.sh",
+                                     ["--repo-dir", wt, "record", "invariants", self._answers()], extra_env=env)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("ratchets FAILED", out + err)
+
+    def test_invariants_status_cannot_be_spoofed_by_the_checklist_path(self):
+        d = os.path.join(self.sbx.dir, "ratchets PASS (x")
+        os.makedirs(d)
+        rc, out, err = self.gate("record", "invariants", write_answers(d))
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._ledger()["gates"]["invariants"]["ratchets"], "NONE")
+        self.assertIn("WARN", out + err)
+
+    def test_invariants_no_ratchets_records_none_with_warn(self):
+        rc, out, err = self.gate("record", "invariants", self._answers())
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._ledger()["gates"]["invariants"]["ratchets"], "NONE")
+        self.assertIn("WARN", out + err)
 
     # -- check failure modes ---------------------------------------------
     def test_check_missing_gate_names_it(self):
@@ -364,6 +574,21 @@ class PublishReviewGateStatusTest(unittest.TestCase):
         self.assertEqual(calls[0]["fields"]["state"], "success")
         self.assertEqual(calls[0]["fields"]["context"], "review-gate/cr-cli")
 
+    def test_status_goes_to_the_branch_upstream_not_a_fork_origin(self):
+        # Fork clone: origin is the fork, the branch tracks the PR's repo. A tag
+        # named like the branch must not hide the tracking remote.
+        add_remote(self.repo, self.sbx.env(), "https://github.com/a-fork/example-repo.git")
+        git = ["git", "-C", self.repo]
+        for args in (["remote", "add", "upstream", "https://github.com/example-org/example-repo.git"],
+                     ["config", "branch.%s.remote" % self.branch, "upstream"],
+                     ["tag", self.branch]):
+            subprocess.run(git + args, check=True, env=self.sbx.env(), capture_output=True)
+        capture, extra_env = self._install_gh_stub()
+        rc, out, err = self.gate("record", "cr_cli", extra_env=extra_env)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(parse_gh_calls(capture)[0]["endpoint"],
+                         "repos/example-org/example-repo/statuses/" + self.head)
+
     # -- (2) a --skipped record publishes pending, never success ---------
     def test_cr_cli_skipped_publishes_pending_never_success(self):
         add_remote(self.repo, self.sbx.env())
@@ -402,9 +627,12 @@ class PublishReviewGateStatusTest(unittest.TestCase):
         scen = os.path.join(self.sbx.dir, "s.md")
         with open(scen, "w") as fh:
             fh.write("scenario\n")
-        self.assertEqual(run("record", "scenarios", scen).returncode, 0)
+        self.assertEqual(run("record", "scenarios", scen, "--expect", "ENG-42").returncode, 0)
         self.assertEqual(run("record", "outcome_eval").returncode, 0)
         self.assertEqual(run("record", "tests", "--cmd", "pytest").returncode, 0)
+        shutil.copy(os.path.realpath(self.sbx.hook_path("invariants_gate.py")),
+                    os.path.join(lone, "invariants_gate.py"))
+        self.assertEqual(run("record", "invariants", write_answers(self.sbx.dir)).returncode, 0)
         proc = run("check")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
@@ -613,8 +841,11 @@ class LedgerKeyIdentityTest(unittest.TestCase):
 
     def record_all(self, wt, scen):
         self.assertEqual(self.gate(wt, "record", "deep_review")[0], 0)
+        answers = write_answers(self.sbx.dir, name="answers-%s.md" % os.path.basename(os.path.dirname(wt)))
+        rc, out, err = self.gate(wt, "record", "invariants", answers)
+        self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.gate(wt, "record", "cr_cli")[0], 0)
-        self.assertEqual(self.gate(wt, "record", "scenarios", scen)[0], 0)
+        self.assertEqual(self.gate(wt, "record", "scenarios", scen, "--expect", "ENG-9254")[0], 0)
         self.assertEqual(self.gate(wt, "record", "outcome_eval")[0], 0)
         self.assertEqual(self.gate(wt, "record", "tests", "--cmd", "x")[0], 0)
 
@@ -641,7 +872,8 @@ class LedgerKeyIdentityTest(unittest.TestCase):
         evidence, with no sha anywhere in the decision.
         """
         self.assertEqual(
-            self.gate(self.svc_wt, "record", "scenarios", self.scen_file("svc.md"))[0], 0)
+            self.gate(self.svc_wt, "record", "scenarios", self.scen_file("svc.md"),
+                      "--expect", "ENG-9254")[0], 0)
         rc, out, err = self.gate(self.fe_wt, "record", "outcome_eval")
         self.assertEqual(rc, 1, "frontend must NOT inherit the backend's scenarios")
         self.assertIn("no scenarios registered", out + err)
@@ -669,7 +901,7 @@ class LedgerKeyIdentityTest(unittest.TestCase):
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(out.strip(),
                          self.sbx.ledger_path("api-svc", self.BRANCH))
-        rc, out, err = self.gate(self.svc_wt, "path", "--scenarios")
+        rc, out, err = self.gate(self.svc_wt, "path", "--scenarios", "--expect", "ENG-9254")
         self.assertEqual(rc, 0, out + err)
         self.assertTrue(out.strip().endswith(
             "api-svc--me-eng-9254-x.scenarios.md"), out)
@@ -750,6 +982,86 @@ class LedgerKeyIdentityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScenariosExpectIdentityTest(unittest.TestCase):
+    """A worker run from a sibling's worktree read or overwrote that sibling's
+    scenarios sidecar. Scenario calls name their ticket with --expect, and a
+    checkout that is not that ticket is refused before any path is printed or
+    ledger written."""
+
+    def setUp(self):
+        self.sbx = HookSandbox()
+        e = self.sbx.env()
+        repo = os.path.join(self.sbx.dir, "myrepo")
+        make_git_repo(repo, "main", e)
+        self.wt68 = os.path.join(self.sbx.dir, "myrepo.eng-7668")
+        self.wt89 = os.path.join(self.sbx.dir, "myrepo.eng-7689")
+        self.wt_none = os.path.join(self.sbx.dir, "myrepo.chore")
+        for wt, br in ((self.wt68, "me/eng-7668-facts"), (self.wt89, "me/eng-7689-poll"),
+                       (self.wt_none, "me/chore-x")):
+            subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", br, wt],
+                           check=True, env=e, capture_output=True)
+        self.scen = os.path.join(self.sbx.dir, "s.md")
+        with open(self.scen, "w") as fh:
+            fh.write("scenario\n")
+
+    def tearDown(self):
+        self.sbx.close()
+
+    def gate(self, wt, *args):
+        return run_hook_args(self.sbx, "prlaunch-gate.sh", ["--repo-dir", wt, *args])
+
+    def okdir(self):
+        d = self.sbx.prlaunch_ok
+        if not os.path.isdir(d):
+            return {}
+        out = {}
+        for f in sorted(os.listdir(d)):
+            with open(os.path.join(d, f), "rb") as fh:
+                out[f] = fh.read()
+        return out
+
+    def test_own_checkout_gets_its_sidecar_and_registers(self):
+        rc, out, err = self.gate(self.wt68, "path", "--scenarios", "--expect", "eng-7668")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.strip(), os.path.join(
+            self.sbx.prlaunch_ok, "myrepo--me-eng-7668-facts.scenarios.md"))
+        rc, out, err = self.gate(self.wt68, "record", "scenarios", self.scen, "--expect", "ENG-7668")
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.gate(self.wt_none, "path", "--scenarios", "--expect", "branch:me/chore-x")
+        self.assertEqual(rc, 0, err)
+
+    def test_ticket_token_must_start_a_word(self):
+        for br, expect in (("me/xeng-7-tidy", "branch:me/xeng-7-tidy"),
+                           ("me/fix-eng-7-tidy", "ENG-7")):
+            subprocess.run(["git", "-C", self.wt_none, "checkout", "-q", "-b", br],
+                           check=True, env=self.sbx.env(), capture_output=True)
+            rc, out, err = self.gate(self.wt_none, "path", "--scenarios", "--expect", expect)
+            self.assertEqual(rc, 0, err)
+
+    def test_sibling_missing_or_malformed_expect_is_refused_and_writes_nothing(self):
+        self.assertEqual(self.gate(self.wt68, "record", "scenarios", self.scen,
+                                   "--expect", "ENG-7668")[0], 0)
+        before = self.okdir()
+        cases = (
+            (self.wt68, "ENG-7689", "this checkout is ENG-7668, not ENG-7689"),
+            (self.wt89, "ENG-768", "this checkout is ENG-7689, not ENG-768"),
+            (self.wt68, None, "--expect is required"),
+            (self.wt68, "", "--expect is required"),
+            (self.wt68, "7668", "is not ENG-NNNN"),
+            (self.wt_none, "ENG-1", "this checkout is branch:me/chore-x, not ENG-1"),
+            (self.wt68, "branch:me/eng-7668-facts", "this checkout is ENG-7668"),
+        )
+        for wt, expect, msg in cases:
+            tail = [] if expect is None else ["--expect", expect]
+            for call in (["path", "--scenarios"], ["record", "scenarios", self.scen]):
+                rc, out, err = self.gate(wt, *call, *tail)
+                self.assertEqual(rc, 1, (call, expect, out))
+                self.assertEqual(out, "", (call, expect))
+                self.assertIn(msg, err)
+                self.assertIn("expected=", err)
+        self.assertEqual(self.okdir(), before)
 
 
 class PublishCrCliSubcommandTest(unittest.TestCase):

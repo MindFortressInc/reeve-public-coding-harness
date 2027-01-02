@@ -532,6 +532,39 @@ o=$(CR_SEAT_WAIT_MAX=0 "$WRAP" --base main 2>&1); rc=$?
 check "review output kept" "handled in api/limits.py" "$o"
 check "no seat put on cooldown" "0" "$(ls "$SCRATCH/seats"/*/.limited_until 2>/dev/null | wc -l | tr -d ' ')"
 
+echo "T24b: an --agent rate-limit EVENT earns 75; an object that only quotes the phrase does not"
+cat > "$SCRATCH/bin/coderabbit" <<'STUB24B'
+#!/usr/bin/env bash
+printf '%s\n' "$EVENT"
+exit 1
+STUB24B
+chmod +x "$SCRATCH/bin/coderabbit"
+# <want> <event>: genuine refusals, then malformed events and quoted phrases.
+while read -r want event; do
+  for path in seat fallback; do
+    if [[ $path == seat ]]; then seats="$CR_SEATS_DIR"; else seats="$SCRATCH/empty"; fi
+    rm -f "$SCRATCH/seats"/*/.uses "$SCRATCH/seats"/*/.limited_until
+    EVENT="$event" CR_SEATS_DIR="$seats" CR_SEAT_WAIT_MAX=0 "$WRAP" --agent >/dev/null 2>&1; rc=$?
+    [[ $rc -eq $want ]] && { echo "  PASS: $path -> exit $want: $event"; pass=$((pass+1)); } || { echo "  FAIL: $path -> exit $rc (want $want): $event"; fail=$((fail+1)); }
+    [[ $path == seat && $want == 75 ]] && check "every seat tried, then rested" "3" "$(ls "$SCRATCH/seats"/*/.limited_until 2>/dev/null | wc -l | tr -d ' ')"
+  done
+done <<'EVENTS'
+75 {"type":"error","errorType":"rate_limit","message":"Rate limit exceeded","recoverable":true,"details":{},"metadata":{"waitTime":"9 minutes"}}
+75 {"type":"error","message":"Rate limit exceeded. Try again in 15 minutes"}
+75 {"message":"Rate limit exceeded","details":{},"type":"error"}
+1 {"type":"error","message":"Rate limit exceeded"
+1 {"type":"finding","message":"Rate limit: never retried","meta":{"type":"error"}}
+1 {"type":"finding","meta":{"type":"error","message":"Rate limit exceeded"}}
+1 {"type":"error","message":"Review failed: bad diff","details":{"message":"Rate limit exceeded"}}
+1 {"type":"error","message":"Review failed: could not check the rate limit"}
+1 {"type":"error","message":"Rate limit check returns too early"}
+1 {"type":"error","message":"Review failed:\nRate limit exceeded"}
+1 {"type":"status","phase":"analyzing","status":"reviewing","message":"Rate limited, retrying in 5s"}
+EVENTS
+EVENT='{"type":"error","message":"Rate limit exceeded"}' \
+  CR_SEATS_DIR="$SCRATCH/empty" "$WRAP" --base main >/dev/null 2>&1; rc=$?
+check "JSON-looking plain stdout keeps the CLI's exit 1" "[1]" "[$rc]"
+
 echo "T25: the monthly spend cap exits 75 at once, without rotating seats"
 # Real shape: every seat fails "Failed to start review" with exit 1, and only an
 # OAuth identity's `coderabbit usage` can see billing -- API-key seats print
@@ -705,6 +738,45 @@ unset USAGE_PIDFILE
 if [[ -n "$(ls -d "$SCRATCH/seats"/*/.lock 2>/dev/null)" ]]; then
   echo "  FAIL: left a seat lock held"; fail=$((fail+1)); rm -rf "$SCRATCH/seats"/*/.lock
 else echo "  PASS: released the seat lock"; pass=$((pass+1)); fi
+
+echo
+echo "T33: a REUSED checkpoint is never a review -- retried with --fresh, else exit 1"
+cat > "$SCRATCH/bin/coderabbit" <<'STUB34'
+#!/usr/bin/env bash
+echo "$*" >> "$CALLS"
+if [[ "${1:-}" = usage ]]; then printf 'Your spend    : $50.00\nReview cap    : $50.00 per billing month\n'; exit 0; fi
+if [[ " $* " == *" --fresh "* && "${STUCK:-0}" = 0 ]]; then
+  echo '{"type":"finding","comment":"quotes \"reused\":true"}'
+  echo "  No fresh detailed file review was performed, quoted in a finding"
+  echo "FRESH review"; exit 0
+fi
+[ "${STUCK:-0}" = 1 ] && printf 'Rate limit: 4 of 10 reviews used this hour\nReview failed: Failed to start review. Please try again.\n' >&2  # never a skip
+if [[ " $* " == *" --agent "* ]]; then
+  echo '{"type":"complete","status":"review_completed","findings":0,"outcome":"completed","message":"No fresh detailed file review was performed in this run. To review the selected changes again, rerun your command with --fresh.","reused":true}'
+else
+  echo "Review complete"
+  echo "No fresh detailed file review was performed in this run. To review the selected changes again, rerun your command with --fresh."
+fi
+STUB34
+chmod +x "$SCRATCH/bin/coderabbit"
+for path in seat fallback; do
+  if [[ $path == seat ]]; then seats="$CR_SEATS_DIR"; else seats="$SCRATCH/empty"; fi
+  for mode in "--agent --base main" "--base main"; do
+    reset25
+    # shellcheck disable=SC2086  # $mode is the CLI argument list, one word each
+    o=$(CR_SEATS_DIR="$seats" "$WRAP" $mode 2>/dev/null); rc=$?
+    [[ $rc -eq 0 ]] && { echo "  PASS: $path '$mode' -> exit 0"; pass=$((pass+1)); } || { echo "  FAIL: $path '$mode' -> exit $rc (want 0)"; fail=$((fail+1)); }
+    check "$path '$mode': returns the fresh review" "FRESH review" "$o"
+    [[ "$(cat "$CALLS")" == "review $mode"$'\n'"review --fresh $mode" ]] && { echo "  PASS: $path '$mode': one retry, same arguments"; pass=$((pass+1)); } \
+      || { echo "  FAIL: $path '$mode': CLI calls were: $(cat "$CALLS")"; fail=$((fail+1)); }
+    # shellcheck disable=SC2086
+    STUCK=1 CR_SEATS_DIR="$seats" "$WRAP" $mode >/dev/null 2>&1; rc=$?
+    [[ $rc -eq 1 ]] && { echo "  PASS: $path '$mode' still reused -> exit 1"; pass=$((pass+1)); } || { echo "  FAIL: $path '$mode' still reused -> exit $rc (want 1)"; fail=$((fail+1)); }
+    # Only the fresh review above is a use; the fallback path has no seat to record one on.
+    want=1; [[ $path == seat ]] || want=0
+    check "$path '$mode' still reused -> no use recorded" "$want" "$(cat "$SCRATCH/seats"/*/.uses 2>/dev/null | wc -l | tr -d ' ')"
+  done
+done
 
 echo; echo "RESULT: $pass passed, $fail failed"
 [[ $fail -eq 0 ]]
