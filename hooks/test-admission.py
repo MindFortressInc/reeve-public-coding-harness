@@ -197,7 +197,7 @@ REDIR_OP = re.compile(r"&>>|&>|>>|>\||>&|<<<|<<-|<<|<&|<>|>|<")
 MAX_NESTING = 64  # deeper `(` levels share their parent's scope: keeps segments() linear
 # Commands whose heredoc is data, not shell: messages (git, gh) and other languages' code.
 # Not `cat`: what it prints is too often run (`| bash`, `> run.sh && bash run.sh`, `eval "$(cat ...)"`).
-DATA_READERS = {"git", "gh", "jq", "node", "deno", "ruby", "perl", "psql", "mysql", "sqlite3", "osascript"}
+DATA_READERS = {"git", "gh", "jq", "node", "deno", "ruby", "perl", "psql", "mysql", "sqlite3", "osascript", "read"}
 
 
 class Seg(list):
@@ -554,6 +554,7 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
     whether it runs only conditionally (after `&&` / `||`). With lines, also
     its 1-based line number."""
     ids, opened, bufs, chains, deep = 0, [], [[]], [Chain()], 0  # per open group: commands, current list
+    values = set()  # open groups that are a variable's `NAME=$( )`
     stages = [(object(), 0)]  # per open group: the lane of the pipeline member being read, by position
 
     def heredocs(seg, piped_out):
@@ -564,7 +565,8 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
         nonlocal ids
         head = command_word(seg)[0]
         head = os.path.basename(seg[head]) if head < len(seg) else ""
-        reader = head in DATA_READERS or head.startswith("python") or (_in_word and head == "cat")
+        reader = head in DATA_READERS or head.startswith("python") or (
+            head == "cat" and (_in_word or opened and opened[-1] in values))
         data = reader and not piped_out  # in a word's `$( )`, a `cat` heredoc is that word's text
         for r in seg.redirs:
             if getattr(r, "body", None) is None:
@@ -612,7 +614,8 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
                                                   and all(t[:1] in "-+" for t in seg[h + 1:]))):
             return  # eval's words / the `-c` operand: inline_command rescans that text
         head = os.path.basename(seg[h]) if h < len(seg) else ""
-        as_arg = head in DATA_READERS or head.startswith("python")  # a message/data argument, not code
+        # a message/data argument or a variable's value, not code
+        as_arg = head in DATA_READERS or head.startswith("python") or ASSIGN.match(tok)
         for body in tok.subs:
             ids += 1
             base = tuple(opened) + (ids,)
@@ -681,6 +684,7 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
             kids = list(heredocs(seg, pipe))
             bufs[-1].extend(kids)
             chains[-1].extend(kids)
+        value = tok == "(" and len(seg) > 0 and ASSIGN.match(seg[-1]) and seg[-1].endswith("$")
         seg, piped = Seg(), pipe
         cond = tok in ("&&", "||") or (pipe and cond)
         chain, (job, pos) = chains[-1], stages[-1]
@@ -704,6 +708,7 @@ def segments(command, depth=False, lines=False, _nest=0, _tokens=None, _in_word=
         elif tok == "(":
             ids += 1
             opened.append(ids)
+            values.update([ids] if value else [])
             bufs.append([])
             chains.append(Chain())
             stages.append((object(), 0))

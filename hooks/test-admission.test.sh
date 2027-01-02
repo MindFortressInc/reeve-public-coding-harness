@@ -204,6 +204,13 @@ vc "script written in two parts denied" "$(jc "$FE" "cat > r.sh $DOC${NL}$MORE${
 vc "script written in an if/else denied" "$(jc "$FE" "if true; then cat > r.sh $DOC${NL}else $MORE${NL}fi; bash r.sh")" DENY "$VP"
 vc "script in a variable run after a cd denied" "$(jc "$FE" "F=\$(mktemp); cat > \"\$F\" $DOC${NL}cd src && bash \"\$F\"")" DENY "$VP"
 vc "heredoc piped to a shell denied" "$(jc "$FE" $'cat <<\'EOF\' | bash\nnpx vitest run\nEOF')"     DENY "$VP"
+# a PR text kept in a variable is text too; what a variable's `$( )` runs is a run
+PR="gh pr create --body \"\$BODY\""
+vc "PR text in a variable allowed" "$(jc "$FE" "BODY=\"\$(cat $DOC${NL})\"${NL}$PR")"                ALLOW
+vc "PR text in an unquoted variable allowed" "$(jc "$FE" "BODY=\$(cat $DOC${NL})${NL}$PR")"          ALLOW
+vc "PR text through read allowed" "$(jc "$FE" "read -r -d '' BODY $DOC${NL}$PR")"                   ALLOW
+vc "a run kept in a variable denied" "$(jc "$FE" 'OUT="$(npm test)"; echo "$OUT"')"                 DENY "$VP"
+vc "a shell's heredoc in a variable denied" "$(jc "$FE" "OUT=\$(bash $DOC${NL})")"                  DENY "$VP"
 python3 - "$HOOK" <<'PY' && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL: deep nesting hangs the hook"; }
 import json, subprocess, sys
 command = "pytest -n 8"
