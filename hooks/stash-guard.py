@@ -206,6 +206,7 @@ LOCAL = "\0l"                             # env key prefix: that var is set but 
 EXPORT = "\0x"                            # env key prefix: that var is exported but not set
 ALLEXPORT = "\0A"                        # env key: `set -a` is on, so assignments export
 PHYSICAL = "\0P"                         # env key: `set -P` is on, so cd resolves physically
+HOOKS_ONLY = "\0H"                       # env key: judge only hook bypass (body_unresolved)
 MAX_DEPTH = 3                             # nested shell/eval bodies scanned
 MAX_NEST = 50                             # nested $(...) / backquotes parsed (no agent nests
                                           # near this; past it the parse would recurse unbounded)
@@ -1152,9 +1153,10 @@ def strip_prefix(toks, env):
     return toks, scoped, chdirs, lookup
 
 
-def with_scoped(env, scoped):
+def with_scoped(env, scoped, strict=True):
     """`env` as the command sees it once its VAR=val prefixes and env(1)
-    unsets apply. Raises Unresolved when a GIT_* target var cannot expand."""
+    unsets apply. When a GIT_* target var cannot expand, raises Unresolved, or
+    without `strict` leaves it UNCERTAIN like any other."""
     out = dict(env)
     for k, v in scoped.items():
         if v is None:
@@ -1163,18 +1165,18 @@ def with_scoped(env, scoped):
         try:
             out[k] = expand(v, env)
         except Unresolved:
-            if k in GIT_TARGET:
+            if strict and k in GIT_TARGET:
                 raise
             out[k] = UNCERTAIN
     return out
 
 
-def exported_env(env, scoped):
+def exported_env(env, scoped, strict=True):
     """The environment a child process (git, a child shell) inherits: what
     with_scoped() gives, minus the vars that were set but never exported.
     A command-scoped VAR=val always reaches the child; a var whose export may
     not have run is UNCERTAIN."""
-    out = {k: v for k, v in with_scoped(env, scoped).items()
+    out = {k: v for k, v in with_scoped(env, scoped, strict).items()
            if not k.startswith((FUNC, EXPORT)) and k not in (ALLEXPORT, PHYSICAL)}
     for k in [k for k in out if k.startswith(LOCAL)]:
         name, flag = k[len(LOCAL):], out.pop(k)
@@ -1736,7 +1738,8 @@ def scan(cmd, cwd, env, depth, rets=None):
             try:                          # a child shell gets the exports
                 body_env = exported_env(env, scoped)
             except Unresolved as e:
-                reason = body_unresolved(scripts, e)
+                reason = body_unresolved(scripts, e, scripts, run_cwd,
+                                         exported_env(env, scoped, strict=False), depth)
                 if reason:
                     return reason, cwd, env
                 continue
@@ -1913,10 +1916,13 @@ def nested_bar(texts, depth, env):
     return None
 
 
-def body_unresolved(texts, e):
-    """The deny reason when a body that may stash gets an unresolvable env."""
+def body_unresolved(texts, e, scripts, cwd, env, depth):
+    """The deny reason when a body that may stash gets an unresolvable env, or
+    when one of its `scripts` skips the repo's hooks: that is denied in any
+    repo, so it is judged without knowing which."""
     if not any(may_stash(t) for t in texts):
-        return None
+        return next(filter(None, (judge(s, cwd, {**env, HOOKS_ONLY: "1"}, depth + 1)
+                                  for s in scripts)), None)
     return ("[stash-guard] Blocked a shell body that may run `git stash`: "
             f"could not resolve which repo it targets ({e}), and an "
             "unresolvable mutating stash is denied by default. " + ALTERNATIVES)
@@ -1945,7 +1951,8 @@ def run_here(scripts, texts, cwd, env, scoped, depth, rets=None):
     try:
         body_env = with_scoped(env, scoped)
     except Unresolved as e:
-        reason = body_unresolved(texts, e)
+        reason = body_unresolved(texts, e, scripts, cwd,
+                                 with_scoped(env, scoped, strict=False), depth)
         return (reason, cwd, env) if reason else (None, *invalidated(env))
     for k in scoped:
         body_env.pop(LOCAL + k, None)
@@ -2080,10 +2087,7 @@ def hook_why(ws, env, scoped):
     sub = ws[i][0]
     if why:
         return sub, why
-    try:
-        proc = exported_env(env, scoped)
-    except Unresolved:
-        proc = {}
+    proc = exported_env(env, scoped, strict=False)
     # git reads GIT_CONFIG_KEY_<n> only for n < GIT_CONFIG_COUNT, and none
     # without it; a count it cannot read counts every key (fail closed).
     count = proc.get("GIT_CONFIG_COUNT")
@@ -2226,13 +2230,16 @@ def judge_git(args, cwd, env, scoped=None, depth=0, opaque_cmd=False,
                 try:
                     body_env = exported_env(env, scoped)
                 except Unresolved as e:
-                    reason = body_unresolved(execs, e)
+                    reason = body_unresolved(execs, e, execs, cwd,
+                                             exported_env(env, scoped, strict=False), depth)
                 else:
                     run_cwd = exec_cwd(fields, cwd, env)
                     reason = next(filter(None, (judge(b, run_cwd, dict(body_env), depth + 1)
                                                 for b in execs)), None)
         if reason:
             return reason
+    if HOOKS_ONLY in env:
+        return None
     target, git_dir, work_tree, configs, i = cwd, None, None, [], 0
     pending_unresolved = config_unresolved = exec_opt = None
     while i < len(args) and args[i].startswith("-"):

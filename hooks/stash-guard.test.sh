@@ -846,6 +846,13 @@ check "rebase --ex abbreviation"            "git rebase --ex 'git commit --amend
 check "rebase -x body from a set variable"  "X='git commit --amend --no-edit -n'; git rebase -x \"\$X\" main" "$SOLO" DENY "\`-n\`"
 check "rebase -s value is not a cluster's x" "git rebase -s ort -Xours main"   "$SOLO" ALLOW
 check "huge GIT_CONFIG_COUNT counts every key" "GIT_CONFIG_COUNT=$(printf '0%.0s' {1..5000})1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x" "$SOLO" DENY "core.hooksPath"
+check "unresolved GIT_DIR, rebase -x unhooked commit" "GIT_DIR=\$(echo .git) git rebase -x 'git commit --amend --no-edit --no-verify' main" "$SOLO" DENY "skips the repo's hooks"
+check "unresolved GIT_DIR, bash -c unhooked commit" "GIT_DIR=\$(echo .git) bash -c 'git commit --no-verify -m x'" "$SOLO" DENY "skips the repo's hooks"
+check "unresolved GIT_DIR, eval unhooked commit" "GIT_DIR=\$(echo .git) eval 'git commit --no-verify -m x'" "$SOLO" DENY "skips the repo's hooks"
+check "unresolved GIT_DIR, bash -c hooked commit" "GIT_DIR=\$(echo .git) bash -c 'git status && git commit -m x'" "$SOLO" ALLOW
+check "unresolved GIT_DIR, bash -c other git command" "GIT_DIR=\$(echo .git) bash -c 'git co main'" "$SOLO" ALLOW
+check "unresolved GIT_DIR, GIT_CONFIG_KEY_0 hooksPath" "GIT_DIR=\$(echo .git) GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x" "$SOLO" DENY "core.hooksPath"
+check "unresolved GIT_DIR, hooked commit"   "GIT_DIR=\$(echo .git) git commit -m x" "$SOLO" ALLOW
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
