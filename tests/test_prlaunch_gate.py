@@ -365,11 +365,13 @@ class PublishReviewGateStatusTest(unittest.TestCase):
         self.assertEqual(calls[0]["fields"]["context"], "review-gate/cr-cli")
 
     def test_status_goes_to_the_branch_upstream_not_a_fork_origin(self):
-        # Fork clone: origin is the fork, the branch tracks the PR's repo.
+        # Fork clone: origin is the fork, the branch tracks the PR's repo. A tag
+        # named like the branch must not hide the tracking remote.
         add_remote(self.repo, self.sbx.env(), "https://github.com/a-fork/example-repo.git")
         git = ["git", "-C", self.repo]
         for args in (["remote", "add", "upstream", "https://github.com/example-org/example-repo.git"],
-                     ["config", "branch.%s.remote" % self.branch, "upstream"]):
+                     ["config", "branch.%s.remote" % self.branch, "upstream"],
+                     ["tag", self.branch]):
             subprocess.run(git + args, check=True, env=self.sbx.env(), capture_output=True)
         capture, extra_env = self._install_gh_stub()
         rc, out, err = self.gate("record", "cr_cli", extra_env=extra_env)
@@ -813,6 +815,14 @@ class ScenariosExpectIdentityTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         rc, out, err = self.gate(self.wt_none, "path", "--scenarios", "--expect", "branch:me/chore-x")
         self.assertEqual(rc, 0, err)
+
+    def test_ticket_token_must_start_a_word(self):
+        for br, expect in (("me/xeng-7-tidy", "branch:me/xeng-7-tidy"),
+                           ("me/fix-eng-7-tidy", "ENG-7")):
+            subprocess.run(["git", "-C", self.wt_none, "checkout", "-q", "-b", br],
+                           check=True, env=self.sbx.env(), capture_output=True)
+            rc, out, err = self.gate(self.wt_none, "path", "--scenarios", "--expect", expect)
+            self.assertEqual(rc, 0, err)
 
     def test_sibling_missing_or_malformed_expect_is_refused_and_writes_nothing(self):
         self.assertEqual(self.gate(self.wt68, "record", "scenarios", self.scen,
