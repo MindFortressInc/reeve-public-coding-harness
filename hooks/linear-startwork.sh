@@ -14,13 +14,15 @@
 # (exit 0): the hook never blocks or breaks the session.
 #
 # Config via environment (the hook no-ops unless these are set, so it is safe
-# to vendor unconfigured):
+# to vendor unconfigured; it says so on stderr when it skips a branch create):
 #   LINEAR_API_KEY              your Linear personal API key, OR
 #   LINEAR_KEY_FILE            path to a JSON file holding .env.LINEAR_API_KEY
 #   LINEAR_DEV_TEAM_ID         UUID of the team whose issues these branches map to
+#   LINEAR_API_URL             tracker GraphQL endpoint (default: Linear's)
 #   LINEAR_INPROGRESS_STATE_ID UUID of the workflow state to move the ticket into
 #   LINEAR_ASSIGNEE_ID         your Linear user UUID (assigned only when unassigned)
 #   LINEAR_BRANCH_PREFIX       ticket token prefix in branch names (default: dev)
+# (key, team and endpoint are read by hooks/lib/linear-query.sh, the shared transport)
 # (Find the UUIDs with get_team / list_issue_statuses / get_user in the Linear MCP,
 #  or the GraphQL API.) Pairs with branch-name-gate.sh (PreToolUse), which enforces
 # the canonical branch name at create so the PR links and this hook can fire.
@@ -31,15 +33,24 @@
 #   ] } ] }
 
 set +e
-TEAM="${LINEAR_DEV_TEAM_ID:-}"
 INPROGRESS="${LINEAR_INPROGRESS_STATE_ID:-}"
 ASSIGNEE="${LINEAR_ASSIGNEE_ID:-}"
 PREFIX="${LINEAR_BRANCH_PREFIX:-dev}"
-API="https://api.linear.app/graphql"
+# Shared Linear transport, sourced from this script's REAL location: the test
+# harness symlinks single hooks into a throwaway HOME, so a path built from $0
+# would miss hooks/lib.
+_lq_self="${BASH_SOURCE[0]}"
+while [ -L "$_lq_self" ]; do
+  _lq_link=$(readlink "$_lq_self")
+  case "$_lq_link" in /*) _lq_self=$_lq_link ;; *) _lq_self="$(dirname "$_lq_self")/$_lq_link" ;; esac
+done
+_lq_lib="$(CDPATH='' cd -- "$(dirname "$_lq_self")" && pwd)/lib/linear-query.sh"
+# shellcheck source=hooks/lib/linear-query.sh
+[ -r "$_lq_lib" ] && . "$_lq_lib"
 
 command -v jq   >/dev/null 2>&1 || exit 0
 command -v curl >/dev/null 2>&1 || exit 0
-[ -z "$TEAM" ] && exit 0          # unconfigured -> no-op
+declare -F linear_issue_query >/dev/null 2>&1 || exit 0
 
 input=$(cat)
 cmd=$(jq -r '.tool_input.command // ""' <<<"$input")
@@ -90,6 +101,10 @@ fi
 
 num=$(grep -oiE "${PREFIX}-[0-9]+" <<<"$newbranch" | head -1 | grep -oE '[0-9]+')
 [ -z "$num" ] && exit 0
+if [ -z "${LINEAR_DEV_TEAM_ID:-}" ]; then   # unconfigured -> no-op
+  echo "linear-startwork: LINEAR_DEV_TEAM_ID unset — left the ticket for '$newbranch' untouched" >&2
+  exit 0
+fi
 
 # Resolve repo dir (explicit cd / git -C wins, else hook cwd) and confirm the
 # branch actually exists now (the create succeeded).
@@ -98,20 +113,13 @@ explicit=$(grep -oE '(cd|git -C) [^ ;&|]+' <<<"$cmd" | head -1 | awk '{print $NF
 [ -n "$explicit" ] && [ -d "${explicit/#\~/$HOME}" ] && dir="${explicit/#\~/$HOME}"
 git -C "$dir" rev-parse --verify --quiet "refs/heads/$newbranch" >/dev/null 2>&1 || exit 0
 
-# Resolve the API key: env var first, else a configured JSON file.
-key="${LINEAR_API_KEY:-}"
-if [ -z "$key" ] && [ -n "${LINEAR_KEY_FILE:-}" ]; then
-  key=$(jq -r '.env.LINEAR_API_KEY // ""' "$LINEAR_KEY_FILE" 2>/dev/null)
-fi
+key=$(linear_key)
 [ -z "$key" ] && exit 0
 
 emit() { jq -n --arg m "$1" '{systemMessage:$m}'; }
 
 # --- read current ticket state + assignee ---
-rq="query { issues(filter: { number: { eq: ${num} }, team: { id: { eq: \"${TEAM}\" } } }) { nodes { id identifier state { type } assignee { id name } } } }"
-rresp=$(curl -s --max-time 8 -X POST "$API" \
-  --config <(printf 'header = "Authorization: %s"\n' "$key") -H "Content-Type: application/json" \
-  -d "$(jq -n --arg q "$rq" '{query:$q}')")
+rresp=$(linear_issue_query "$key" "$num" "id identifier state { type } assignee { id name }")
 
 node=$(jq -c '.data.issues.nodes[0] // empty' <<<"$rresp" 2>/dev/null)
 if [ -z "$node" ]; then
@@ -145,9 +153,7 @@ fields=$(jq -n --argjson flip "$flip" --arg sid "$INPROGRESS" \
 ok=1
 if [ "$fields" != "{}" ]; then
   mq='mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }'
-  mresp=$(curl -s --max-time 8 -X POST "$API" \
-    --config <(printf 'header = "Authorization: %s"\n' "$key") -H "Content-Type: application/json" \
-    -d "$(jq -n --arg q "$mq" --arg id "$iid" --argjson input "$fields" '{query:$q,variables:{id:$id,input:$input}}')")
+  mresp=$(linear_query "$key" "$mq" "$(jq -n --arg id "$iid" --argjson input "$fields" '{id:$id,input:$input}')")
   [ "$(jq -r '.data.issueUpdate.success // false' <<<"$mresp" 2>/dev/null)" = "true" ] || ok=0
 fi
 

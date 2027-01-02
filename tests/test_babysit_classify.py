@@ -540,10 +540,14 @@ class RateBounceTests(SweepCase):
                  issues=[cr_issue(REVIEW_LIMIT_BODY, ago(300)),
                          cr_issue(NO_ACTIONABLE_BODY, ago(100)),
                          cr_issue(TRIGGERED_BODY, ago(50))])
+        f.add_pr("acme-api", 4367, commit_date=ago(600),
+                 reviews=[cr_review(REVIEW_LIMIT_BODY, ago(300), rid=1),
+                          cr_review(NO_ACTIONABLE_BODY, ago(100), rid=2)])
         f.finalize()
-        pr = self.pr(run_sweep(self.fx, self.state), 4365)
-        self.assertEqual(pr["state"], "CLEAN")
-        self.assertEqual(pr["tier"], "strict")
+        out = run_sweep(self.fx, self.state)
+        for num in (4365, 4367):
+            pr = self.pr(out, num)
+            self.assertEqual((pr["state"], pr["tier"]), ("CLEAN", "strict"), num)
 
 
 def _badge(sev):
