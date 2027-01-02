@@ -51,6 +51,30 @@ Every worker allowed to modify Git state or a worktree gets this one, verbatim, 
   the only guard.
 ```
 
+Every worker that gets the stash line also gets this one, verbatim. Repo and file isolation do not cover it: parallel workers share one session scratchpad, even across repos.
+
+```text
+- Scope every scratch file to this unit: PR bodies, eval harnesses, fixtures,
+  baseline copies, review output and the base worktree all go under
+  <scratchpad>/<unit>/ (mkdir -p it first; unit = <repo>-<ticket id>-<h>, e.g.
+  <repo>-DEV-NNNN-<h>, or <repo>-<pr>; with neither yet, <repo>-<branch>-<h>
+  (each / as -, h = first 8 hex of the full branch name's sha1, so feature/a
+  and feature-a stay apart, and so do two branches shipping one ticket), kept
+  after the PR opens; the repo prefix keeps a paired-PR ticket's two halves
+  apart), never a bare <scratchpad>/<file> or /tmp/<file>. Parallel siblings
+  share one scratchpad, across repos too: an unscoped `pr_body.md` was
+  overwritten mid-run by another ticket's body and nearly opened a PR with the
+  wrong `Closes DEV-NNNN`.
+```
+
+Every worker that writes code also gets this one, verbatim:
+
+```text
+- Before writing code, read ~/.claude/playbooks/lean.md and follow it: the
+  same feature in the least code, replace a faulty fix instead of adding
+  to it, one test per behaviour.
+```
+
 Include the discovery obligation **written out**, never as a pointer to a rule the worker has not read — a fresh subagent sees only this prompt, and a Codex delegate reads `AGENTS.md`, never `CLAUDE.md`, so "follow rule #6" arrives as a dead reference. The operative text to paste: *when you are about to spend real work establishing something that may already exist or have already been measured — proposing a new mechanism, concluding "X doesn't exist", or measuring/benchmarking a system that is already running — first run all three of: (1) search the tracker for the* concern *(product, SKU or epic names — not the ticket id); the tracker records what is already built, not just what is planned. (2) grep the ecosystem for the concern. (3)* `memory_search` *the FULL memory: an injected memory block is usually a truncated top-ranked slice, and a* `[+N more]` *marker means the rest was cut. Build or derive from scratch only after all three come back empty — and when you do build a cross-cutting step (parsing a file, sniffing a type, OCR, fetching a URL, storing an upload, auth, notify, job tracking), search for the step itself across the ecosystem rather than for your feature, at any size, even a few lines. Extend a shared one in place if it exists. If none exists, build it in the shared layer with your feature as its first caller. Never a feature-private copy. If no memory store is configured, say in your reply that memory search was unavailable and continue with (1) and (2); a missing store is not a reason to stop.* A question one file read settles does not trigger this. If a retrieval tool ranks hits, inspect several and verify each cited `file:line` against the source; the top-ranked hit is not ground truth.
 
 ### 4. RETURN CONTRACT
@@ -101,6 +125,20 @@ CONSTRAINTS:
   your scratchpad. `git stash list`/`show` are fine. hooks/stash-guard.py
   denies the rest in Claude Code; Codex runs no hooks, so there this line is
   the only guard.
+- Scope every scratch file to this unit: PR bodies, eval harnesses, fixtures,
+  baseline copies, review output and the base worktree all go under
+  <scratchpad>/<unit>/ (mkdir -p it first; unit = <repo>-<ticket id>-<h>, e.g.
+  <repo>-DEV-NNNN-<h>, or <repo>-<pr>; with neither yet, <repo>-<branch>-<h>
+  (each / as -, h = first 8 hex of the full branch name's sha1, so feature/a
+  and feature-a stay apart, and so do two branches shipping one ticket), kept
+  after the PR opens; the repo prefix keeps a paired-PR ticket's two halves
+  apart), never a bare <scratchpad>/<file> or /tmp/<file>. Parallel siblings
+  share one scratchpad, across repos too: an unscoped `pr_body.md` was
+  overwritten mid-run by another ticket's body and nearly opened a PR with the
+  wrong `Closes DEV-NNNN`.
+- Before writing code, read ~/.claude/playbooks/lean.md and follow it: the
+  same feature in the least code, replace a faulty fix instead of adding
+  to it, one test per behaviour.
 
 RETURN CONTRACT: reply with exactly this JSON, no prose around it:
 {

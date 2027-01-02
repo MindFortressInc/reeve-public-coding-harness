@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.you.claude-tmp-reaper</string>
+    <!-- Hourly: remove temp dirs this repo's tests leaked into $TMPDIR (allowlisted
+         prefixes only, >= 6h old, never one a live process holds; see the guards
+         at the top of hooks/tmp-reaper.py), plus stale Chrome code_sign_clone
+         copies beside it. As shipped this is a DRY RUN: read the summary lines in
+         the log, then add the apply flag after the script path to let it delete. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>-c</string>
+        <string>mkdir -p "$HOME/.claude/logs" &amp;&amp; exec /usr/bin/python3 "$HOME/.claude/hooks/tmp-reaper.py" &gt;&gt; "$HOME/.claude/logs/claude-tmp-reaper.log" 2&gt;&amp;1</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>3600</integer>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>Nice</key>
+    <integer>10</integer>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+</dict>
+</plist>

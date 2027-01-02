@@ -129,7 +129,7 @@ When re-review reveals **residual non-blocking items** that the LT can fix faste
  2. **Investigate before fixing** — for each finding, ask: does a fix already exist elsewhere? Is someone else working on this? Is the finding still valid after rebase?
  3. **Assess viability** — for each residual item, classify as viable / not viable now / deferred
  4. **Get LT approval** — confirm scope before coding ("we'll fix X, Y, Z; defer W")
- 5. **Implement fixes** on the PR branch — small, targeted changes
+ 5. **Implement fixes** on the PR branch, in the order `~/.claude/playbooks/lean.md` gives
  6. **Validate each fix**:
     * **Backend:** Always via Docker. `docker compose run --rm --no-deps app bash -c "..."` for linting, tests, import checks.
     * **Frontend:** `npx tsc --noEmit`, dev server compilation, production build if applicable.
