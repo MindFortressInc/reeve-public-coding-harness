@@ -12,14 +12,15 @@ tells every agent to run, and `prlaunch-gate.sh record invariants` calls
       generic set when the repo has none: the `## Generic Review Invariants`
       section of the commonly-missed lens file (COMMONLY_MISSED_SOURCE when it
       is a local file, else commonly-missed.py's cache), else a built-in three.
-      PATH defaults to ~/.claude/prlaunch-ok/<repo>--<branch-slug>.invariants.md,
-      outside the work tree so it is never committed.
+      PATH defaults to `prlaunch-gate.sh path --invariants`, outside the work
+      tree so it is never committed.
 
   check [--repo-dir D] [PATH]
       1. Run the repo's ratchet/allowlist tests and (re)write the `### Ratchets`
          section of PATH with the result.
       2. Validate that every invariant is answered with `path:line` evidence
-         (repo-relative, the file exists at HEAD, the line is in range) or
+         (repo-relative, the file exists at HEAD, the line is in range; a name
+         with no extension that is not a file at HEAD is read as prose) or
          `N/A because <reason>`.
       Exit 1 on an unanswered invariant, bad evidence, or a failing ratchet.
 
@@ -34,10 +35,11 @@ PYTEST_ADDOPTS / PY_COLORS / FORCE_COLOR dropped (some suites refuse to start
 while a DB URL points at a production host) under a hard timeout
 (RATCHET_TIMEOUT, default 300s), with `-n 2` when pytest-xdist is importable.
 A real test failure ("N failed" or a FAILED line) blocks, even one reported
-before a timeout, and so does an exit 1 with no parseable output (fail
-closed). pytest missing, setup errors with no failures, nothing executed (all
-skipped), or a timeout with no failure reported is recorded as NOT RUNNABLE /
-TIMED OUT -- CI on the PR is the backstop.
+before a timeout (pytest is interrupted first, so it prints its summary), and so
+does an exit 1 with no parseable output (fail closed). pytest missing, setup
+errors with no failures, nothing executed (all skipped), or a timeout with no
+failure reported is recorded as NOT RUNNABLE / TIMED OUT -- CI on the PR is the
+backstop.
 Ratchets on the default branch but gone at HEAD are listed as REMOVED, and
 RATCHET_PYTHON / RATCHET_TIMEOUT overrides are written into the checklist.
 Output written to the checklist is redacted of URL credentials and key=value
@@ -71,7 +73,8 @@ RATCHETS = "Ratchets"
 UNRESOLVED = "default branch not resolvable -- rules deleted by this diff are not checked"
 
 # ( ) [ ] only after the first segment: Next.js routes match, "(a/b.py:1)" still reads a/b.py.
-REF_RE = re.compile(r"(?<![\w/.-])((?:\.{1,2}/)*[\w.-]+(?:/[\w.()\[\]-]+)*\.[A-Za-z0-9]+):(\d+)\b")
+REF_RE = re.compile(r"(?<![\w/.-])((?:\.{1,2}/)*[\w.-]+(?:/[\w.()\[\]-]+)*):(\d+)\b")
+EXTENSION_RE = re.compile(r"[^/]\.[A-Za-z0-9]+$")
 # Tolerates list bullets, numbering, quotes and bold: `- `, `1. `, `> `, `**N/A because**`.
 NA_RE = re.compile(r"^\s*(?:[-*>]\s*|\d+[.)]\s*)*(?:\*\*|__)?N/A because(?:\*\*|__)?\s+(.+)$",
                    re.I | re.M)
@@ -92,6 +95,10 @@ DB_KEY_RE = re.compile(r"DATABASE|_DSN$|^PG|POSTGRES|SQLALCHEMY|MYSQL|MONGO|REDI
 PYTEST_CONFIG_RE = re.compile(r"(^|/)(conftest\.py|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini)$")
 PYTEST_INPUT_RE = re.compile(r"(\.py|(^|/)(pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini))$")
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+# Set inside git hooks; they would override `git -C <repo>`.
+GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+INTERRUPT_GRACE = 30  # seconds pytest gets to print its summary after a timeout
 
 
 def die(msg, rc=1):
@@ -100,17 +107,26 @@ def die(msg, rc=1):
 
 
 def git(repo, *args):
-    proc = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    proc = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True,
+                          errors="surrogateescape")
     if proc.returncode != 0:
         die("git %s failed in %s: %s" % (" ".join(args), repo, proc.stderr.strip()))
     return proc.stdout.strip()
 
 
+def git_names(repo, cmd, *args):
+    """Filenames from a git listing. -z, because git quotes non-ASCII names otherwise."""
+    return [f for f in git(repo, cmd, "-z", *args).split("\0") if f]
+
+
 def default_path(repo):
-    top = git(repo, "rev-parse", "--show-toplevel")
-    branch = git(repo, "branch", "--show-current") or die("detached HEAD -- checkout a branch first")
-    return os.path.join(os.path.expanduser("~"), ".claude", "prlaunch-ok", "%s--%s.invariants.md"
-                        % (os.path.basename(top), branch.replace("/", "-")))
+    """prlaunch-gate.sh owns the ledger key (repo identity, not the checkout's dirname)."""
+    owner = os.path.join(os.path.dirname(os.path.realpath(__file__)), "prlaunch-gate.sh")
+    proc = subprocess.run(["bash", owner, "path", "--invariants", "--repo-dir", repo],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        die(proc.stderr.strip())
+    return proc.stdout.strip()
 
 
 def headings(text, section):
@@ -217,16 +233,22 @@ def answer_blocks(text):
     return {k: "\n".join(v) for k, v in blocks.items()}
 
 
+def head_file(top, path):
+    """`path` as committed at HEAD, or None when HEAD has no such file."""
+    proc = subprocess.run(["git", "-C", top, "cat-file", "blob", "HEAD:%s" % os.path.normpath(path)],
+                          capture_output=True, text=True, errors="replace")
+    return proc.stdout if proc.returncode == 0 else None
+
+
 def ref_problem(top, path, line):
     """Evidence must point at a file committed at HEAD -- the commit the ledger stamps."""
     norm = os.path.normpath(path)
     if os.path.isabs(norm) or norm.startswith(".."):
         return "%s:%s is outside the repo" % (path, line)
-    proc = subprocess.run(["git", "-C", top, "show", "HEAD:%s" % norm],
-                          capture_output=True, text=True, errors="replace")
-    if proc.returncode != 0:
+    text = head_file(top, path)
+    if text is None:
         return "%s:%s -- %s is not committed at HEAD" % (path, line, path)
-    n = len(proc.stdout.splitlines())
+    n = len(text.splitlines())
     if not 1 <= int(line) <= n:
         return "%s:%s -- line out of range (%s has %d lines)" % (path, line, path, n)
     return None
@@ -244,7 +266,9 @@ def validate(top, text):
         if not body:
             problems.append("%s: unanswered" % inv)
             continue
-        refs = REF_RE.findall(body)
+        # `Dockerfile:12` is evidence, `localhost:8080` is prose: only HEAD can tell.
+        refs = [(f, ln) for f, ln in REF_RE.findall(body)
+                if EXTENSION_RE.search(f) or head_file(top, f) is not None]
         bad = [p for p in (ref_problem(top, f, ln) for f, ln in refs) if p]
         problems += ["%s: bad evidence %s" % (inv, b) for b in bad]
         na = [m for m in NA_RE.findall(body) if len(m.split()) >= 3]
@@ -261,14 +285,14 @@ def is_ratchet(path):
 
 
 def ratchet_files(top):
-    return sorted(f for f in git(top, "ls-files", "--", "*.py").splitlines() if is_ratchet(f))
+    return sorted(f for f in git_names(top, "ls-files", "--", "*.py") if is_ratchet(f))
 
 
 def removed_ratchets(top, files):
     """Ratchets the default branch has that HEAD no longer does (deleted/renamed)."""
     if not base_ref(top):
         return []
-    base = git(top, "ls-tree", "-r", "--name-only", base_ref(top)).splitlines()
+    base = git_names(top, "ls-tree", "-r", "--name-only", base_ref(top))
     return sorted(f for f in base if is_ratchet(f) and f not in files)
 
 
@@ -340,10 +364,20 @@ def run_ratchets(top):
     # open would otherwise keep the gate waiting long after pytest exited.
     with tempfile.TemporaryFile(mode="w+") as log:
         proc = subprocess.Popen(cmd, cwd=top, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                start_new_session=True)
+                                start_new_session=True,
+                                # a backgrounded gate inherits SIGINT ignored
+                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         try:
             rc = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
+            # pytest names failures only in its closing summary, which an
+            # interrupt makes it print. Only pytest itself is signalled: a
+            # ratchet's own subprocess dying of it could look like a failure.
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=INTERRUPT_GRACE)
+            except subprocess.TimeoutExpired:
+                pass
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
@@ -443,13 +477,13 @@ def cmd_check(args):
     if dirty:
         die("uncommitted changes to tracked files -- commit (or drop) them first; the gate "
             "stamps HEAD, so it must check HEAD:\n%s" % dirty)
-    stray = [f for f in git(top, "ls-files", "--others", "--exclude-standard").splitlines()
+    stray = [f for f in git_names(top, "ls-files", "--others", "--exclude-standard")
              if PYTEST_INPUT_RE.search(f)]
     # Ignored files never show in the diff, so an ignored conftest / pytest config
     # is the quiet way to rewrite outcomes. (--directory collapses wholly ignored
     # trees such as .venv/: nothing in them is an ancestor of a tracked ratchet.)
-    stray += [f for f in git(top, "ls-files", "--others", "--ignored", "--exclude-standard",
-                             "--directory").splitlines()
+    stray += [f for f in git_names(top, "ls-files", "--others", "--ignored", "--exclude-standard",
+                                   "--directory")
               if PYTEST_CONFIG_RE.search(f)]
     if stray:
         die("untracked or ignored files pytest would load -- commit or delete them so the "
@@ -475,6 +509,8 @@ def main():
     for p in (t, c):
         p.add_argument("--repo-dir", default=os.getcwd())
     args = ap.parse_args()
+    for var in GIT_LOCATION_VARS:
+        os.environ.pop(var, None)
     {"template": cmd_template, "check": cmd_check}[args.cmd](args)
 
 
