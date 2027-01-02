@@ -86,7 +86,7 @@ SECRET_RES = (
     (re.compile(r"(\b[a-z][\w+.-]*://)[^\s/]*@", re.I), r"\1***@"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]+"), r"\1 ***"),
     (re.compile(r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|dsn)(\w*[\"']?\s*[=:]\s*)"
-                r"(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|\S+)"), r"\1\2***"),
+                r"(?:\"(?:\\.|[^\"\\])*\"|\"[^\"]*\"|'(?:\\.|[^'\\])*'|'[^']*'|\S+)"), r"\1\2***"),
 )
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CREDENTIAL_VALUE_RE = re.compile(r"\b[a-z][\w+.-]*://[^\s/]*:[^\s/]*@", re.I)
@@ -209,7 +209,7 @@ def expected_invariants(top):
         if cand and "://" not in cand:
             found = headings(read(os.path.expanduser(cand)) or "", GENERIC_SECTION)
             if found:
-                src = "`%s`" % cand
+                src = "`%s`" % os.path.basename(cand)
                 break
     found = found or headings(BUILTIN_GENERIC, GENERIC_SECTION)
     if base_ref(top):
@@ -408,8 +408,13 @@ def run_ratchets(top):
 
 
 def no_local_paths(top, text):
-    """The checklist goes into the PR as it is, so no login or folder name may stay in it."""
-    return text.replace(top, ".").replace(os.path.expanduser("~"), "~")
+    """The checklist goes into the PR as it is, so no login or folder name may stay in it:
+    paths in the repo become relative, any other absolute path keeps its last part."""
+    home = os.path.expanduser("~")
+    for folder, short in ((top, "."), (home, "~"), (os.path.realpath(home), "~")):
+        if folder != "/":
+            text = re.sub(re.escape(folder) + r"(?![\w.-])", short, text)
+    return re.sub(r"(?<![\w.~/-])~?/(?!/)(?:[^\s/'\"()]+/)+", "", text)
 
 
 def overrides():

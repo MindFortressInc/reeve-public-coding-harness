@@ -515,6 +515,32 @@ class InvariantsGateTest(unittest.TestCase):
             for path in (top, home, os.path.dirname(self.fakepy)):
                 self.assertNotIn(path, text)
 
+    def test_absolute_paths_keep_only_their_last_part(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks"))
+        import invariants_gate as g
+        home = os.path.expanduser("~")
+        cases = {
+            "rootdir: /w/acme/repo": "rootdir: .",
+            "/w/acme/repo/tests/test_a.py:3: error": "./tests/test_a.py:3: error",
+            "from 'lib' (/w/acme/repo-main/.venv/lib/__init__.py)": "from 'lib' (__init__.py)",
+            "rootdir: %s" % home: "rootdir: ~",
+            "no module in %s/client/main/conf.py" % home: "no module in conf.py",
+            "connect to postgresql://***@db:5432/app": "connect to postgresql://***@db:5432/app",
+            "pytest exit 4: 1/2 tests in tests/unit/test_a.py": "pytest exit 4: 1/2 tests in tests/unit/test_a.py",
+        }
+        for raw, want in cases.items():
+            self.assertEqual(g.no_local_paths("/w/acme/repo", raw), want)
+
+    def test_generic_source_is_named_without_its_folder(self):
+        commit_files(self.repo, self.sbx.env(), {"CLAUDE.md": "# no section here\n"})
+        lens = os.path.join(self.sbx.dir, "lens.md")
+        with open(lens, "w") as fh:
+            fh.write("## Generic Review Invariants\n\n### Only rule\nText.\n")
+        rc, out = self.run_gate("template", "-o", self.answers, env={"COMMONLY_MISSED_SOURCE": lens})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("`lens.md`", self.read_answers())
+        self.assertNotIn(self.sbx.dir, self.read_answers())
+
     def test_detached_grandchild_does_not_hang_the_gate(self):
         import time
         self._add_ratchets()
@@ -640,6 +666,8 @@ class InvariantsGateTest(unittest.TestCase):
             "api_key: abc123def": "abc123def",
             '{"password": "Hunter2FromConfig"}': "Hunter2FromConfig",
             r'{"password": "a\"AfterTheQuote"}': "AfterTheQuote",
+            r"password='a\'AfterTheQuote'": "AfterTheQuote",
+            'password="ends in a backslash\\"': "backslash",
             "{'x-api-key': 'sk_live_JSONKEY'}": "sk_live_JSONKEY",
             "pass\x1b[0mword=ANSIhidden": "ANSIhidden",
         }
