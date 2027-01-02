@@ -98,7 +98,9 @@ def _is_tmp_root(expr, assigned):
         parts = expr.values if isinstance(expr, ast.BoolOp) else [expr.body, expr.orelse]
         return any(_is_tmp_root(p, assigned) for p in parts)
     if isinstance(expr, (ast.Name, ast.Attribute)):
-        return any(_is_tmp_root(v, {}) for v in assigned.get(ast.unparse(expr), ()))
+        name = ast.unparse(expr)
+        rest = {k: v for k, v in assigned.items() if k != name}  # so `a = b; b = a` ends
+        return any(_is_tmp_root(v, rest) for v in assigned.get(name, ()))
     return False
 
 
@@ -214,7 +216,18 @@ def python_leaks(src):
 
 
 SH_BARE = re.compile(r"\bmktemp\b(?=[^\n;|&)]*?\s(?:-[a-zA-Z]*d[a-zA-Z]*|--directory)\b)")
-SH_ASSIGN = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=\"?\$\(.*?\bmktemp\b")
+SH_ASSIGN = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=\"?\$\(")
+SH_CLOSED = re.compile(r"\([^()]*\)")
+
+
+def _shell_owner(before):
+    """The variable whose `VAR=$(` is still open at the end of `before`, the
+    code left of a mktemp call, or None."""
+    n = 1
+    while n:
+        before, n = SH_CLOSED.subn("", before)
+    open_assigns = SH_ASSIGN.findall(before)
+    return open_assigns[-1] if open_assigns else None
 
 
 def shell_leaks(src):
@@ -222,17 +235,17 @@ def shell_leaks(src):
     codes = [ln.split("#", 1)[0] for ln in src.splitlines()]  # comments, inline ones too, are not code
     code_only = "\n".join(codes)
     for i, (line, code) in enumerate(zip(src.splitlines(), codes), 1):
-        if PRAGMA in line or not SH_BARE.search(code):
+        if PRAGMA in line:
             continue
-        m = SH_ASSIGN.search(code)
-        if not m:
-            leaks.append((i, "mktemp -d result is not assigned, so nothing can remove it"))
-            continue
-        var = m.group(1)
-        rm = re.compile(r"rm\s+-[a-zA-Z]*r[a-zA-Z]*\b[^\n]*\$\{?" + var + r"\}?\"?(?=[\s;)'&|]|$)",
-                        re.M)
-        if not rm.search(code_only):
-            leaks.append((i, f"${var} is never passed to rm -rf"))
+        for call in SH_BARE.finditer(code):
+            var = _shell_owner(code[:call.start()])
+            if not var:
+                leaks.append((i, "mktemp -d result is not assigned, so nothing can remove it"))
+                continue
+            rm = re.compile(r"rm\s+-[a-zA-Z]*r[a-zA-Z]*\b[^\n]*\$\{?" + var + r"\}?\"?(?=[\s;)'&|]|$)",
+                            re.M)
+            if not rm.search(code_only):
+                leaks.append((i, f"${var} is never passed to rm -rf"))
     return leaks
 
 
@@ -315,6 +328,11 @@ class CheckerSelfTest(unittest.TestCase):
         self.assertEqual(len(python_leaks("import tempfile, os\ndef f():\n"
                                         "    root = os.getenv('TMPDIR') or tempfile.gettempdir()\n"
                                         "    r = tempfile.mkdtemp(dir=root)\n")), 1)
+        # an alias of an alias, and a cycle, which must end rather than recurse
+        self.assertEqual(len(python_leaks("import tempfile\ndef f():\n    base = tempfile.gettempdir()\n"
+                                        "    root = base\n    r = tempfile.mkdtemp(dir=root)\n")), 1)
+        self.assertEqual(python_leaks("import tempfile\ndef f(a):\n    b = a\n    a = b\n"
+                                    "    r = tempfile.mkdtemp(dir=a)\n"), [])
 
     def test_aliased_imports_are_still_tempfile(self):
         self.assertEqual(len(python_leaks("from tempfile import mkdtemp as mk\ndef t():\n    d = mk()\n")), 1)
@@ -356,6 +374,12 @@ class CheckerSelfTest(unittest.TestCase):
         self.assertEqual(len(shell_leaks('T=$(mktemp -d)\n# rm -rf "$T"\n')), 1)
         self.assertEqual(len(shell_leaks('T=$(mktemp -d)  # rm -rf "$T"\n')), 1)
         self.assertEqual(shell_leaks('T=$(mktemp "$D/x.XXXX")\n'), [])  # a file, not a dir
+
+    def test_each_shell_mktemp_is_judged_by_its_own_assignment(self):
+        self.assertEqual(len(shell_leaks('A=$(mktemp -d); B=$(mktemp -d)\nrm -rf "$A"\n')), 1)
+        self.assertEqual(shell_leaks('A=$(mktemp -d); B=$(mktemp -d)\nrm -rf "$A"\nrm -rf "$B"\n'), [])
+        self.assertEqual(len(shell_leaks('A=$(mktemp -d); cd "$(mktemp -d)"\nrm -rf "$A"\n')), 1)
+        self.assertEqual(shell_leaks('N=$(date); T=$(mktemp -d)\nrm -rf "$T"\n'), [])
 
     def test_scope_covers_test_files_only(self):
         self.assertTrue(is_test_path("tests/test_babysit_classify.py"))
