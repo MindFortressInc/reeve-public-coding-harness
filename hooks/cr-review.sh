@@ -116,13 +116,26 @@ LOCK_STALE=$(num_or "${CR_SEAT_LOCK_STALE:-}" 1800)
 # Try again in 15 minutes" -- never the phrase inside a sentence),
 # because an adverse review exits non-zero too and its findings routinely
 # mention rate limits or a line 429 -- that text must never read as an
-# authorized skip.
+# authorized skip. In --agent mode only an error event's own message counts.
 LIMIT_RE='review limit|rate.?limit|limit reached|too many requests|(^|[^0-9:])429([^0-9]|$)'
-LIMIT_LINE_RE='^[^[:alnum:]]*(error:?[[:space:]]*)?((review|rate.?)[[:space:]]?limit(ed)?([[:space:]]+(reached|exceeded|hit))?|limit reached|too many requests)[[:space:]]*([.!:(,-].*)?$'
+LIMIT_MSG='(error:?[[:space:]]*)?((review|rate.?)[[:space:]]?limit(ed)?([[:space:]]+(reached|exceeded|hit))?|limit reached|too many requests)[[:space:]]*([.!:(,-].*)?'
+LIMIT_LINE_RE="^[^[:alnum:]]*${LIMIT_MSG}\$"
+AGENT_MODE=0
+for arg in "$@"; do
+  case "$arg" in
+    --agent) AGENT_MODE=1; break ;;
+    --) break ;;
+  esac
+done
 limited() { # limited <rc> <stdout-file> <stderr-file>
   (( $1 != 0 )) && [ -z "$STUCK_REUSE" ] || return 1
   grep -qiE "$LIMIT_RE" "$3" 2>/dev/null && return 0
-  grep -qiE "$LIMIT_LINE_RE" "$2" 2>/dev/null
+  grep -qiE "$LIMIT_LINE_RE" "$2" 2>/dev/null && return 0
+  (( AGENT_MODE )) || return 1
+  jq -nRe --arg limit "\\A${LIMIT_MSG}\\z" '
+    any(inputs; (try fromjson catch null) | objects | select(.type == "error")
+      | .message | strings | test($limit; "im"))
+  ' "$2" >/dev/null 2>&1
 }
 
 # The CLI rejected our COMMAND LINE and exited before attempting a review.
