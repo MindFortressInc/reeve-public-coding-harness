@@ -325,6 +325,20 @@ Then, for what the core found:
 
 ---
 
+## 1.5 Review Invariants checklist + ratchets — LOCAL
+
+Deep-review *reads* the repo's invariants. Here you *answer* each one against this diff, and the repo's ratchet tests run on the HEAD you record. Steps and gate semantics: `~/.claude/playbooks/prlaunch/pre-review-gates.md` § Phase 1.5.
+
+```bash
+python3 ~/.claude/hooks/invariants_gate.py template -o "$(~/.claude/hooks/prlaunch-gate.sh path --invariants)"
+# answer every ### heading: repo-relative path:line evidence, or "N/A because <reason>"; commit; then:
+~/.claude/hooks/prlaunch-gate.sh record invariants
+```
+
+It refuses an unanswered invariant, evidence not committed at HEAD, or a **failing ratchet**. `NONE`, `NOT RUNNABLE` and `TIMED OUT` record with a `WARN` and do not block. A later commit or checklist edit stales the gate: re-record it. Paste the answered checklist into the PR body.
+
+---
+
 ## 2. CR CLI loop — LOCAL
 
 Local CodeRabbit CLI (it bypasses the cloud credit block, but its own budget is a few runs per hour per developer), **through the wrapper**:
@@ -396,11 +410,14 @@ Required when the unit touches a **user-facing surface**: UI, an AI/LLM response
 1. **Write the scenarios and PASS criteria BEFORE running anything.** One scenario per user-facing behavior the PR adds or changes. Each criterion must be phrased as *what the user receives*, from their seat — not what the system did internally. Save them to the scenarios sidecar next to the ledger, then register it — this is the `pr-gate` precondition for recording `outcome_eval`:
 
    ```bash
-   SCEN=$(~/.claude/hooks/prlaunch-gate.sh path --scenarios)   # never rebuild this path by hand
+   WT=<this unit's worktree>; EXPECT=<this unit's ticket id>   # branch:<exact branch name> if the branch has no ticket
+   SCEN=$(~/.claude/hooks/prlaunch-gate.sh path --scenarios --repo-dir "$WT" --expect "$EXPECT") || exit 1   # never rebuild this path
    mkdir -p "$(dirname "$SCEN")"   # the ledger dir is only created by `record`, which may not have run yet
    # write your scenarios + PASS criteria into "$SCEN" (one per user-facing behavior), then:
-   ~/.claude/hooks/prlaunch-gate.sh record scenarios "$SCEN"
+   ~/.claude/hooks/prlaunch-gate.sh record scenarios "$SCEN" --repo-dir "$WT" --expect "$EXPECT"
    ```
+
+   If either call refuses, stop: its stderr names the checkout it resolved, which is another unit's. Fix `WT`/`EXPECT`; never drop `--expect`.
 
    Writing them first is the whole point: it removes the post-hoc rationalization that lets a failing result get graded ✅.
    - ✅ "The assistant's reply names the open chapter or its content and does NOT ask which chapter."
@@ -431,7 +448,8 @@ If the rig writes to a real local DB, snapshot the rows you'll touch first and r
 Once every scenario PASSES (or is waived), **stamp the gate** against the current HEAD:
 
 ```bash
-~/.claude/hooks/prlaunch-gate.sh record outcome_eval
+WT=<this unit's worktree>   # the one the scenarios were registered from
+~/.claude/hooks/prlaunch-gate.sh record outcome_eval --repo-dir "$WT"
 ```
 
 **Do not proceed to phase 4 until every applicable scenario PASSES (or is waived) and you have quoted the real output for each.**
@@ -464,7 +482,7 @@ Once tests + lint are green on the final tree, **stamp the tests gate** with the
 
 For each unit:
 
-1. **Pre-flight: verify the gate ledger** (the global `pr-gate.sh` hook BLOCKS `gh pr create` unless all four gates — deep_review, cr_cli, outcome_eval, tests — are recorded in the ledger at the current HEAD). You stamped each at its phase boundary; this confirms the final tree is fully gated:
+1. **Pre-flight: verify the gate ledger** (the global `pr-gate.sh` hook BLOCKS `gh pr create` unless all five gates — deep_review, invariants, cr_cli, outcome_eval, tests — are recorded in the ledger at the current HEAD). You stamped each at its phase boundary; this confirms the final tree is fully gated:
 
    ```bash
    ~/.claude/hooks/prlaunch-gate.sh check
@@ -499,11 +517,14 @@ For each unit:
 
    - **Tests:** <suite> — N passed, 0 failed (`<command used>`)
    - **Lint/types:** clean (`<command used>`)
+   - **Review invariants:** N answered; ratchets <PASS | NONE | NOT RUNNABLE: reason | TIMED OUT>
    - **Deep review (diff):** N findings → all fixed/ticketed/waived; M iterations to clean
    - **CR CLI (repo):** clean after N findings dispositioned — or: skipped, rate-limit/credits (cloud CR on this PR is the backstop)
    - **Outcome eval (live, user's seat):** M scenarios PASS — one line per scenario with the observed result, e.g. "rewrite request → reply addressed the selected passage, knew the open chapter, rendered formatted (no raw markdown)"
      - or: N/A — no user-facing surface
    - **Re-gate:** final tree re-verified after last code change (tests + lint + <affected gate/scenario>)
+
+   <the answered Phase 1.5 checklist, verbatim: it starts with "## Review Invariants checklist">
 
    ## Ops
    Human steps required before this works in prod — each tracked as its own ticket:
@@ -557,6 +578,7 @@ Same flow as `/wrapup`:
        || { echo "wrapup: cannot read .gates.cr_cli from $L — NOT appending a row" >&2; exit 1; }
      # outcome_eval: "na" if the gate ledger recorded --na, else your real scenario count
      if [ -n "$(jq -r '.gates.outcome_eval.na // ""' "$L")" ]; then OE="na"; else OE="<N> scenarios"; fi
+     IV=$(jq -r '.gates.invariants.ratchets // "missing"' "$L")   # PASS | NONE | NOT RUNNABLE | TIMED OUT
      # NOTE: `dr` is a CRITICAL+HIGH count ONLY, kept for a scorecard's
      # existing series. It is NOT the measurement -- the full finding set is
      # recorded at each gate boundary via `record <gate> --findings`, which
@@ -564,10 +586,10 @@ Same flow as `/wrapup`:
      # "deep-review found nothing"; it means "no CRITICAL or HIGH".
      U=$(jq -n -c --arg repo "<repo>" --argjson pr <PR#> \
          --argjson dr <deep-review CRITICAL+HIGH count> \
-         --arg cr "$CR" --arg oe "$OE" \
+         --arg cr "$CR" --arg oe "$OE" --arg iv "$IV" \
          --argjson regate true --argjson skip "$SKIP" \
        '{skill:"prlaunch", event:"unit", repo:$repo, pr:$pr,
-         gates:{deep_review_findings:$dr, cr_cli:$cr, outcome_eval:$oe, regate:$regate, prlaunch_skip:$skip}}')
+         gates:{deep_review_findings:$dr, cr_cli:$cr, outcome_eval:$oe, invariants_ratchets:$iv, regate:$regate, prlaunch_skip:$skip}}')
      LEDGER_DRIVER='<driver>' ~/.claude/hooks/ledger-append.sh "$U" \
        || echo "WARN: unit row REJECTED — this unit is missing from the durable record" >&2
    fi
