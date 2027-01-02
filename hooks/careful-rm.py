@@ -109,21 +109,22 @@ def segments(s, q=None):
             delim = re.sub(r"[\\'\"]", '', m.group(2))
             # The body is parsed as commands when a shell, eval or trap reads it: as the
             # command's input, piped on, or as $(cat <<EOF) run as a command. The commit
-            # idiom X=$(cat <<EOF), git/gh ... "$(cat <<EOF)" is text. Any other body is
-            # text except lines that start like a command (a script written to a file, at,
-            # make, sudo -s ...); an unquoted EOF still runs its $( ).
+            # idiom git/gh ... "$(cat <<EOF)" is text, whatever the title's words are. Any
+            # other body is text except lines that start like a command or chain an rm (a
+            # script written to a file or a variable, at, make, sudo -s ...); an unquoted
+            # EOF still runs its $( ).
             outers = [''.join(o).split() for _, o, _ in stack if isinstance(o, list)]
             inner = outers[-1] if stack and isinstance(stack[-1][1], list) else None
             eol = s.find('\n', m.end())
             line = (''.join(buf) + s[m.end():n if eol < 0 else eol]).replace('"', '').replace("'", '')
             rest = [w for w in inner or [] if not ASSIGN.match(w)]
-            if ({os.path.basename(w) for w in line.split() + sum(outers, [])} & RUNS_TEXT
+            message = rest and os.path.basename(rest[0]) in ('git', 'gh')
+            if ({os.path.basename(w) for w in line.split() + sum(outers[:-1] if message else outers, [])} & RUNS_TEXT
                     or inner == [] or '|' in s[m.end():n if eol < 0 else eol]):
                 mode, lines = None, False
             else:
                 mode = m.group(2) == delim and '<<'
-                lines = not (line.split()[:1] == ['cat'] and inner is not None
-                             and (not rest or os.path.basename(rest[0]) in ('git', 'gh')))
+                lines = not (line.split()[:1] == ['cat'] and message)
             heredocs.append((delim, m.group(1), mode, lines))
             buf.append(m.group(0))
             i = m.end()
@@ -170,7 +171,7 @@ def segments(s, q=None):
                     if lines and mode is not None:
                         segs += [LINE + x for x in body
                                  if os.path.basename((x.lstrip(' \t({').split() or [''])[0])
-                                 in LINE_CMDS | RUNS_TEXT]
+                                 in LINE_CMDS | RUNS_TEXT or re.search(r'[;&|]\s*rm\s', x)]
                 heredocs = []
             else:
                 op = c * 2 if s[i + 1:i + 2] == c else c
