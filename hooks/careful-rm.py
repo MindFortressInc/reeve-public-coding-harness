@@ -41,6 +41,9 @@ NOT_LOCAL_RM = {'git', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'man', 
 PKG_REMOVE = {'npm': {'rm', 'r', 'remove', 'uninstall', 'un'}, 'pnpm': {'rm', 'remove', 'uninstall', 'un'},
               'yarn': {'remove'}}
 CONTAINER = {'docker', 'docker-compose', 'podman', 'kubectl'}
+# sudo options whose value is the next word (-uroot and --user=root carry their own)
+SUDO_VALUE = re.compile(r'-[AbBEeHiKklNnPSsVv]*[aCcDghpRrTtUu]|--(user|group|host|prompt|chdir|chroot|role|type'
+                        r'|close-from|command-timeout|other-user)')
 
 
 def segments(s, q=None):
@@ -232,7 +235,9 @@ def rm_calls(cmd, direct=True):
         head = os.path.basename(toks[j]) if j < len(toks) else ''
         if head in NOT_LOCAL_RM or toks[j + 1:j + 2] and toks[j + 1] in PKG_REMOVE.get(head, ()):
             continue
-        h = j + (head == 'sudo' and j + 1 < len(toks) and not toks[j + 1].startswith('-'))
+        h = j + (head == 'sudo')
+        while h > j and h < len(toks) and toks[h].startswith('-'):
+            h += 2 if SUDO_VALUE.fullmatch(toks[h]) else 1
         if h < len(toks) and os.path.basename(toks[h]) in CONTAINER:
             before = list(itertools.takewhile(lambda t: os.path.basename(t) != 'rm', toks[h + 1:]))
             if 'exec' in before and 'run' not in before[:before.index('exec')]:
