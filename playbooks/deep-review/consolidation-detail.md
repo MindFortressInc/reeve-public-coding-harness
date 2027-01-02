@@ -41,7 +41,7 @@ Structural findings (spaghetti growth, thin wrappers, boundary muddying, layer l
 * Default severity: **MEDIUM**.
 * **HIGH** only when the PR materially tangles a *shared* path AND the cleaner structure is obvious and scoped (the fix doesn't require a redesign).
 * **Never CRITICAL.**
-* A *missed simplification opportunity* — code that works but could be dramatically simpler — is a **suggestion (INFO)**, never a blocker. Don't gut working complexity; recommend the reframing and move on.
+* A *missed simplification opportunity* — code that works but could be dramatically simpler — is a **suggestion (INFO)**, never a blocker. Name the smaller version and roughly how many lines it saves (`~/.claude/playbooks/lean.md`), then move on.
 
 ### The code-judo question (v6.8)
 
